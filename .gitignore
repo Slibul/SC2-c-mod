@@ -1,0 +1,17 @@
+# Dev & extraction artifacts
+analysis/
+analysis_58/
+build/
+dist/
+release_repo/
+staging/
+tools/
+__pycache__/
+*.pyc
+*.bak
+*.old
+*.dmp
+*.log
+
+# User runtime data
+Mods/SC2_CustomMarathonMod/Data/

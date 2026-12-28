@@ -1,0 +1,5 @@
+LIBRARY main.dll
+
+EXPORTS
+start_mod
+uninstall_mod
