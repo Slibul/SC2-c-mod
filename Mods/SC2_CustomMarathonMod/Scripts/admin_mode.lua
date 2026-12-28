@@ -351,8 +351,8 @@ local function DumpDiagnosticsToLog(gi)
         end
         for idx, p in ipairs(snap.players or {}) do
             local roleTag = p.isHost and "[호스트]" or (p.isLocal and "[나]" or "[게스트]")
-            logDump("  Calta[%d] %s %s (%d/%d): %s",
-                idx, roleTag, p.name, #(p.caltas or {}), p.slots or 0, tostring(p.caltaSummary))
+            logDump("  Calta[%d] %s %s (%d/%d): %s | Inv: %s",
+                idx, roleTag, p.name, #(p.caltas or {}), p.slots or 0, tostring(p.caltaSummary), tostring(p.invSummary or "-"))
         end
         for idx, r in ipairs(snap.remotes) do
             logDump("  Remote[%d] %s: pawn=%s dist=%.0f z=%.0f void=%s late=%s",
@@ -463,6 +463,9 @@ local function BuildTelemetryText()
                         or T("(%d개)", #(p.caltas or {}))
                     lines[#lines + 1] = T("  %d. %s%s %s | 카루타%s: %s",
                         idx, roleTag, p.name, stTxt, cntStr, tostring(p.caltaSummary))
+                    if (curLvl >= 4 or p.hasInvItems) and p.invSummary and p.invSummary ~= "" then
+                        lines[#lines + 1] = T("    인벤: %s", tostring(p.invSummary))
+                    end
                 end
             end
         end
@@ -1043,8 +1046,8 @@ local function BuildLiveHudText()
     local maxP = tonumber(snap.maxLobbyPlayers) or 4
     local title = (waitCnt > 0)
         and T("★ 대기실 %d명 대기 중!  (F2 숨김 / F3 합류)", waitCnt)
-        or (snap.isInStage and T("생존·진행·카루타 현황 — %s  (F2 숨김)", tostring(snap.stageName or T("스테이지")))
-        or  T("멀티 대기실 · 생존 · 카루타 현황  (F2 숨김)"))
+        or (snap.isInStage and T("생존·진행·카루타·인벤 현황 — %s  (F2 숨김)", tostring(snap.stageName or T("스테이지")))
+        or  T("멀티 대기실 · 생존 · 카루타 · 인벤 현황  (F2 숨김)"))
 
     local lines = {}
     if snap.isInStage then
@@ -1085,11 +1088,11 @@ local function BuildLiveHudText()
             end
         end
     else
-        lines[#lines + 1] = T("싱글플레이 (생존 · 장착 카루타)")
+        lines[#lines + 1] = T("싱글플레이 (생존 · 카루타 · 인벤토리)")
     end
 
     local players = snap.players or {}
-    lines[#lines + 1] = T("--- 플레이어 생존 · 카루타 (%d명) ---", #players)
+    lines[#lines + 1] = T("--- 플레이어 생존 · 카루타 · 인벤토리 (%d명) ---", #players)
     if #players == 0 then
         lines[#lines + 1] = T("플레이어 정보 대기 중...")
     else
@@ -1107,6 +1110,9 @@ local function BuildLiveHudText()
                         or string.format("(%d)", #(p.caltas or {}))
                     lines[#lines + 1] = string.format("%d. %s%s %s: %s",
                         idx, tag, p.name, cntTag, tostring(p.caltaSummary))
+                end
+                if (snap.isInStage or p.hasInvItems) and p.invSummary and p.invSummary ~= "" then
+                    lines[#lines + 1] = T("   인벤: %s", tostring(p.invSummary))
                 end
             end
         end
@@ -1204,8 +1210,8 @@ local function EnsureLiveHudBuilt()
     local canvasChild = border
     if Ctx.SafeIsValid(sizeBox) then
         pcall(function()
-            sizeBox:SetWidthOverride(620.0)
-            sizeBox:SetMaxDesiredHeight(620.0)
+            sizeBox:SetWidthOverride(660.0)
+            sizeBox:SetMaxDesiredHeight(760.0)
             sizeBox:SetVisibility(3)
             sizeBox:AddChild(border)
         end)
@@ -1217,7 +1223,7 @@ local function EnsureLiveHudBuilt()
         pcall(function()
             slot:SetAnchors({ Minimum = { X = 1.0, Y = 0.0 }, Maximum = { X = 1.0, Y = 0.0 } })
             slot:SetAlignment({ X = 1.0, Y = 0.0 })
-            slot:SetOffsets({ Left = -18.0, Top = 18.0, Right = 620.0, Bottom = 0.0 })
+            slot:SetOffsets({ Left = -18.0, Top = 18.0, Right = 660.0, Bottom = 0.0 })
             slot:SetAutoSize(true)
         end)
     end

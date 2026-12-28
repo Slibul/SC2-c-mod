@@ -12,7 +12,7 @@ local AdminMode = require("admin_mode")
 local StageGimmickMod = require("stage_gimmick")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.0.1"
+local MOD_VERSION = "2.0.2"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)

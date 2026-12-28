@@ -13,17 +13,17 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("SC2 Custom Marathon Mod v2.0.1 Installer")]
+[assembly: AssemblyTitle("SC2 Custom Marathon Mod v2.0.2 Installer")]
 [assembly: AssemblyDescription("One-click installer for Shadow Corridor 2 Custom Marathon & Multiplayer Expansion Mod v2.0.1")]
 [assembly: AssemblyProduct("SC2 Custom Marathon Mod")]
-[assembly: AssemblyVersion("2.0.1.0")]
-[assembly: AssemblyFileVersion("2.0.1.0")]
+[assembly: AssemblyVersion("2.0.2.0")]
+[assembly: AssemblyFileVersion("2.0.2.0")]
 
 namespace SC2ModInstaller
 {
     internal static class Program
     {
-        public const string ModVersion = "2.0.1";
+        public const string ModVersion = "2.0.2";
         public const string PayloadResourceName = "SC2ModPayload.zip";
         public const string Ue4ssZipUrl = "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v4.0.0/UE4SS_v4.0.0.zip";
         public const string RepoUrl = "https://github.com/Slibul/SC2-c-mod";

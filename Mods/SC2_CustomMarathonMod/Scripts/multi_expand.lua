@@ -4614,6 +4614,431 @@ function CaltaUI.ReadPlayerState(ps)
     return list, labels
 end
 
+-- =============================================================================
+-- 4c-2. Player Inventory Reader, Modded-Guest Sync & Vanilla-Guest Pickup Tracker
+--   - Local player & Modded Guests: 100% exact Use / Passive / Light via native SC2_SyncToServer
+--   - Vanilla Guests: 100% exact Passive (auto-synced by vanilla) + Compass/Light state
+--     + Host-side indirect pickup/replace/drop tracker for Use & Light items (~추정)
+-- =============================================================================
+local InvUI = {
+    DT_PATH = "/Game/BluePrints/SouceData/DataTable/DataTable_ItemData.DataTable_ItemData",
+    DT_PROP = {
+        NAME = "ItemName_2_35D29D31418B7C88554A6B9BADE880C6",
+        TYPE = "ItemType_8_2242BE57423031BEDEC29690A39B7C4E",
+        CAT  = "InventryCategory_51_EF1897B14669DB1E5C25D588F75318B3",
+        MAX  = "MaxAmount_32_56745319481BBFB7C7EB079978523BCF",
+        SUB  = "SubEndurancePerSec_41_0385CEB046BF7C1AC354E1967D47F813",
+    },
+    INV_PROP = {
+        ITEM      = "Item_2_6AF8120D4091BB0F911B839D20C8C143",
+        AMOUNT    = "Amount_5_EF3345C14A682E5A101B6B8A825B2B16",
+        ENDURANCE = "Endurance_8_E8F8A592448083827D7031B32D5E4227",
+    },
+    infoById = nil,
+    loadAttempted = false,
+    passiveCatId = 1,
+    syncedFullPs = {},
+    trackedByPs = {},
+    seenPickups = {},
+    localSyncPending = false,
+}
+
+function InvUI.ExtractRow(rowObj, rowNameFallback)
+    if not rowObj then return end
+    local iid = nil
+    local iname = ""
+    local icat = -1
+    local imax = 1
+    local isub = 0.0
+    pcall(function()
+        iid = tonumber(rowObj[InvUI.DT_PROP.TYPE])
+        iname = ToLuaStr(rowObj[InvUI.DT_PROP.NAME])
+        icat = tonumber(rowObj[InvUI.DT_PROP.CAT]) or -1
+        imax = tonumber(rowObj[InvUI.DT_PROP.MAX]) or 1
+        isub = tonumber(rowObj[InvUI.DT_PROP.SUB]) or 0.0
+    end)
+    if iid ~= nil and iid > 0 then
+        if iname == "" then
+            iname = (type(rowNameFallback) == "string" and rowNameFallback ~= "")
+                and rowNameFallback
+                or Ctx.T("아이템#%d", iid)
+        end
+        InvUI.infoById[iid] = {
+            id = iid,
+            name = iname,
+            cat = icat,
+            maxAmount = imax,
+            subEndurPerSec = isub,
+        }
+    end
+end
+
+function InvUI.EnsureTable()
+    if InvUI.infoById and next(InvUI.infoById) ~= nil then
+        return InvUI.infoById
+    end
+    local dt = StaticFindObject(InvUI.DT_PATH)
+    if (not Ctx.SafeIsValid(dt)) and (not InvUI.loadAttempted) then
+        InvUI.loadAttempted = true
+        pcall(function()
+            if type(LoadAsset) == "function" then
+                LoadAsset(InvUI.DT_PATH)
+            end
+        end)
+        dt = StaticFindObject(InvUI.DT_PATH)
+    end
+    if not Ctx.SafeIsValid(dt) then
+        return InvUI.infoById or {}
+    end
+    InvUI.infoById = {}
+    pcall(function()
+        local rns = dt:GetRowNames()
+        if not rns then return end
+        local names = {}
+        if type(rns) == "table" then
+            for _, v in ipairs(rns) do
+                local s = ToLuaStr(v)
+                if s ~= "" then names[#names + 1] = s end
+            end
+        else
+            rns:ForEach(function(_, elem)
+                local s = ToLuaStr(elem)
+                if s ~= "" then names[#names + 1] = s end
+            end)
+        end
+        for _, rn in ipairs(names) do
+            local row = dt:FindRow(rn)
+            if row then InvUI.ExtractRow(row, rn) end
+        end
+    end)
+    if next(InvUI.infoById) == nil then
+        pcall(function()
+            dt:ForEachRow(function(rowKey, rowData)
+                InvUI.ExtractRow(rowData, ToLuaStr(rowKey))
+            end)
+        end)
+    end
+    local cnt = 0
+    for _ in pairs(InvUI.infoById) do cnt = cnt + 1 end
+    if cnt > 0 and Ctx and Ctx.Log then
+        Ctx.Log("MultiExpand: Loaded %d localized Item names from DataTable_ItemData", cnt)
+    end
+    return InvUI.infoById
+end
+
+function InvUI.FormatEntry(itemId, amt, endur)
+    local tbl = InvUI.EnsureTable()
+    local info = tbl[itemId]
+    local name = (info and info.name ~= "") and info.name or Ctx.T("아이템#%d", itemId)
+    local nAmt = tonumber(amt) or 0
+    local nEnd = tonumber(endur) or 0.0
+    if nAmt > 1 then
+        return string.format("%sx%d", name, math.floor(nAmt))
+    end
+    if nEnd > 0.0 and (nEnd < 0.995 or (info and (info.subEndurPerSec or 0) > 0)) then
+        local pct = (nEnd <= 1.05) and math.floor(nEnd * 100.0 + 0.5) or math.floor(nEnd + 0.5)
+        pct = math.max(1, math.min(100, pct))
+        if pct < 100 then
+            return string.format("%s(%d%%)", name, pct)
+        end
+    end
+    return name
+end
+
+function InvUI.ReadArray(arr, isPassive)
+    local list = {}
+    local labels = {}
+    if not arr then return list, labels end
+    local tbl = InvUI.EnsureTable()
+    local function handleElem(elem)
+        if not elem then return end
+        local id, amt, endur = 0, 0, 0.0
+        pcall(function()
+            id = tonumber(elem[InvUI.INV_PROP.ITEM]) or 0
+            amt = tonumber(elem[InvUI.INV_PROP.AMOUNT]) or 0
+            endur = tonumber(elem[InvUI.INV_PROP.ENDURANCE]) or 0.0
+        end)
+        if id > 0 then
+            if isPassive and tbl[id] and tbl[id].cat >= 0 then
+                InvUI.passiveCatId = tbl[id].cat
+            end
+            local lbl = InvUI.FormatEntry(id, amt, endur)
+            list[#list + 1] = { id = id, amount = amt, endurance = endur, label = lbl }
+            labels[#labels + 1] = lbl
+        end
+    end
+    pcall(function()
+        if type(arr) == "table" then
+            for _, elem in ipairs(arr) do handleElem(elem) end
+        else
+            arr:ForEach(function(_, elemProxy)
+                local elem = nil
+                pcall(function() elem = elemProxy:get() end)
+                handleElem(elem or elemProxy)
+            end)
+        end
+    end)
+    return list, labels
+end
+
+function InvUI.ResetStageTracking()
+    InvUI.trackedByPs = {}
+    InvUI.seenPickups = {}
+end
+
+function InvUI.ResetSessionSync()
+    InvUI.syncedFullPs = {}
+    InvUI.ResetStageTracking()
+end
+
+function InvUI.AddTracked(psAddr, itemId, amt, endur)
+    if (not psAddr) or psAddr == 0 or (not itemId) or itemId <= 0 then return end
+    if InvUI.syncedFullPs[psAddr] then return end
+    local info = InvUI.EnsureTable()[itemId]
+    if info and info.cat == InvUI.passiveCatId then return end
+    local bucket = InvUI.trackedByPs[psAddr]
+    if not bucket then
+        bucket = {}
+        InvUI.trackedByPs[psAddr] = bucket
+    end
+    local nAmt = math.max(1, math.floor(tonumber(amt) or 1))
+    local maxAmt = (info and tonumber(info.maxAmount)) or 1
+    if maxAmt > 1 then
+        for _, it in ipairs(bucket) do
+            if it.id == itemId and it.amount < maxAmt then
+                it.amount = math.min(maxAmt, it.amount + nAmt)
+                return
+            end
+        end
+    end
+    bucket[#bucket + 1] = { id = itemId, amount = nAmt, endurance = tonumber(endur) or 1.0 }
+    if #bucket > 10 then
+        table.remove(bucket, 1)
+    end
+end
+
+function InvUI.RemoveTracked(psAddr, itemId, amt)
+    if (not psAddr) or psAddr == 0 or (not itemId) or itemId <= 0 then return end
+    local bucket = InvUI.trackedByPs[psAddr]
+    if not bucket or #bucket == 0 then return end
+    local rem = math.max(1, math.floor(tonumber(amt) or 1))
+    for i = #bucket, 1, -1 do
+        if bucket[i].id == itemId then
+            if bucket[i].amount > rem then
+                bucket[i].amount = bucket[i].amount - rem
+            else
+                table.remove(bucket, i)
+            end
+            return
+        end
+    end
+end
+
+function InvUI.ReadPlayerState(ps, psAddr, isLocal)
+    local out = { summary = "", hasItems = false, isExact = isLocal == true }
+    if not Ctx.SafeIsValid(ps) then return out end
+    local useList, useLbls = InvUI.ReadArray(ps.ItemInventry_Use, false)
+    local pasList, pasLbls = InvUI.ReadArray(ps.ItemInventry_Passive, true)
+    local ligList, ligLbls = InvUI.ReadArray(ps.ItemInventry_Light, false)
+
+    local hasCompas, isUsingLight, isUsingSoulLight = false, false, false
+    pcall(function() hasCompas = (ps.HasCompas == true) end)
+    pcall(function() isUsingLight = (ps.IsUsingLight == true) end)
+    pcall(function() isUsingSoulLight = (ps.IsUsingSoulLight == true) end)
+
+    if (not isLocal) and (#useList > 0 or #ligList > 0) then
+        InvUI.syncedFullPs[psAddr] = true
+    end
+    local hasExactFull = (isLocal == true) or (InvUI.syncedFullPs[psAddr] == true)
+    out.isExact = hasExactFull
+
+    local parts = {}
+    if #useLbls > 0 then
+        parts[#parts + 1] = Ctx.T("[사용] ") .. table.concat(useLbls, ", ")
+    end
+    if #pasLbls > 0 then
+        parts[#parts + 1] = Ctx.T("[패시브] ") .. table.concat(pasLbls, ", ")
+    end
+    if #ligLbls > 0 then
+        parts[#parts + 1] = Ctx.T("[광원] ") .. table.concat(ligLbls, ", ")
+    end
+
+    if not hasExactFull then
+        local pasIds = {}
+        for _, it in ipairs(pasList) do pasIds[it.id] = true end
+        local tbl = InvUI.EnsureTable()
+        local bucket = InvUI.trackedByPs[psAddr]
+        if bucket and #bucket > 0 then
+            local estLbls = {}
+            for _, it in ipairs(bucket) do
+                local info = tbl[it.id]
+                if (not pasIds[it.id]) and (not info or info.cat ~= InvUI.passiveCatId) then
+                    estLbls[#estLbls + 1] = InvUI.FormatEntry(it.id, it.amount, it.endurance)
+                end
+            end
+            if #estLbls > 0 then
+                parts[#parts + 1] = Ctx.T("[획득~] ") .. table.concat(estLbls, ", ")
+            end
+        end
+    end
+
+    local extras = {}
+    if hasCompas then extras[#extras + 1] = Ctx.T("나침반") end
+    if isUsingSoulLight then
+        extras[#extras + 1] = Ctx.T("영혼등불")
+    elseif isUsingLight and (not hasExactFull) then
+        extras[#extras + 1] = Ctx.T("광원ON")
+    end
+
+    out.hasItems = (#parts > 0) or (#extras > 0)
+    if out.hasItems then
+        local mainStr = table.concat(parts, " | ")
+        if #extras > 0 then
+            mainStr = (#mainStr > 0 and (mainStr .. " · ") or "") .. table.concat(extras, " · ")
+        end
+        out.summary = mainStr
+    else
+        out.summary = hasExactFull
+            and Ctx.T("비어있음")
+            or Ctx.T("[패시브] 없음 (사용/광원: 바닐라 미동기)")
+    end
+    return out
+end
+
+function InvUI.ScheduleLocalSync(psHint)
+    if not Ctx then return end
+    local gi = Ctx.GetGameInstance()
+    if not Ctx.SafeIsValid(gi) or (not Ctx.IsMultiplayer(gi)) or Ctx.IsRoomHost() then return end
+    local localPC = select(1, GetAllControllers())
+    local localPs = Ctx.SafeIsValid(localPC) and localPC.PlayerState or nil
+    if not IsActorAlive(localPs) then return end
+    if psHint and IsActorAlive(psHint) and psHint:GetAddress() ~= localPs:GetAddress() then
+        return
+    end
+    if InvUI.localSyncPending then return end
+    InvUI.localSyncPending = true
+    DelayOnGameThread(220, function()
+        InvUI.localSyncPending = false
+        local gi2 = Ctx.GetGameInstance()
+        if not Ctx.SafeIsValid(gi2) or (not Ctx.IsMultiplayer(gi2)) or Ctx.IsRoomHost() then return end
+        local pc2 = select(1, GetAllControllers())
+        local ps2 = Ctx.SafeIsValid(pc2) and pc2.PlayerState or nil
+        if not IsActorAlive(ps2) then return end
+        pcall(function()
+            local syncLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2ItemSyncLibrary")
+            if Ctx.SafeIsValid(syncLib) then
+                syncLib:SC2_SyncToServer(ps2, FName("ItemInventry_Use"))
+                syncLib:SC2_SyncToServer(ps2, FName("ItemInventry_Light"))
+            end
+        end)
+    end)
+end
+
+function InvUI.OnHostServerSC2Item(KindP, TargetP, TextArgsP)
+    if not Ctx or not Ctx.IsRoomHost() then return end
+    pcall(function()
+        local kind = ToLuaStr(KindP)
+        if kind == "" and KindP then
+            pcall(function() kind = ToLuaStr(KindP:get()) end)
+        end
+        if kind ~= "SyncVar" then return end
+        local target = TargetP and TargetP:get() or nil
+        if not IsActorAlive(target) then return end
+        local varName = ""
+        local ta = TextArgsP and TextArgsP:get() or nil
+        if ta then
+            if type(ta) == "table" then
+                varName = ToLuaStr(ta[1])
+            else
+                ta:ForEach(function(idx, elem)
+                    if idx == 1 then
+                        local v = nil
+                        pcall(function() v = elem:get() end)
+                        varName = ToLuaStr(v or elem)
+                    end
+                end)
+            end
+        end
+        if varName == "ItemInventry_Use" or varName == "ItemInventry_Light" then
+            local addr = target:GetAddress()
+            InvUI.syncedFullPs[addr] = true
+            InvUI.trackedByPs[addr] = nil
+        end
+    end)
+end
+
+function InvUI.OnHostItemInteract(selfP, PlayerP)
+    if not Ctx or not Ctx.IsRoomHost() then return end
+    pcall(function()
+        local item = selfP and selfP:get() or nil
+        local ps = PlayerP and PlayerP:get() or nil
+        if (not IsActorAlive(item)) or (not IsActorAlive(ps)) then return end
+        local psAddr = ps:GetAddress()
+        local localPC = select(1, GetAllControllers())
+        local localPsAddr = (Ctx.SafeIsValid(localPC) and Ctx.SafeIsValid(localPC.PlayerState)) and localPC.PlayerState:GetAddress() or 0
+        if psAddr == 0 or psAddr == localPsAddr or InvUI.syncedFullPs[psAddr] then return end
+        local itemId = tonumber(item.ItemType) or 0
+        if itemId <= 0 then return end
+        local amt = math.max(1, tonumber(item.GetItem_Amount) or 1)
+        local endur = tonumber(item.GetItem_Endurance) or 1.0
+        local itemAddr = item:GetAddress()
+        local now = os.clock()
+        local dkey = tostring(psAddr) .. ":" .. tostring(itemAddr)
+        if InvUI.seenPickups[dkey] and (now - InvUI.seenPickups[dkey]) < 1.2 then return end
+        InvUI.seenPickups[dkey] = now
+        -- Confirm after 180ms so full-inventory rejected pickups are never falsely added, and Hold-Replace updates both items!
+        DelayOnGameThread(180, function()
+            if not Ctx.IsRoomHost() or InvUI.syncedFullPs[psAddr] then return end
+            if not IsActorAlive(item) then
+                InvUI.AddTracked(psAddr, itemId, amt, endur)
+            else
+                local newId = 0
+                pcall(function() newId = tonumber(item.ItemType) or 0 end)
+                if newId ~= itemId then
+                    InvUI.AddTracked(psAddr, itemId, amt, endur)
+                    if newId > 0 then
+                        InvUI.RemoveTracked(psAddr, newId, 1)
+                    end
+                end
+            end
+        end)
+    end)
+end
+
+function InvUI.OnHostItemSetUp(selfP, ItemTypeP, IsDropedP, DropedAmountP)
+    if not Ctx or not Ctx.IsRoomHost() then return end
+    pcall(function()
+        if not (IsDropedP and IsDropedP:get() == true) then return end
+        local item = selfP and selfP:get() or nil
+        if not IsActorAlive(item) then return end
+        local itemId = tonumber(ItemTypeP and ItemTypeP:get()) or 0
+        if itemId <= 0 then return end
+        local amt = math.max(1, tonumber(DropedAmountP and DropedAmountP:get()) or 1)
+        DelayOnGameThread(80, function()
+            if not Ctx.IsRoomHost() or (not IsActorAlive(item)) then return end
+            local iLoc = GetActorLoc(item)
+            if not iLoc then return end
+            local _, remotes = GetAllControllers()
+            local bestPsAddr, bestDist = 0, 280.0
+            for _, pc in ipairs(remotes) do
+                local p = GetPCPawn(pc)
+                local pLoc = GetActorLoc(p)
+                local ps = Ctx.SafeIsValid(pc) and pc.PlayerState or nil
+                if pLoc and IsActorAlive(ps) then
+                    local d = Dist2D(iLoc, pLoc)
+                    if d < bestDist then
+                        bestDist = d
+                        bestPsAddr = ps:GetAddress()
+                    end
+                end
+            end
+            if bestPsAddr ~= 0 and (not InvUI.syncedFullPs[bestPsAddr]) then
+                InvUI.RemoveTracked(bestPsAddr, itemId, amt)
+            end
+        end)
+    end)
+end
+
 function M.GetMultiplayerPlayerCaltas()
     local out = {}
     local seen = {}
@@ -4752,6 +5177,7 @@ function M.GetMultiplayerPlayerCaltas()
             local isAlive = (not isDeadWaiting) and (not isSpectator) and (not isSnailPawn) and hasPawn
 
             local caltas, labels = CaltaUI.ReadPlayerState(ps)
+            local invInfo = InvUI.ReadPlayerState(ps, addr, isLoc)
             out[#out + 1] = {
                 name = pName,
                 psAddr = addr,
@@ -4773,6 +5199,9 @@ function M.GetMultiplayerPlayerCaltas()
                 distM = nil,
                 caltas = caltas,
                 caltaSummary = (#labels > 0) and table.concat(labels, ", ") or Ctx.T("없음"),
+                invSummary = invInfo.summary,
+                hasInvItems = invInfo.hasItems,
+                invIsExact = invInfo.isExact,
             }
         end
     end
@@ -6346,6 +6775,31 @@ function M.RegisterHooks()
             pcall(ChatTr.OnSC2CallIntercept, "Server", self, FunctionNameP, ObjectArgsP, TextArgsP)
         end
     )
+    -- Guest inventory live sync detection (Modded Guest SyncVar) + Vanilla Guest pickup/drop indirect tracking
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2PlayerController:ServerSC2Item",
+        function(self, KindP, TargetP, PlacedClassP, PlacedLocP, ObjArgsP, TextArgsP)
+            InvUI.OnHostServerSC2Item(KindP, TargetP, TextArgsP)
+        end
+    )
+    Ctx.RegisterHookOnce("/Game/BluePrints/Interaction/BP_Item.BP_Item_C:Interact",
+        function(selfP, TargetTagP, InteractPlayerP, HoldP)
+            InvUI.OnHostItemInteract(selfP, InteractPlayerP)
+        end
+    )
+    Ctx.RegisterHookOnce("/Game/BluePrints/Interaction/BP_Item.BP_Item_C:SetUpItem",
+        function(selfP, ItemTypeP, IsDropedP, DropedAmountP)
+            InvUI.OnHostItemSetUp(selfP, ItemTypeP, IsDropedP, DropedAmountP)
+        end
+    )
+    -- Modded Guest: auto-sync Use & Light inventories via native SC2_SyncToServer (debounced 220ms)
+    local psInvPath = "/Game/BluePrints/Player/PlayerState_ShadowCorridor2.PlayerState_ShadowCorridor2_C:"
+    for _, evName in ipairs({ "AddItem", "SubItem", "ReplaceItem", "ItemBroken", "UseItem", "UseLightItem", "StartupGamePlay", "ResetPlayerState" }) do
+        Ctx.RegisterHookOnce(psInvPath .. evName, function(selfP)
+            local ps = nil
+            pcall(function() ps = selfP and selfP:get() or nil end)
+            InvUI.ScheduleLocalSync(ps)
+        end)
+    end
 
     -- Capture Host's original lobby settings whenever they host a room via Blueprint OR SC2LobbyWidget UI
     -- (SC2LobbyWidget::OnClick_Host calls C++ SC2_HostLobby directly bypassing ProcessEvent!)
@@ -6358,6 +6812,7 @@ function M.RegisterHooks()
                 LastRoomTitleUpdateTime = 0
                 LobbyRecycledCount = 0
                 ChatTr.ResetHostRoomTr()
+                InvUI.ResetSessionSync()
                 M.ApplyMaxLobbyPlayers(M.GetConfiguredMaxLobbyPlayers())
                 M.ApplyDisableHostMigration(true)
                 M.ApplyPreventHostAutoLeave(Ctx.Config.multiExpandMode == 1)
@@ -6392,6 +6847,7 @@ function M.RegisterHooks()
     -- Diagnostic observers (active only when verboseLog == 1)
     Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2SessionSubsystem:SC2_LeaveLobby",
         function(self)
+            InvUI.ResetSessionSync()
             if not (Ctx.IsVerboseLog and Ctx.IsVerboseLog()) then return end
             pcall(function()
                 local sub = self and self:get() or GetSessionSub()
@@ -6405,6 +6861,7 @@ function M.RegisterHooks()
     )
     Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2SessionSubsystem:SC2_LeaveMatch",
         function(self)
+            InvUI.ResetSessionSync()
             if not (Ctx.IsVerboseLog and Ctx.IsVerboseLog()) then return end
             pcall(function()
                 local sub = self and self:get() or GetSessionSub()
@@ -6541,6 +6998,9 @@ function M.RegisterHooks()
                         local cgArea, cgMags = SummarizeCustomGameText(cgTxt)
                         -- Never let a leftover Result screen stay glued over a newly loaded Base/Stage!
                         M.DismissAllResultWidgetsAndStoryWaits(false)
+                        if lvl >= 4 then
+                            DelayOnGameThread(2500, function() InvUI.ScheduleLocalSync(nil) end)
+                        end
                         if lvl >= 4 and (fl & 0x10) ~= 0 then
                             GuestLateJoinUnlockUntil = os.clock() + 18.0
                             GuestMoveLockSince = nil
@@ -7041,6 +7501,7 @@ function M.RegisterHooks()
         end)
     end)
     Ctx.RegisterHookOnce("/Game/Resouce/GameState_ShadowCorridor2.GameState_ShadowCorridor2_C:StartLevel", function()
+        InvUI.ResetStageTracking()
         if Ctx.IsRoomHost() then LJ.ResetMagState() end
     end)
 end
