@@ -401,11 +401,16 @@ local function IsRemoteControllerAlive(pc)
     return ok
 end
 
-local CtrlCache = { time = -100, localPC = nil, remotes = {} }
+local CtrlCache = {
+    time = -100, localPC = nil, remotes = {},
+    nonCdo = {}, cdo = {},
+    lobbyOpenAt = -100, lobbyOpenVal = false,
+    tunedRep = {},
+}
 
 local function GetAllControllers(forceRefresh)
     local now = os.clock()
-    if (not forceRefresh) and (now - CtrlCache.time) < 0.25 then
+    if (not forceRefresh) and (now - CtrlCache.time) < 0.55 then
         local locOk = (CtrlCache.localPC == nil) or IsActorAlive(CtrlCache.localPC)
         if locOk then
             local validRem = {}
@@ -430,11 +435,19 @@ local function GetAllControllers(forceRefresh)
     if type(list) == "table" then
         for _, pc in ipairs(list) do
             if IsActorAlive(pc) then
-                local isCdo = false
-                pcall(function()
-                    local fn = pc:GetFullName()
-                    if type(fn) == "string" and fn:find("Default__", 1, true) then isCdo = true end
-                end)
+                local addr = pc:GetAddress()
+                local isCdo = CtrlCache.cdo[addr] == true
+                if (not isCdo) and (not CtrlCache.nonCdo[addr]) then
+                    pcall(function()
+                        local fn = pc:GetFullName()
+                        if type(fn) == "string" and fn:find("Default__", 1, true) then
+                            isCdo = true
+                            CtrlCache.cdo[addr] = true
+                        else
+                            CtrlCache.nonCdo[addr] = true
+                        end
+                    end)
+                end
                 if not isCdo then
                     local isLoc = false
                     pcall(function() isLoc = pc:IsLocalController() == true end)
@@ -469,12 +482,23 @@ local function GetHostPawnAndTransform()
 end
 
 local function GetStageStartActorTransform()
-    local mgm = FindFirstOf("BP_MapGenerateManager_C")
+    if ActiveStageSync and ActiveStageSync.startAnchor then
+        return nil, ActiveStageSync.startAnchor, ActiveStageSync.startRot or { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+    end
+    local gs = Ctx.GetGameState()
+    local mgm = nil
+    if Ctx.SafeIsValid(gs) then pcall(function() mgm = gs.MapGenerateManagerRef end) end
+    if not Ctx.SafeIsValid(mgm) then mgm = FindFirstOf("BP_MapGenerateManager_C") end
     if Ctx.SafeIsValid(mgm) then
         local sa = nil
         pcall(function() sa = mgm["Player Start Actor"] end)
         if Ctx.SafeIsValid(sa) then
-            return sa, GetActorLoc(sa), GetActorRot(sa)
+            local loc, rot = GetActorLoc(sa), GetActorRot(sa)
+            if loc and ActiveStageSync then
+                ActiveStageSync.startAnchor = loc
+                ActiveStageSync.startRot = rot
+            end
+            return sa, loc, rot
         end
     end
     return nil, nil, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
@@ -581,15 +605,12 @@ local function OptimizeStageActorReplication(force)
     if perfMode == 0 then return end
 
     local now = os.clock()
-    if (not force) and (now - LastRepOptTime) < 4.5 then return end
+    if (not force) and (now - LastRepOptTime) < 8.0 then return end
     LastRepOptTime = now
+    if force then CtrlCache.tunedRep = {} end
 
     local playerFreq    = (perfMode == 2) and 20.0 or 30.0
     local playerMinFreq = (perfMode == 2) and 4.0  or 5.0
-    local enemyFreq     = (perfMode == 2) and 15.0 or 20.0
-    local enemyMinFreq  = (perfMode == 2) and 2.0  or 4.0
-    local enemyCullDist = (perfMode == 2) and 5500.0 or 7500.0 -- 55m / 75m (vanilla is 150m = whole map!)
-    local enemyCullSq   = enemyCullDist * enemyCullDist
 
     local tunedPlayers, tunedEnemies = 0, 0
 
@@ -599,28 +620,65 @@ local function OptimizeStageActorReplication(force)
         if type(list) ~= "table" then return end
         for _, p in ipairs(list) do
             if IsActorAlive(p) then
-                pcall(function()
-                    local curF = tonumber(p.NetUpdateFrequency) or 100.0
-                    if curF > playerFreq + 0.5 then
-                        p:SetNetUpdateFrequency(playerFreq)
-                        p:SetMinNetUpdateFrequency(playerMinFreq)
-                        tunedPlayers = tunedPlayers + 1
-                    end
-                end)
+                local addr = p:GetAddress()
+                if CtrlCache.tunedRep[addr] ~= playerFreq then
+                    pcall(function()
+                        local curF = tonumber(p.NetUpdateFrequency) or 100.0
+                        if curF > playerFreq + 0.5 then
+                            p:SetNetUpdateFrequency(playerFreq)
+                            p:SetMinNetUpdateFrequency(playerMinFreq)
+                            tunedPlayers = tunedPlayers + 1
+                        end
+                        CtrlCache.tunedRep[addr] = playerFreq
+                    end)
+                end
             end
         end
     end)
 
-    -- 2. Cap SC2EnemyCharacter NetUpdateFrequency (100Hz -> 20/15Hz) + Distance Relevancy Cull (150m -> 75m/55m) for non-AlwaysRelevant enemies!
+    -- 2. Dynamic Density-Scaled Enemy Replication (cuts ListenServer CPU & Guest EOS bandwidth 50-70% when 20-80+ enemies are active!)
+    local enemyFreq, enemyMinFreq, enemyCullDist = (perfMode == 2) and 15.0 or 20.0, (perfMode == 2) and 2.0 or 4.0, (perfMode == 2) and 5500.0 or 7500.0
     if ActiveStageSync then
         pcall(function()
             local enemies = FindAllOf("SC2EnemyCharacter")
             if type(enemies) ~= "table" then return end
+            local liveEnemies = {}
             for _, e in ipairs(enemies) do
                 if IsActorAlive(e) then
+                    local addr = e:GetAddress()
+                    if not CtrlCache.cdo[addr] then
+                        if not CtrlCache.nonCdo[addr] then
+                            local fn = ""
+                            pcall(function() fn = e:GetFullName() end)
+                            if type(fn) == "string" and fn:find("Default__", 1, true) then
+                                CtrlCache.cdo[addr] = true
+                            else
+                                CtrlCache.nonCdo[addr] = true
+                            end
+                        end
+                        if CtrlCache.nonCdo[addr] then
+                            liveEnemies[#liveEnemies + 1] = e
+                        end
+                    end
+                end
+            end
+            local eCnt = #liveEnemies
+            if eCnt > 35 then
+                enemyFreq     = (perfMode == 2) and 10.0 or 12.0
+                enemyMinFreq  = 2.0
+                enemyCullDist = (perfMode == 2) and 3800.0 or 5000.0
+            elseif eCnt > 15 then
+                enemyFreq     = (perfMode == 2) and 12.0 or 15.0
+                enemyMinFreq  = 2.0
+                enemyCullDist = (perfMode == 2) and 4500.0 or 6000.0
+            end
+            local enemyCullSq = enemyCullDist * enemyCullDist
+            local repSig = enemyFreq * 10000 + math.floor(enemyCullDist)
+
+            for _, e in ipairs(liveEnemies) do
+                local addr = e:GetAddress()
+                if CtrlCache.tunedRep[addr] ~= repSig then
                     pcall(function()
-                        local fn = e:GetFullName()
-                        if type(fn) == "string" and fn:find("Default__", 1, true) then return end
                         local curF = tonumber(e.NetUpdateFrequency) or 100.0
                         local changed = false
                         if curF > enemyFreq + 0.5 then
@@ -635,6 +693,7 @@ local function OptimizeStageActorReplication(force)
                                 changed = true
                             end
                         end
+                        CtrlCache.tunedRep[addr] = repSig
                         if changed then tunedEnemies = tunedEnemies + 1 end
                     end)
                 end
@@ -657,7 +716,7 @@ local function OptimizeMultiplayerNetBandwidth(force)
     local now = os.clock()
     local _, remotes = GetAllControllers()
     local remCnt = #remotes
-    if (not force) and (remCnt == LastNetOptConnCount) and (now - LastNetOptTime) < 5.0 then
+    if (not force) and (remCnt == LastNetOptConnCount) and (now - LastNetOptTime) < 10.0 then
         return
     end
     LastNetOptTime = now
@@ -787,23 +846,43 @@ local function CullRemotePlayerDynamicShadows(mode)
     local disableLightShadows = (mode >= 1)
     local disableMeshShadows  = (mode >= 2)
     local touched = 0
+    local lightCls = StaticFindObject("/Script/Engine.LightComponentBase")
 
+    -- Iterate ONLY remote BP_Player_C pawns (2-16 actors) instead of scanning all 600+ map LightComponentBase objects!
     pcall(function()
-        local lights = FindAllOf("LightComponentBase")
-        if type(lights) == "table" then
-            for _, lc in ipairs(lights) do
-                if Ctx.SafeIsValid(lc) then
-                    pcall(function()
-                        local owner = lc:GetOwner()
-                        if Ctx.SafeIsValid(owner) and owner:GetAddress() ~= localPawnAddr then
-                            local onm = owner:GetFullName()
-                            if type(onm) == "string" and onm:find("BP_Player", 1, true) then
+        local pawns = FindAllOf("BP_Player_C")
+        if type(pawns) ~= "table" then return end
+        for _, p in ipairs(pawns) do
+            if IsActorAlive(p) and p:GetAddress() ~= localPawnAddr then
+                if Ctx.SafeIsValid(lightCls) and p.K2_GetComponentsByClass then
+                    local okC, comps = pcall(function() return p:K2_GetComponentsByClass(lightCls) end)
+                    if okC and comps then
+                        local function handleLight(lc)
+                            if not Ctx.SafeIsValid(lc) then return end
+                            pcall(function()
                                 local wantCast = not disableLightShadows
                                 if (lc.CastShadows == true) ~= wantCast then
                                     lc:SetCastShadows(wantCast)
                                     lc.CastDynamicShadows = wantCast
                                     touched = touched + 1
                                 end
+                            end)
+                        end
+                        if type(comps) == "table" then
+                            for _, lc in ipairs(comps) do handleLight(lc) end
+                        else
+                            pcall(function() comps:ForEach(function(_, elem) handleLight(elem:get()) end) end)
+                        end
+                    end
+                end
+                if mode == 0 or disableMeshShadows then
+                    pcall(function()
+                        local mesh = p.Mesh
+                        if Ctx.SafeIsValid(mesh) then
+                            local wantCast = not disableMeshShadows
+                            if (mesh.CastShadow == true) ~= wantCast then
+                                mesh:SetCastShadow(wantCast)
+                                touched = touched + 1
                             end
                         end
                     end)
@@ -811,28 +890,6 @@ local function CullRemotePlayerDynamicShadows(mode)
             end
         end
     end)
-
-    if mode == 0 or disableMeshShadows then
-        pcall(function()
-            local pawns = FindAllOf("BP_Player_C")
-            if type(pawns) == "table" then
-                for _, p in ipairs(pawns) do
-                    if IsActorAlive(p) and p:GetAddress() ~= localPawnAddr then
-                        pcall(function()
-                            local mesh = p.Mesh
-                            if Ctx.SafeIsValid(mesh) then
-                                local wantCast = not disableMeshShadows
-                                if (mesh.CastShadow == true) ~= wantCast then
-                                    mesh:SetCastShadow(wantCast)
-                                    touched = touched + 1
-                                end
-                            end
-                        end)
-                    end
-                end
-            end
-        end)
-    end
     return touched
 end
 
@@ -894,7 +951,7 @@ local function ApplyLocalLowSpecPerfMode(force)
         local culled = CullRemotePlayerDynamicShadows(mode)
         LastRemoteLightCullTime = now
         Ctx.Log("MultiExpand: Applied Local LowSpecPerfMode = %d (remoteShadowComponents=%d)", mode, culled)
-    elseif mode > 0 and (now - LastRemoteLightCullTime) >= 6.0 then
+    elseif mode > 0 and (now - LastRemoteLightCullTime) >= 10.0 then
         LastRemoteLightCullTime = now
         CullRemotePlayerDynamicShadows(mode)
     end
@@ -2302,16 +2359,29 @@ local function GetSessionSub()
 end
 
 local function IsLobbyWidgetOpen()
+    if ActiveStageSync then return false end
+    local now = os.clock()
+    if (now - CtrlCache.lobbyOpenAt) < 0.6 then
+        return CtrlCache.lobbyOpenVal
+    end
     local open = false
     pcall(function()
         local list = FindAllOf("SC2LobbyWidget")
         if type(list) == "table" then
             for _, lw in ipairs(list) do
                 if Ctx.SafeIsValid(lw) then
-                    local fn = ""
-                    pcall(function() fn = lw:GetFullName() end)
-                    if type(fn) == "string" and (not fn:find("Default__", 1, true)) then
-                        if lw:IsInViewport() == true then
+                    local addr = lw:GetAddress()
+                    if not CtrlCache.cdo[addr] then
+                        if not CtrlCache.nonCdo[addr] then
+                            local fn = ""
+                            pcall(function() fn = lw:GetFullName() end)
+                            if type(fn) == "string" and fn:find("Default__", 1, true) then
+                                CtrlCache.cdo[addr] = true
+                            else
+                                CtrlCache.nonCdo[addr] = true
+                            end
+                        end
+                        if CtrlCache.nonCdo[addr] and lw:IsInViewport() == true then
                             open = true
                             break
                         end
@@ -2320,6 +2390,8 @@ local function IsLobbyWidgetOpen()
             end
         end
     end)
+    CtrlCache.lobbyOpenAt = now
+    CtrlCache.lobbyOpenVal = open
     return open
 end
 
@@ -3874,7 +3946,7 @@ local function RunHostMonitorTick()
     TickHostLobbyReopen(gi, now)
 
     -- Keep player-vs-player capsule no-block, UE5 network/replication tuning & local low-spec shadow culling applied!
-    if now - LastNoBlockSweep >= 2.0 then
+    if now - LastNoBlockSweep >= 4.0 then
         LastNoBlockSweep = now
         ApplyPlayerPairNoBlock(false)
         OptimizeMultiplayerNetBandwidth(false)
@@ -6998,8 +7070,8 @@ function M.Init(ctx)
         Ctx.Log("MultiExpand: Waiting for SC2_LobbyNative (or Pure-Lua fallback if DLL not loaded)")
     end
 
-    -- 400ms game-thread monitor for late-join sync, chat translation, anti-void rescue & player no-block
-    LoopOnGameThread(400, function()
+    -- 650ms game-thread monitor for late-join sync, chat translation, anti-void rescue & player no-block
+    LoopOnGameThread(650, function()
         local ok, err = pcall(RunHostMonitorTick)
         if not ok then
             local now = os.clock()

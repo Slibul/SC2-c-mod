@@ -140,10 +140,15 @@ local State = {
     allDecorActors = {},    -- EVERY replicated StaticMeshActor spawned by SpawnReplicatedDecorMesh (zero orphan leaks!)
     spawnedFieldRecords = {}, -- { { cls, loc, kind } } for guaranteed Guest Despawn even after sublevel unload
     exploadMashPlacedEpoch = -1,
+    mapWideStartEpoch = -1,
+    glassMapWideFilled = -1,
     exploadMashBaseRadius = {}, -- [addr] = original unscaled DamageAreaCollision radius
     spawnedExploadMash = {},    -- { { actor, loc, scale } } mod-spawned BP_ExploadMashroom_C for late-joiner sync
     exploadMashSyncedPCs = {},  -- [pcAddr] = levelEpoch (tracks which Guests already received paced pumpkin spawn stream)
     exploadTriggered = {},      -- [actorAddr] = true (prevents double Expload between native overlap & Host proximity guard)
+    exploadPodCache = {},       -- cached static { actor, addr, x, y, z, r2, dmgR2 } -> ZERO FindAllOf/K2_GetActorLocation per 350ms tick!
+    nonCdoAddrs = {},           -- [addr] = true (eliminates repeated GetFullName C++ FString allocations!)
+    cdoAddrs = {},              -- [addr] = true
     stageStartClock = 0,
     guestRpcQueues = {},        -- [pcAddr] = { pc, items = { { fn, epoch, cost } }, head = 1 } (paced anti-overflow Guest queue!)
     removedVanillaExpload = {}, -- { { cls, loc } } Level 8 vanilla hubs removed when enExploadMash==0
@@ -175,6 +180,7 @@ local State = {
     kuonBbKeys = nil,       -- { vec = { FName, ... }, obj = { FName, ... }, logged = bool }
     kuonLastMoveAt = {},    -- [kuonAddr] = os.clock()
     kuonLastDriveAt = 0,
+    kuonCursor = 1,
     kuonDiagLogged = false,
     mpcMainObj = nil,
     nsGlassObj = nil,
@@ -229,7 +235,11 @@ function M.DefaultSettings()
         rangeScaleIdx    = 3, -- 3=100% (기본), 0..11 => 25%..300%
         shadowCount      = 0, -- 0=원본(일반10/최종25), 1..25
         fieldSpawnCount  = 1, -- 1..3
-        exploadMashCount = 0, -- 0=기본(구역당 1개), 1..60
+        exploadMashCount = 0, -- 0=기본(모든 구역 경계), 1..60
+        globalBell       = 0, -- 0=OFF (범위 배율), 1=ON (발동 시 맵 전역)
+        globalGhost      = 0, -- 0=OFF (범위 배율), 1=ON (발동 시 맵 전역)
+        globalGlass      = 0, -- 0=OFF (범위 배율), 1=발동 시 맵 전역, 2=시작부터 맵 전역 (상시)
+        globalMashroom   = 0, -- 0=OFF (범위 배율), 1=발동 시 맵 전역, 2=시작부터 맵 전역 (상시)
     }
 end
 
@@ -261,29 +271,66 @@ function M.NormalizeSettings(tbl, legacyMode)
         out.shadowCount      = ClampInt(tbl.shadowCount, 0, 25, 0)
         out.fieldSpawnCount  = ClampInt(tbl.fieldSpawnCount, 1, 3, 1)
         out.exploadMashCount = ClampInt(tbl.exploadMashCount, 0, 60, 0)
+        out.globalBell       = ClampInt(tbl.globalBell, 0, 1, 0)
+        out.globalGhost      = ClampInt(tbl.globalGhost, 0, 1, 0)
+        out.globalGlass      = ClampInt(tbl.globalGlass, 0, 2, 0)
+        out.globalMashroom   = ClampInt(tbl.globalMashroom, 0, 2, 0)
     end
     return out
 end
 
-function M.GetSettings()
-    if Ctx and Ctx.Config then
-        if type(Ctx.Config.customStageGimmick) ~= "table" then
-            Ctx.Config.customStageGimmick = M.NormalizeSettings(nil, Ctx.Config.stageGimmickMode)
+local function ResolveIsNormalTarget(target)
+    if type(target) == "boolean" then
+        return target
+    end
+    if type(target) == "table" and target.isNormalTab ~= nil then
+        return target.isNormalTab == true
+    end
+    local gi = target
+    if (not gi) and Ctx and type(Ctx.GetGameInstance) == "function" then
+        gi = Ctx.GetGameInstance()
+    end
+    if Ctx and Ctx.SafeIsValid(gi) and Ctx.GAMEMODE_MAIN ~= nil then
+        local gm = tonumber(gi.CurrentGameMode)
+        local lvl = tonumber(gi.CurrentLevel) or 0
+        if gm == Ctx.GAMEMODE_MAIN and lvl >= 4 then
+            return true
         end
-        return Ctx.Config.customStageGimmick
+    end
+    return false
+end
+
+function M.IsNormalTarget(target)
+    return ResolveIsNormalTarget(target)
+end
+
+function M.GetSettings(target)
+    local isNormal = ResolveIsNormalTarget(target)
+    if Ctx and Ctx.Config then
+        if isNormal then
+            if type(Ctx.Config.normalStageGimmick) ~= "table" then
+                Ctx.Config.normalStageGimmick = M.DefaultSettings()
+            end
+            return Ctx.Config.normalStageGimmick
+        else
+            if type(Ctx.Config.customStageGimmick) ~= "table" then
+                Ctx.Config.customStageGimmick = M.NormalizeSettings(nil, Ctx.Config.stageGimmickMode)
+            end
+            return Ctx.Config.customStageGimmick
+        end
     end
     return M.DefaultSettings()
 end
 
-function M.IsStageGimmickEnabled(curLvl)
+function M.IsStageGimmickEnabled(curLvl, target)
     local def = LEVEL_TO_DEF[curLvl]
     if not def then return true end
-    local s = M.GetSettings()
+    local s = M.GetSettings(target)
     return (tonumber(s[def.key]) ~= 0)
 end
 
-function M.GetRangeScale(idx)
-    local s = M.GetSettings()
+function M.GetRangeScale(idx, target)
+    local s = M.GetSettings(target)
     local i = (idx ~= nil) and ClampInt(idx, 0, 11, 3) or ClampInt(s.rangeScaleIdx, 0, 11, 3)
     return RANGE_SCALES[i] or 1.0
 end
@@ -295,8 +342,8 @@ function M.GetRangeScaleLabel(idx)
     return string.format("%d%% (%.2fx)", pct, r)
 end
 
-function M.CountGimmickStates()
-    local s = M.GetSettings()
+function M.CountGimmickStates(target)
+    local s = M.GetSettings(target)
     local offCnt, defCnt, addCnt = 0, 0, 0
     for _, def in ipairs(GIMMICK_DEFS) do
         local v = ClampInt(s[def.key], 0, def.maxVal, 1)
@@ -311,9 +358,30 @@ function M.CountGimmickStates()
     return offCnt, defCnt, addCnt, #GIMMICK_DEFS
 end
 
-function M.IsModified()
-    local s = M.GetSettings()
-    local offCnt, _, addCnt = M.CountGimmickStates()
+local MAP_WIDE_RADIUS = 50000.0 -- 500m covers 100% of even the largest 6x6 generated map!
+
+local function IsKindMapWide(kind, target)
+    local s = M.GetSettings(target)
+    if kind == "bell"     then return ClampInt(s.globalBell, 0, 1, 0) >= 1 end
+    if kind == "ghost"    then return ClampInt(s.globalGhost, 0, 1, 0) >= 1 end
+    if kind == "glass"    then return ClampInt(s.globalGlass, 0, 2, 0) >= 1 end
+    if kind == "mashroom" then return ClampInt(s.globalMashroom, 0, 2, 0) >= 1 end
+    return false
+end
+
+local function CountMapWideEnabled(target)
+    local s = M.GetSettings(target)
+    local c = 0
+    if ClampInt(s.globalBell, 0, 1, 0) >= 1 then c = c + 1 end
+    if ClampInt(s.globalGhost, 0, 1, 0) >= 1 then c = c + 1 end
+    if ClampInt(s.globalGlass, 0, 2, 0) >= 1 then c = c + 1 end
+    if ClampInt(s.globalMashroom, 0, 2, 0) >= 1 then c = c + 1 end
+    return c
+end
+
+function M.IsModified(target)
+    local s = M.GetSettings(target)
+    local offCnt, _, addCnt = M.CountGimmickStates(target)
     return (offCnt > 0)
         or (addCnt > 0)
         or (s.gardianCount ~= 0)
@@ -322,11 +390,12 @@ function M.IsModified()
         or (s.shadowCount ~= 0)
         or (s.fieldSpawnCount > 1)
         or (s.exploadMashCount ~= 0)
+        or (CountMapWideEnabled(target) > 0)
 end
 
-function M.GetShortSummary()
-    local s = M.GetSettings()
-    local offCnt, defCnt, addCnt, total = M.CountGimmickStates()
+function M.GetShortSummary(target)
+    local s = M.GetSettings(target)
+    local offCnt, defCnt, addCnt, total = M.CountGimmickStates(target)
     local parts = {}
     if offCnt == total then
         parts[#parts + 1] = T("전체 OFF")
@@ -341,6 +410,10 @@ function M.GetShortSummary()
     local r = M.GetRangeScale(s.rangeScaleIdx)
     if math.abs(r - 1.0) > 0.01 then
         parts[#parts + 1] = T("범위%d%%", math.floor(r * 100 + 0.5))
+    end
+    local gw = CountMapWideEnabled(target)
+    if gw > 0 then
+        parts[#parts + 1] = T("전역%d", gw)
     end
     if s.gardianCount > 0 then
         parts[#parts + 1] = T("인형%d", s.gardianCount)
@@ -367,10 +440,14 @@ local function StateLabelShort(val, maxVal)
 end
 
 function M.ToggleCurrentOrAllFromAdmin(gi)
-    local s = M.GetSettings()
+    local isNormal = ResolveIsNormalTarget(gi)
+    local s = M.GetSettings(isNormal)
     local curLvl = (Ctx and Ctx.SafeIsValid(gi)) and (tonumber(gi.CurrentLevel) or 0) or 0
     local defs = LEVEL_TO_DEFS[curLvl]
     local msg = ""
+    if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 then
+        Ctx.Config.normalStageGimmickEnabled = 1
+    end
     if defs and #defs > 0 then
         local first = defs[1]
         local cur = ClampInt(s[first.key], 0, first.maxVal, 1)
@@ -387,7 +464,7 @@ function M.ToggleCurrentOrAllFromAdmin(gi)
         end
         msg = string.format("%s: %s", table.concat(names, " / "), StateLabelShort(nextVal, first.maxVal))
     else
-        local offCnt, _, addCnt = M.CountGimmickStates()
+        local offCnt, _, addCnt = M.CountGimmickStates(isNormal)
         local nextVal
         if addCnt > 0 then
             nextVal = 0
@@ -396,7 +473,7 @@ function M.ToggleCurrentOrAllFromAdmin(gi)
         else
             nextVal = 2
         end
-        M.SetAllGimmicksMode(nextVal)
+        M.SetAllGimmicksMode(nextVal, isNormal)
         if nextVal == 2 then
             msg = T("곡옥 스테이지 기믹: 전체 추가 (모든 스테이지 발동)")
         elseif nextVal == 0 then
@@ -410,8 +487,8 @@ function M.ToggleCurrentOrAllFromAdmin(gi)
     return msg
 end
 
-function M.SetAllGimmicksMode(val)
-    local s = M.GetSettings()
+function M.SetAllGimmicksMode(val, target)
+    local s = M.GetSettings(target)
     for _, def in ipairs(GIMMICK_DEFS) do
         if val == 2 then
             s[def.key] = (def.maxVal >= 2) and 2 or 1
@@ -425,15 +502,21 @@ function M.SetAllGimmicksMode(val)
     return s
 end
 
-function M.SetAllGimmicksEnabled(val)
-    return M.SetAllGimmicksMode((val == 0) and 0 or 1)
+function M.SetAllGimmicksEnabled(val, target)
+    return M.SetAllGimmicksMode((val == 0) and 0 or 1, target)
 end
 
-function M.ResetToDefaults()
+function M.ResetToDefaults(target)
+    local isNormal = ResolveIsNormalTarget(target)
     local def = M.DefaultSettings()
     if Ctx and Ctx.Config then
-        Ctx.Config.customStageGimmick = def
-        Ctx.Config.stageGimmickMode = 0
+        if isNormal then
+            Ctx.Config.normalStageGimmick = def
+            Ctx.Config.normalStageGimmickEnabled = 0
+        else
+            Ctx.Config.customStageGimmick = def
+            Ctx.Config.stageGimmickMode = 0
+        end
         if type(Ctx.SaveConfig) == "function" then pcall(Ctx.SaveConfig) end
     end
     return def
@@ -456,8 +539,7 @@ end
 
 function M.CanRun(gi)
     if not Ctx or not Ctx.SafeIsValid(gi) then return false end
-    if not M.IsModified() then return false end
-    -- Allow Custom Game ALWAYS, or Normal MainGame ONLY when normalStageGimmickEnabled == 1.
+    -- Allow Custom Game (using customStageGimmick) OR Normal MainGame when normalStageGimmickEnabled == 1 (using normalStageGimmick).
     -- Strictly NEVER runs in Magatama Challenge (1), Vanilla Marathon (3), Challenge (4), Score Attack, or Boss stages!
     local curGm = tonumber(gi.CurrentGameMode) or 0
     local isCustom = (curGm == Ctx.GAMEMODE_CUSTOM)
@@ -469,6 +551,7 @@ function M.CanRun(gi)
     if curLvl < 4 or curLvl == 9 or curLvl == 13 or curLvl == 14 or curLvl == 17 then
         return false
     end
+    if not M.IsModified(isNormalEnabled) then return false end
     if IsScoreAttackActive(gi) then return false end
     if Ctx.IsMultiplayer(gi) and (not Ctx.IsRoomHost()) then return false end
     return true
@@ -910,10 +993,25 @@ local function BroadcastMpcScalarToGuests(kml, mpc, kind, paramNameStr, val, for
     end)
 end
 
-local function SyncFieldMpcAndLight(actor, kind, rangeScale, isFinal)
-    if not Ctx.SafeIsValid(actor) or math.abs(rangeScale - 1.0) <= 0.01 then return end
+local function FixVineActorBounds(actor)
+    if not IsActorAlive(actor) then return end
+    pcall(function()
+        local smc = actor.HiganbanaVine
+        if Ctx.SafeIsValid(smc) then
+            smc.bNeverDistanceCull = true
+            smc.bAllowCullDistanceVolume = false
+            smc.bUseAsOccluder = false
+            smc:SetCullDistance(0.0)
+            smc:SetBoundsScale(8.0)
+        end
+    end)
+end
 
-    -- 1) Scale PointLight attenuation cleanly without runaway double-scaling
+local function SyncFieldMpcAndLight(actor, kind, rangeScale, isFinal)
+    local isWide = IsKindMapWide(kind)
+    if not Ctx.SafeIsValid(actor) or ((not isWide) and math.abs(rangeScale - 1.0) <= 0.01) then return end
+
+    -- 1) Scale PointLight attenuation gently (keep normal brightness even in Map-Wide mode!)
     pcall(function()
         local pl = actor.PointLight
         if Ctx.SafeIsValid(pl) then
@@ -925,7 +1023,8 @@ local function SyncFieldMpcAndLight(actor, kind, rangeScale, isFinal)
                     State.lightBaseAtten[aAddr] = curAtt
                     baseAtt = curAtt
                 end
-                local targetAtt = math.max(50.0, math.min(6000.0, baseAtt * rangeScale))
+                local lightMult = isWide and 1.5 or rangeScale
+                local targetAtt = math.max(50.0, math.min(6000.0, baseAtt * lightMult))
                 if math.abs(curAtt - targetAtt) > 5.0 then
                     pl:SetAttenuationRadius(targetAtt)
                 end
@@ -947,7 +1046,7 @@ local function SyncFieldMpcAndLight(actor, kind, rangeScale, isFinal)
             scaledR   = tonumber(sp:GetScaledSphereRadius()) or 0
         end
     end)
-    if unscaledR <= 1.0 then return end
+    if (not isWide) and unscaledR <= 1.0 then return end
 
     local fealdIdx = nil
     pcall(function() fealdIdx = tonumber(actor["Feald Index"]) end)
@@ -967,10 +1066,17 @@ local function SyncFieldMpcAndLight(actor, kind, rangeScale, isFinal)
         if matchIdx then
             pcall(function()
                 local curVal = tonumber(kml:GetScalarParameterValue(actor, mpc, rec.fname)) or 0
-                if curVal > 1.0 then
+                local finalVal = curVal
+                if isWide then
+                    if curVal > 1.0 or isFinal then
+                        finalVal = MAP_WIDE_RADIUS
+                        kml:SetScalarParameterValue(actor, mpc, rec.fname, finalVal)
+                    else
+                        return
+                    end
+                elseif curVal > 1.0 then
                     local distToUnscaled = math.abs(curVal - unscaledR)
                     local distToScaled   = math.abs(curVal - scaledR)
-                    local finalVal = curVal
                     -- Only scale when BP wrote unscaled radius (never double-multiply!)
                     if distToUnscaled <= distToScaled and distToUnscaled <= math.max(30.0, unscaledR * 0.35) then
                         finalVal = curVal * rangeScale
@@ -978,22 +1084,24 @@ local function SyncFieldMpcAndLight(actor, kind, rangeScale, isFinal)
                     elseif not (distToScaled <= math.max(30.0, scaledR * 0.35)) then
                         return
                     end
-                    BroadcastMpcScalarToGuests(kml, mpc, kind, rec.nameStr, finalVal, isFinal == true)
-                    if isFinal then
-                        -- Confirming pulses after guest's local timeline finishes (accounts for 50~400ms network latency)
-                        local myEpoch = State.levelEpoch
-                        local pName = rec.nameStr
-                        DelayOnGameThread(280, function()
-                            if State.levelEpoch == myEpoch then
-                                BroadcastMpcScalarToGuests(kml, mpc, kind, pName, finalVal, true)
-                            end
-                        end)
-                        DelayOnGameThread(650, function()
-                            if State.levelEpoch == myEpoch then
-                                BroadcastMpcScalarToGuests(kml, mpc, kind, pName, finalVal, true)
-                            end
-                        end)
-                    end
+                else
+                    return
+                end
+                BroadcastMpcScalarToGuests(kml, mpc, kind, rec.nameStr, finalVal, isFinal == true)
+                if isFinal then
+                    -- Confirming pulses after guest's local timeline finishes (accounts for 50~400ms network latency)
+                    local myEpoch = State.levelEpoch
+                    local pName = rec.nameStr
+                    DelayOnGameThread(280, function()
+                        if State.levelEpoch == myEpoch then
+                            BroadcastMpcScalarToGuests(kml, mpc, kind, pName, finalVal, true)
+                        end
+                    end)
+                    DelayOnGameThread(650, function()
+                        if State.levelEpoch == myEpoch then
+                            BroadcastMpcScalarToGuests(kml, mpc, kind, pName, finalVal, true)
+                        end
+                    end)
                 end
             end)
         end
@@ -1029,11 +1137,12 @@ local function ApplyRangeOrOffToActor(actor, kind, curLvl)
     local addr = actor:GetAddress()
     local isOff = IsActorKindDisabled(kind, curLvl)
     local r = M.GetRangeScale()
+    local isWide = IsKindMapWide(kind)
     local prev = State.processedActors[addr]
-    if prev and prev.epoch == State.levelEpoch and prev.off == isOff and math.abs((prev.scale or 1.0) - r) < 0.01 then
+    if prev and prev.epoch == State.levelEpoch and prev.off == isOff and prev.wide == isWide and math.abs((prev.scale or 1.0) - r) < 0.01 then
         return
     end
-    State.processedActors[addr] = { epoch = State.levelEpoch, scale = r, off = isOff }
+    State.processedActors[addr] = { epoch = State.levelEpoch, scale = r, off = isOff, wide = isWide }
 
     if isOff then
         if kind == "glass" or kind == "mashroom" then
@@ -1098,65 +1207,93 @@ local function ApplyRangeOrOffToActor(actor, kind, curLvl)
         return
     end
 
-    if math.abs(r - 1.0) <= 0.01 then return end
+    if kind == "vine" then
+        -- BP_Higurashi_Vine_C is a corridor visual mesh using WPO growth; keep 1.0x scale and widen bounds so camera angles never cull it!
+        FixVineActorBounds(actor)
+        return
+    end
 
-    if kind == "glass" or kind == "bell" then
-        -- BP_Level7_GlassFeald (SphereCollision + temp PointLight) & School_MagatamaBell (AreaCollision + Audio)
-        -- have NO visual mesh or Niagara component, so scaling the actor cleanly scales trigger radius only!
-        local scaleArg = string.format("(X=%.3f,Y=%.3f,Z=%.3f)", r, r, r)
-        pcall(function() actor:SetActorScale3D({ X = r, Y = r, Z = r }) end)
+    if (not isWide) and math.abs(r - 1.0) <= 0.01 then return end
+
+    if kind == "glass" then
+        -- Keep root actor at 1.0x on Host and scale SphereCollision (Map-Wide=50,000cm or r);
+        -- BP_Level7_GlassFeald has NO visual mesh/Niagara, so Guest SetActorScale3D scales ONLY damage sphere cleanly!
+        pcall(function()
+            if Ctx.SafeIsValid(actor.SphereCollision) then
+                if isWide then
+                    actor.SphereCollision:SetSphereRadius(MAP_WIDE_RADIUS, true)
+                else
+                    actor.SphereCollision:SetRelativeScale3D({ X = r, Y = r, Z = r })
+                end
+            end
+        end)
+        local guestScale = isWide and 25.0 or r
+        local scaleArg = string.format("(X=%.3f,Y=%.3f,Z=%.3f)", guestScale, guestScale, guestScale)
         BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
         DelayOnGameThread(250, function()
             if Ctx.SafeIsValid(actor) then
                 BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
             end
         end)
-        if kind == "glass" then
-            SyncFieldMpcAndLight(actor, kind, r, false)
-        end
-    elseif kind == "mashroom" then
-        -- NEVER scale root actor of BP_Level8_MashroomArea_C (blows up NS_Level8_MashroomArea spores to 300%!).
-        -- Scale ONLY SphereCollision + dedicated MPC floor radius; EnforceCrossStageZones syncs Guest stamina!
+        SyncFieldMpcAndLight(actor, kind, r, isWide)
+    elseif kind == "bell" then
+        -- School_MagatamaBell has NO visual mesh (AreaCollision + Audio only); scale AreaCollision directly on Host
+        -- and scale invisible sphere actor on Guests (25x = ~500m Map-Wide) so Bell triggers across the entire map!
         pcall(function()
-            if Ctx.SafeIsValid(actor.SphereCollision) then
-                actor.SphereCollision:SetRelativeScale3D({ X = r, Y = r, Z = r })
+            if Ctx.SafeIsValid(actor.AreaCollision) then
+                if isWide then
+                    actor.AreaCollision:SetSphereRadius(MAP_WIDE_RADIUS, true)
+                else
+                    actor.AreaCollision:SetRelativeScale3D({ X = r, Y = r, Z = r })
+                end
             end
         end)
-        SyncFieldMpcAndLight(actor, kind, r, false)
+        local guestScale = isWide and 25.0 or r
+        local scaleArg = string.format("(X=%.3f,Y=%.3f,Z=%.3f)", guestScale, guestScale, guestScale)
+        BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
+        DelayOnGameThread(250, function()
+            if Ctx.SafeIsValid(actor) then
+                BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
+            end
+        end)
+    elseif kind == "mashroom" then
+        -- NEVER scale root actor of BP_Level8_MashroomArea_C (keeps NS_Level8_MashroomArea particles at normal 1.0x!).
+        -- Scale ONLY SphereCollision (Map-Wide=50,000cm or r) + dedicated MPC floor radius; EnforceCrossStageZones syncs Guest stamina!
+        pcall(function()
+            if Ctx.SafeIsValid(actor.SphereCollision) then
+                if isWide then
+                    actor.SphereCollision:SetSphereRadius(MAP_WIDE_RADIUS, true)
+                else
+                    actor.SphereCollision:SetRelativeScale3D({ X = r, Y = r, Z = r })
+                end
+            end
+        end)
+        SyncFieldMpcAndLight(actor, kind, r, isWide)
     elseif kind == "ghost" then
-        -- NEVER scale root actor of BP_Level4_Ghost_C (blows up Ghost mesh & NS_GhostScream to 300%!).
-        -- Scale ONLY its Sphere trigger collision!
+        -- NEVER scale root actor of BP_Level4_Ghost_C (keeps Ghost mesh & NS_GhostScream at normal 1.0x!).
+        -- Scale ONLY its Sphere trigger collision (Map-Wide=50,000cm or r)!
         pcall(function()
             if Ctx.SafeIsValid(actor.Sphere) then
-                actor.Sphere:SetRelativeScale3D({ X = r, Y = r, Z = r })
+                if isWide then
+                    actor.Sphere:SetSphereRadius(MAP_WIDE_RADIUS, true)
+                else
+                    actor.Sphere:SetRelativeScale3D({ X = r, Y = r, Z = r })
+                end
             end
         end)
     elseif kind == "expload_mash" then
-        -- Clamp actor visual scale to 0.4..2.0x so narrow corridors stay passable; expand DamageAreaCollision beyond 2.0x!
-        local visScale = math.max(0.4, math.min(2.0, r))
-        local scaleArg = string.format("(X=%.3f,Y=%.3f,Z=%.3f)", visScale, visScale, visScale)
-        pcall(function() actor:SetActorScale3D({ X = visScale, Y = visScale, Z = visScale }) end)
-        BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
-        DelayOnGameThread(250, function()
-            if Ctx.SafeIsValid(actor) then
-                BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
+        -- NEVER scale root actor / pumpkin meshes (always keep normal 1.0x visual size!); expand ONLY DamageAreaCollision!
+        pcall(function()
+            local dmgCol = actor.DamageAreaCollision
+            if Ctx.SafeIsValid(dmgCol) and dmgCol.GetUnscaledSphereRadius then
+                local baseR = State.exploadMashBaseRadius[addr]
+                if not baseR or baseR <= 1.0 then
+                    baseR = tonumber(dmgCol:GetUnscaledSphereRadius()) or 300.0
+                    State.exploadMashBaseRadius[addr] = baseR
+                end
+                dmgCol:SetSphereRadius(baseR * r, true)
             end
         end)
-        if r > visScale + 0.01 then
-            pcall(function()
-                local dmgCol = actor.DamageAreaCollision
-                if Ctx.SafeIsValid(dmgCol) and dmgCol.GetUnscaledSphereRadius then
-                    local baseR = State.exploadMashBaseRadius[addr]
-                    if not baseR or baseR <= 1.0 then
-                        baseR = tonumber(dmgCol:GetUnscaledSphereRadius()) or 300.0
-                        State.exploadMashBaseRadius[addr] = baseR
-                    end
-                    dmgCol:SetSphereRadius(baseR * (r / visScale), true)
-                end
-            end)
-        end
-    elseif kind == "vine" then
-        -- BP_Higurashi_Vine_C is a corridor visual mesh; keep strictly 1.0x so it never clips walls/ceilings!
     elseif kind == "rain" then
         -- NEVER scale root actor of BP_RainCurseArea_C with Z=1.0:
         --   1) Shifts AreaCollision/RainEffectCollision (+TileSize/2) off-center
@@ -1289,15 +1426,63 @@ local function CountLiveActors(className)
     if type(arr) == "table" then
         for _, a in ipairs(arr) do
             if IsActorAlive(a) then
-                local fn = ""
-                pcall(function() fn = a:GetFullName() end)
-                if type(fn) ~= "string" or (not fn:find("Default__", 1, true)) then
-                    live[#live + 1] = a
+                local addr = a:GetAddress()
+                if not State.cdoAddrs[addr] then
+                    if not State.nonCdoAddrs[addr] then
+                        local fn = ""
+                        pcall(function() fn = a:GetFullName() end)
+                        if type(fn) == "string" and fn:find("Default__", 1, true) then
+                            State.cdoAddrs[addr] = true
+                        else
+                            State.nonCdoAddrs[addr] = true
+                        end
+                    end
+                    if State.nonCdoAddrs[addr] then
+                        live[#live + 1] = a
+                    end
                 end
             end
         end
     end
     return live
+end
+
+local function CacheExploadPod(em, optLoc, rangeR)
+    if not IsActorAlive(em) then return end
+    local addr = em:GetAddress()
+    if State.exploadTriggered[addr] or State.exploadPodCache[addr] then return end
+    local el = optLoc or GetActorLocSafe(em)
+    if not el then return end
+    local trigR = 115.0
+    pcall(function()
+        local tc = em.TriggerCollision
+        if IsUObjectLive(tc) then
+            if tc.GetScaledBoxExtent then
+                local ext = tc:GetScaledBoxExtent()
+                if ext then trigR = math.max(tonumber(ext.X) or 0.0, tonumber(ext.Y) or 0.0) end
+            elseif tc.GetScaledSphereRadius then
+                trigR = tonumber(tc:GetScaledSphereRadius()) or 0.0
+            end
+        end
+    end)
+    if trigR < 40.0 then trigR = 115.0 end
+    trigR = math.max(95.0, math.min(180.0, trigR))
+    local dmgR = 250.0 * (rangeR or M.GetRangeScale())
+    pcall(function()
+        if Ctx.SafeIsValid(em.DamageAreaCollision) and em.DamageAreaCollision.GetScaledSphereRadius then
+            local sr = tonumber(em.DamageAreaCollision:GetScaledSphereRadius()) or 0.0
+            if sr > 50.0 then dmgR = sr end
+        end
+    end)
+    State.exploadPodCache[addr] = {
+        actor = em,
+        addr = addr,
+        x = el.X or 0.0,
+        y = el.Y or 0.0,
+        z = el.Z or 0.0,
+        r2 = trigR * trigR,
+        dmgR2 = dmgR * dmgR,
+    }
 end
 
 local function RefreshKnownEnemySnapshots()
@@ -1728,47 +1913,78 @@ local function SpawnGardiansRandomNearby(em, gs, magLoc, toSpawn, cap)
     -- Verify at least one corridor tile sits within vanilla GetRandomTileByDistance(1000..2000cm)
     -- so SpawnLevel5Gardians(SpawnAtPosision=false) never falls back to (0,0,88).
     local hasVanillaTile = (#PickNearbyCorridorTiles(tiles, magLoc, 1000.0, 2000.0, 1, 0) > 0)
+    local myEpoch = State.levelEpoch
 
-    local spawnedOk = false
-    if hasVanillaTile then
-        State.inHook = true
-        local okG, errG = pcall(function() em:SpawnLevel5Gardians(magLoc, toSpawn, false, false) end)
-        State.inHook = false
-        spawnedOk = okG
-        if not okG then
-            LogAlwaysSafe("StageGimmick WARN: SpawnLevel5Gardians(random) failed: %s", tostring(errG))
+    local function spawnWave(waveAmt)
+        if State.levelEpoch ~= myEpoch or (not Ctx.SafeIsValid(em)) or waveAmt <= 0 then return false end
+        local liveNow = #CountLiveActors("BP_Enemy_Level5Gardian_C")
+        local allowed = math.min(waveAmt, cap - liveNow)
+        if allowed <= 0 then return false end
+        local okAny = false
+        if hasVanillaTile then
+            State.inHook = true
+            local okG, errG = pcall(function() em:SpawnLevel5Gardians(magLoc, allowed, false, false) end)
+            State.inHook = false
+            okAny = okG
+            if not okG then
+                LogAlwaysSafe("StageGimmick WARN: SpawnLevel5Gardians(random) failed: %s", tostring(errG))
+            end
+        else
+            local picked = PickNearbyCorridorTiles(tiles, magLoc, 450.0, 3200.0, allowed, 150.0)
+            if #picked == 0 and #tiles > 0 then
+                picked = PickNearbyCorridorTiles(tiles, magLoc, 150.0, 99999.0, allowed, 120.0)
+            end
+            State.inHook = true
+            for i = 1, allowed do
+                local t = picked[i] or picked[1]
+                local loc = t and { X = t.X, Y = t.Y, Z = t.Z + 88.0 } or magLoc
+                local okG = pcall(function() em:SpawnLevel5Gardians(loc, 1, true, false) end)
+                if okG then okAny = true end
+            end
+            State.inHook = false
         end
-    else
-        local picked = PickNearbyCorridorTiles(tiles, magLoc, 450.0, 3200.0, toSpawn, 150.0)
-        if #picked == 0 and #tiles > 0 then
-            picked = PickNearbyCorridorTiles(tiles, magLoc, 150.0, 99999.0, toSpawn, 120.0)
-        end
-        State.inHook = true
-        for i = 1, toSpawn do
-            local t = picked[i] or picked[1]
-            local loc = t and { X = t.X, Y = t.Y, Z = t.Z + 88.0 } or magLoc
-            local okG = pcall(function() em:SpawnLevel5Gardians(loc, 1, true, false) end)
-            if okG then spawnedOk = true end
-        end
-        State.inHook = false
+        return okAny
     end
 
-    local myEpoch = State.levelEpoch
-    DelayOnGameThread(240, function()
+    -- Stagger Guardian spawning into max-4 waves every 140ms (eliminates single-frame freeze when count=20..60!)
+    local waveMax = 4
+    local firstWave = math.min(waveMax, toSpawn)
+    local spawnedOk = spawnWave(firstWave)
+    local remaining = toSpawn - firstWave
+    local wMs = 140
+    while remaining > 0 do
+        local chunk = math.min(waveMax, remaining)
+        remaining = remaining - chunk
+        DelayOnGameThread(wMs, function() spawnWave(chunk) end)
+        wMs = wMs + 140
+    end
+
+    DelayOnGameThread(wMs + 180, function()
         if State.levelEpoch ~= myEpoch or not Ctx.SafeIsValid(em) then return end
         local nowLive = #CountLiveActors("BP_Enemy_Level5Gardian_C")
         local deficit = math.min(targetTotal - nowLive, cap - nowLive)
         if deficit > 0 then
             local fallbackTiles = PickNearbyCorridorTiles(tiles, magLoc, 450.0, 3200.0, deficit, 150.0)
-            State.inHook = true
-            for i = 1, deficit do
-                local t = fallbackTiles[i] or fallbackTiles[1]
-                local loc = t and { X = t.X, Y = t.Y, Z = t.Z + 88.0 } or magLoc
-                pcall(function() em:SpawnLevel5Gardians(loc, 1, true, false) end)
+            local fMs = 0
+            for startI = 1, deficit, waveMax do
+                local sI = startI
+                local eI = math.min(deficit, startI + waveMax - 1)
+                DelayOnGameThread(fMs, function()
+                    if State.levelEpoch ~= myEpoch or not Ctx.SafeIsValid(em) then return end
+                    State.inHook = true
+                    for i = sI, eI do
+                        local t = fallbackTiles[i] or fallbackTiles[1]
+                        local loc = t and { X = t.X, Y = t.Y, Z = t.Z + 88.0 } or magLoc
+                        pcall(function() em:SpawnLevel5Gardians(loc, 1, true, false) end)
+                    end
+                    State.inHook = false
+                    RefreshKnownEnemySnapshots()
+                end)
+                fMs = fMs + 120
             end
-            State.inHook = false
+        else
+            RefreshKnownEnemySnapshots()
         end
-        RefreshKnownEnemySnapshots()
     end)
     return spawnedOk and toSpawn or 0
 end
@@ -2292,12 +2508,59 @@ local function GetVisibleDecorHostActor(gs)
     return Ctx.SafeIsValid(mgm) and mgm or nil
 end
 
-local function CreateDecorHism(gs, mesh)
+local function RefreshDecorComponentBounds(comp, optBoundsScale, optStartCull, optEndCull)
+    if not Ctx.SafeIsValid(comp) then return end
+    local bScale = optBoundsScale or 3.5
+    local sCull  = optStartCull or 0
+    local eCull  = optEndCull or 0
+    pcall(function()
+        comp.bUseAttachParentBound = false
+        comp.bNeverDistanceCull = (eCull <= 0)
+        comp.bAllowCullDistanceVolume = false
+        comp.bUseAsOccluder = false
+        comp:SetCullDistance((eCull > 0) and eCull or 0.0)
+        if comp.SetCullDistances then comp:SetCullDistances(sCull, eCull) end
+        comp:SetBoundsScale(bScale)
+    end)
+end
+
+-- Batched ISM instance insertion: uses AddInstances(batch, false, true, false) for ONE single C++ buffer
+-- update with ZERO NavMesh rebuilds (10x-30x faster than per-instance AddInstance!), with safe fallback.
+local function FlushInstancesBatch(comp, batch)
+    if (not Ctx.SafeIsValid(comp)) or (not batch) or #batch == 0 then return 0 end
+    local added = 0
+    local beforeCnt = 0
+    pcall(function() beforeCnt = tonumber(comp:GetInstanceCount()) or 0 end)
+    if comp.AddInstances then
+        pcall(function() comp:AddInstances(batch, false, true, false) end)
+        local afterCnt = beforeCnt
+        pcall(function() afterCnt = tonumber(comp:GetInstanceCount()) or beforeCnt end)
+        if afterCnt > beforeCnt then
+            return afterCnt - beforeCnt
+        end
+    end
+    for _, xf in ipairs(batch) do
+        pcall(function()
+            local idxRes = comp:AddInstance(xf, true)
+            if idxRes == nil and comp.AddInstanceWorldSpace then
+                comp:AddInstanceWorldSpace(xf)
+            end
+            added = added + 1
+        end)
+    end
+    return added
+end
+
+local function CreateDecorHism(gs, mesh, optBoundsScale, optStartCull, optEndCull)
     if not Ctx.SafeIsValid(mesh) then return nil end
     local hostActor = GetVisibleDecorHostActor(gs)
     if not Ctx.SafeIsValid(hostActor) then return nil end
-    local hismCls = StaticFindObject("/Script/Engine.HierarchicalInstancedStaticMeshComponent")
-    if not Ctx.SafeIsValid(hismCls) then return nil end
+    -- Prefer UInstancedStaticMeshComponent (unified sector bounding box -> ZERO HISM per-cluster view-angle popping!)
+    local ismCls = StaticFindObject("/Script/Engine.InstancedStaticMeshComponent")
+    if not Ctx.SafeIsValid(ismCls) then
+        ismCls = StaticFindObject("/Script/Engine.HierarchicalInstancedStaticMeshComponent")
+    end
+    if not Ctx.SafeIsValid(ismCls) then return nil end
     local idXf = {
         Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
         Translation = { X = 0.0, Y = 0.0, Z = 0.0 },
@@ -2305,12 +2568,13 @@ local function CreateDecorHism(gs, mesh)
     }
     local hism = nil
     pcall(function()
-        hism = hostActor:AddComponentByClass(hismCls, false, idXf, false)
+        hism = hostActor:AddComponentByClass(ismCls, false, idXf, false)
         if Ctx.SafeIsValid(hism) then
             pcall(function() hism:SetMobility(2) end) -- Movable
             pcall(function() hism:SetCollisionEnabled(0) end) -- NoCollision
             pcall(function() hism:SetCastShadow(false) end)
             pcall(function() hism:SetStaticMesh(mesh) end)
+            RefreshDecorComponentBounds(hism, optBoundsScale, optStartCull, optEndCull)
             pcall(function() hism:SetVisibility(true, true) end)
             pcall(function() hism:SetHiddenInGame(false, true) end)
         end
@@ -2962,8 +3226,15 @@ local function DriveKuonDuringVineBloom(gi, gs, forceRetarget)
         return 0
     end
 
+    -- Round-robin at most 5 Kuons per tick so 30+ Kuons NEVER trigger 30 synchronous NavMesh pathfinds in 1 frame!
+    local totalK = #kuons
+    local maxPerTick = forceRetarget and math.min(totalK, 8) or math.min(totalK, 5)
+    local startIdx = ((State.kuonCursor or 1) - 1) % totalK + 1
+    State.kuonCursor = ((startIdx - 1 + maxPerTick) % totalK) + 1
+
     local driven = 0
-    for _, kuon in ipairs(kuons) do
+    for step = 0, maxPerTick - 1 do
+        local kuon = kuons[((startIdx - 1 + step) % totalK) + 1]
         local aic = nil
         pcall(function() aic = kuon["AIController Enemy Base Ref"] end)
         if not Ctx.SafeIsValid(aic) then
@@ -3062,42 +3333,57 @@ local function TriggerHigurashiVineAt(gi, gs, magLoc, r, curLvl)
             end
 
             local fMeshes = EnsureHiganbanaFlowerMeshes()
-            local vineHism = Ctx.SafeIsValid(vineMesh) and CreateDecorHism(gs, vineMesh) or nil
-            local flowerHism = (#fMeshes > 0) and CreateDecorHism(gs, fMeshes[1].mesh) or nil
-            if Ctx.SafeIsValid(vineHism) then State.vineHisms[#State.vineHisms + 1] = vineHism end
-            if Ctx.SafeIsValid(flowerHism) then State.vineHisms[#State.vineHisms + 1] = flowerHism end
+            -- Group vines & flowers into 2600cm spatial sector ISMs (BoundsScale=3.5 -> ZERO camera-angle popping,
+            -- while off-screen & >50m sectors behind walls are 100% frustum/distance culled by GPU for smooth 60 FPS!)
+            local SECTOR_CM = 2600.0
+            local vineSectors = {}
+            local flowerSectors = {}
+            local function getSectorIsm(mapTbl, meshObj, x, y, sCull, eCull)
+                if not Ctx.SafeIsValid(meshObj) then return nil end
+                local sk = string.format("%d_%d", math.floor((x or 0.0) / SECTOR_CM), math.floor((y or 0.0) / SECTOR_CM))
+                local comp = mapTbl[sk]
+                if not Ctx.SafeIsValid(comp) then
+                    comp = CreateDecorHism(gs, meshObj, 3.5, sCull, eCull)
+                    if Ctx.SafeIsValid(comp) then
+                        mapTbl[sk] = comp
+                        State.vineHisms[#State.vineHisms + 1] = comp
+                    end
+                end
+                return comp
+            end
 
             local fBaseScale = (#fMeshes > 0 and fMeshes[1].scale) and fMeshes[1].scale.X or 1.6
+            local fMesh1 = (#fMeshes > 0) and fMeshes[1].mesh or nil
             local totalTiles = #ordered
             local vineAdded = 0
             local flowerAdded = 0
 
             local function addHostVineRange(fromIdx, toIdx)
                 if State.levelEpoch ~= myEpoch then return end
+                local vBatches = {}
+                local fBatches = {}
                 for i = fromIdx, math.min(toIdx, totalTiles) do
                     local t = ordered[i]
-                    if Ctx.SafeIsValid(vineHism) then
+                    local vComp = getSectorIsm(vineSectors, vineMesh, t.cx, t.cy, 4500, 6000)
+                    if Ctx.SafeIsValid(vComp) then
                         local wScale = (t.tileW or 180.0) / 180.0
-                        local vXf = {
+                        local b = vBatches[vComp]
+                        if not b then b = {}; vBatches[vComp] = b end
+                        b[#b + 1] = {
                             Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
                             Translation = { X = t.cornerX, Y = t.cornerY, Z = t.z },
                             Scale3D = { X = wScale, Y = wScale, Z = 1.0 },
                         }
-                        pcall(function()
-                            local idxRes = vineHism:AddInstance(vXf, true)
-                            if idxRes == nil and vineHism.AddInstanceWorldSpace then
-                                vineHism:AddInstanceWorldSpace(vXf)
-                            end
-                            vineAdded = vineAdded + 1
-                        end)
                     end
-                    -- Scatter 3D Higanbana flower clusters densely on EVERY tile across the entire map!
-                    if Ctx.SafeIsValid(flowerHism) then
+                    local fComp = getSectorIsm(flowerSectors, fMesh1, t.cx, t.cy, 3400, 4600)
+                    if Ctx.SafeIsValid(fComp) then
                         local spread = (t.tileW or 180.0) * 0.34
                         local yaw = math.random() * 6.283185
                         local halfY = yaw * 0.5
                         local sc = fBaseScale * (0.90 + math.random() * 0.50)
-                        local fXf = {
+                        local b = fBatches[fComp]
+                        if not b then b = {}; fBatches[fComp] = b end
+                        b[#b + 1] = {
                             Rotation = { X = 0.0, Y = 0.0, Z = math.sin(halfY), W = math.cos(halfY) },
                             Translation = {
                                 X = t.cx + (math.random() * 2.0 - 1.0) * spread,
@@ -3106,29 +3392,38 @@ local function TriggerHigurashiVineAt(gi, gs, magLoc, r, curLvl)
                             },
                             Scale3D = { X = sc, Y = sc, Z = sc },
                         }
-                        pcall(function()
-                            local idxRes = flowerHism:AddInstance(fXf, true)
-                            if idxRes == nil and flowerHism.AddInstanceWorldSpace then
-                                flowerHism:AddInstanceWorldSpace(fXf)
-                            end
-                            flowerAdded = flowerAdded + 1
-                        end)
                     end
+                end
+                for comp, batch in pairs(vBatches) do
+                    vineAdded = vineAdded + FlushInstancesBatch(comp, batch)
+                end
+                for comp, batch in pairs(fBatches) do
+                    flowerAdded = flowerAdded + FlushInstancesBatch(comp, batch)
                 end
             end
 
-            -- Populate first 260 tiles immediately on Host, then remainder in 220-tile ticks (zero hitch even on huge maps!)
+            local function refreshAllVineSectorBounds()
+                for _, comp in pairs(vineSectors) do RefreshDecorComponentBounds(comp, 3.5, 4500, 6000) end
+                for _, comp in pairs(flowerSectors) do RefreshDecorComponentBounds(comp, 3.5, 3400, 4600) end
+            end
+
+            -- Populate nearest 90 tiles immediately (<1ms via AddInstances!), then smooth 100-tile waves every 45ms!
             if totalTiles > 0 then
-                addHostVineRange(1, 260)
-                if totalTiles > 260 then
-                    local nextStart = 261
-                    local delayMs = 35
+                addHostVineRange(1, 90)
+                refreshAllVineSectorBounds()
+                if totalTiles > 90 then
+                    local nextStart = 91
+                    local delayMs = 45
                     while nextStart <= totalTiles do
                         local sIdx = nextStart
-                        local eIdx = math.min(totalTiles, sIdx + 219)
-                        DelayOnGameThread(delayMs, function() addHostVineRange(sIdx, eIdx) end)
+                        local eIdx = math.min(totalTiles, sIdx + 99)
+                        local isLast = (eIdx >= totalTiles)
+                        DelayOnGameThread(delayMs, function()
+                            addHostVineRange(sIdx, eIdx)
+                            if isLast then refreshAllVineSectorBounds() end
+                        end)
                         nextStart = eIdx + 1
-                        delayMs = delayMs + 35
+                        delayMs = delayMs + 45
                     end
                 end
                 State.vineFullMapSpawned = true
@@ -3178,7 +3473,9 @@ local function TriggerHigurashiVineAt(gi, gs, magLoc, r, curLvl)
             end
 
             local vineInstCnt = 0
-            pcall(function() if Ctx.SafeIsValid(vineHism) then vineInstCnt = tonumber(vineHism:GetInstanceCount()) or 0 end end)
+            for _, comp in pairs(vineSectors) do
+                pcall(function() if Ctx.SafeIsValid(comp) then vineInstCnt = vineInstCnt + (tonumber(comp:GetInstanceCount()) or 0) end end)
+            end
             LogAlwaysSafe("StageGimmick: Full-map Higanbana active (totalTiles=%d, hostInitVines=%d, hismCnt=%d, hostInitFlowers=%d, guestStream=%s)",
                 totalTiles, vineAdded, vineInstCnt, flowerAdded, tostring(hasGuests))
         end
@@ -3314,15 +3611,16 @@ local function DestroyGlassCrystalsForField(fieldAddr)
     return removed
 end
 
-local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
+local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius, isWide)
     if not Ctx.SafeIsValid(gi) or not Ctx.SafeIsValid(gs) or not centerLoc then return 0 end
     local curLvl = tonumber(gi.CurrentLevel) or 0
     if curLvl == 10 then return 0 end -- Native Level 7 floor shaders already render MPC crystals
+    if isWide and State.glassMapWideFilled == State.levelEpoch then return 0 end
 
     local meshes = EnsureGlassCrystalMeshes()
     if #meshes == 0 then return 0 end
 
-    local radius = math.max(500.0, tonumber(effRadius) or 2000.0)
+    local radius = isWide and MAP_WIDE_RADIUS or math.max(500.0, tonumber(effRadius) or 2000.0)
     local rSq = radius * radius
     local geo = CollectAllMapGeometry(gs)
     local allFloors = geo.floors or {}
@@ -3339,7 +3637,7 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
         if not State.glassTileClaimed[key] then
             local dx, dy, dz = t.cx - cx0, t.cy - cy0, (t.z + 50.0) - cz0
             local dSq = dx * dx + dy * dy + dz * dz
-            if dSq <= rSq then inFloors[#inFloors + 1] = { t = t, dSq = dSq, key = key } end
+            if isWide or dSq <= rSq then inFloors[#inFloors + 1] = { t = t, dSq = dSq, key = key } end
         end
     end
     for i, w in ipairs(allWalls) do
@@ -3347,7 +3645,7 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
         if not State.glassTileClaimed[key] then
             local dx, dy, dz = w.cx - cx0, w.cy - cy0, (w.z + 115.0) - cz0
             local dSq = dx * dx + dy * dy + dz * dz
-            if dSq <= rSq then inWalls[#inWalls + 1] = { w = w, dSq = dSq, key = key } end
+            if isWide or dSq <= rSq then inWalls[#inWalls + 1] = { w = w, dSq = dSq, key = key } end
         end
     end
     for i, rf in ipairs(allRoofs) do
@@ -3355,7 +3653,7 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
         if not State.glassTileClaimed[key] then
             local dx, dy, dz = rf.cx - cx0, rf.cy - cy0, rf.z - cz0
             local dSq = dx * dx + dy * dy + dz * dz
-            if dSq <= rSq then inRoofs[#inRoofs + 1] = { rf = rf, dSq = dSq, key = key } end
+            if isWide or dSq <= rSq then inRoofs[#inRoofs + 1] = { rf = rf, dSq = dSq, key = key } end
         end
     end
     table.sort(inFloors, function(a, b) return a.dSq < b.dSq end)
@@ -3363,72 +3661,90 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
     table.sort(inRoofs, function(a, b) return a.dSq < b.dSq end)
 
     local floorZ = (#inFloors > 0) and inFloors[1].t.z or cz0
-    local floorCnt = math.min(#inFloors, 360)
-    local wallCnt = math.min(#inWalls, 380)
-    local roofCnt = math.min(#inRoofs, 280)
+    local floorCnt = isWide and #inFloors or math.min(#inFloors, 360)
+    local wallCnt  = isWide and #inWalls  or math.min(#inWalls, 380)
+    local roofCnt  = isWide and #inRoofs  or math.min(#inRoofs, 280)
     for i = 1, floorCnt do State.glassTileClaimed[inFloors[i].key] = fAddr end
     for i = 1, wallCnt do State.glassTileClaimed[inWalls[i].key] = fAddr end
     for i = 1, roofCnt do State.glassTileClaimed[inRoofs[i].key] = fAddr end
     if floorCnt == 0 and wallCnt == 0 and roofCnt == 0 then return 0 end
+    if isWide then State.glassMapWideFilled = State.levelEpoch end
 
     local myEpoch = State.levelEpoch
 
-    -- 1. Host / Solo: SINGLE HISM of multi-spike RomanCristal coated with glowing ruby-red M_RomanGlassFeald_Inst!
-    --    Never paints flat wood walls/ceilings directly; instead packs 3D faceted red crystals edge-to-edge on
-    --    floor (3x3/tile), walls (3x3/face), and ceiling (2x2/tile) so it matches vanilla Level 7 in 1 draw call!
+    -- 1. Host / Solo: Spatial sector ISMs (2600cm cells, BoundsScale=3.5, Cull=3600..4800cm) of RomanCristal
+    --    coated with ruby-red M_RomanGlassFeald_Inst! Batched via AddInstances (zero single-frame stall!)
+    --    and using slightly wider 9.6x crystals on a 2x2 grid for ~55% fewer GPU triangles with full coverage!
     local m1 = meshes[1]
-    local hCluster = CreateDecorHism(gs, m1.mesh)
-    local matApplied = false
     local rubyMat = LoadAssetCached("/Game/Materials/Master/M_RomanGlassFeald_Inst.M_RomanGlassFeald_Inst", "glassOverlayMat")
-    if Ctx.SafeIsValid(hCluster) and Ctx.SafeIsValid(rubyMat) then
-        pcall(function()
-            local nMat = math.max(1, tonumber(hCluster:GetNumMaterials()) or 1)
-            for slot = 0, nMat - 1 do
-                hCluster:SetMaterial(slot, rubyMat)
-            end
-            matApplied = true
-        end)
-    end
+    local matApplied = false
     local fHisms = State.glassFieldHisms[fAddr] or {}
-    if Ctx.SafeIsValid(hCluster) then fHisms[#fHisms + 1] = hCluster end
-    if #fHisms > 0 then State.glassFieldHisms[fAddr] = fHisms end
+    State.glassFieldHisms[fAddr] = fHisms
+    local SECTOR_CM = 2600.0
+    local glassSectors = {}
 
-    -- RomanCristal at XY=8.0..10.5 (~80-100cm wide) on a 3x3 grid per 230cm tile = 100% solid overlapping coverage!
-    local sBase = 8.4
+    local function getGlassSectorIsm(x, y)
+        local sk = string.format("%d_%d", math.floor((x or 0.0) / SECTOR_CM), math.floor((y or 0.0) / SECTOR_CM))
+        local comp = glassSectors[sk]
+        if not Ctx.SafeIsValid(comp) then
+            comp = CreateDecorHism(gs, m1.mesh, 3.5, 3600, 4800)
+            if Ctx.SafeIsValid(comp) then
+                if Ctx.SafeIsValid(rubyMat) then
+                    pcall(function()
+                        local nMat = math.max(1, tonumber(comp:GetNumMaterials()) or 1)
+                        for slot = 0, nMat - 1 do comp:SetMaterial(slot, rubyMat) end
+                        matApplied = true
+                    end)
+                end
+                glassSectors[sk] = comp
+                fHisms[#fHisms + 1] = comp
+            end
+        end
+        return comp
+    end
+
+    -- Slightly wider RomanCristal (9.6x) on 2x2 grid = solid wall-to-wall coverage at less than half the overdraw!
+    local sBase = 9.6
     local instAdded = 0
 
-    local function pushCrystalRot(sx, sy, sz, x, y, z, pitchDeg, yawDeg, rollDeg)
-        if not Ctx.SafeIsValid(hCluster) then return end
-        local xf = {
+    local function queueCrystalRot(batches, sx, sy, sz, x, y, z, pitchDeg, yawDeg, rollDeg)
+        local comp = getGlassSectorIsm(x, y)
+        if not Ctx.SafeIsValid(comp) then return end
+        local b = batches[comp]
+        if not b then b = {}; batches[comp] = b end
+        b[#b + 1] = {
             Rotation = MakeQuatFromEulerDeg(pitchDeg, yawDeg, rollDeg),
             Translation = { X = x, Y = y, Z = z },
             Scale3D = { X = sx, Y = sy, Z = sz },
         }
-        pcall(function()
-            local idxRes = hCluster:AddInstance(xf, true)
-            if idxRes == nil and hCluster.AddInstanceWorldSpace then
-                hCluster:AddInstanceWorldSpace(xf)
-            end
-            instAdded = instAdded + 1
-        end)
     end
 
-    -- 3x3 grid per FLOOR tile -> 100% edge-to-edge solid red crystal carpet (low profile Z=4.2..6.0 so corridor stays clear!)
-    local GRID3 = { -0.66, 0.0, 0.66 }
+    local function flushGlassBatches(batches)
+        for comp, batch in pairs(batches) do
+            instAdded = instAdded + FlushInstancesBatch(comp, batch)
+        end
+    end
+
+    local function refreshGlassSectorBounds()
+        for _, comp in pairs(glassSectors) do RefreshDecorComponentBounds(comp, 3.5, 3600, 4800) end
+    end
+
+    -- 2x2 grid per FLOOR tile -> solid red crystal carpet (low profile Z so corridor stays clear!)
     local GRID2 = { -0.48, 0.48 }
+    local GRID1 = { 0.0 }
     local function addFloorRange(fromIdx, toIdx)
         if State.levelEpoch ~= myEpoch or (not State.glassFieldHisms[fAddr]) then return end
+        local batches = {}
         for i = fromIdx, math.min(toIdx, floorCnt) do
             local t = inFloors[i].t
             local halfW = (t.tileW or 180.0) * 0.50
-            local g = (i <= 200) and GRID3 or GRID2
-            for _, gx in ipairs(g) do
-                for _, gy in ipairs(g) do
-                    local mxy = 0.88 + math.random() * 0.36
-                    local mz = 0.46 + math.random() * 0.26
-                    local jx = (math.random() * 0.30 - 0.15)
-                    local jy = (math.random() * 0.30 - 0.15)
-                    pushCrystalRot(sBase * mxy, sBase * mxy, sBase * mz,
+            for _, gx in ipairs(GRID2) do
+                for _, gy in ipairs(GRID2) do
+                    local mxy = 0.88 + math.random() * 0.34
+                    local mz = 0.44 + math.random() * 0.22
+                    local jx = (math.random() * 0.28 - 0.14)
+                    local jy = (math.random() * 0.28 - 0.14)
+                    queueCrystalRot(batches, sBase * mxy, sBase * mxy, sBase * mz,
                         t.cx + (gx + jx) * halfW,
                         t.cy + (gy + jy) * halfW,
                         t.z - 5.0,
@@ -3438,29 +3754,30 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
                 end
             end
         end
+        flushGlassBatches(batches)
     end
 
-    -- 3x3 grid per WALL face (BOTH sides) -> 100% solid glowing red crystal walls from floor to ceiling!
-    local WALL_Z_FRAC = { 0.16, 0.48, 0.80 }
-    local WALL_Z_FAR  = { 0.24, 0.66 }
+    -- 2x2 grid per WALL face (BOTH sides; lightens to 2x1 on far Map-Wide tiles for 60 FPS!)
+    local WALL_Z_NEAR = { 0.24, 0.68 }
+    local WALL_Z_WIDE = { 0.46 }
     local function addWallRange(fromIdx, toIdx)
         if State.levelEpoch ~= myEpoch or (not State.glassFieldHisms[fAddr]) then return end
+        local batches = {}
         for i = fromIdx, math.min(toIdx, wallCnt) do
             local w = inWalls[i].w
             local halfW = (w.w or 180.0) * 0.48
             local wallH = math.max(180.0, w.h or 230.0)
             local baseYaw = math.atan(w.ny, w.nx) * 57.2957795
-            local gAlong = (i <= 200) and GRID3 or GRID2
-            local gZ = (i <= 200) and WALL_Z_FRAC or WALL_Z_FAR
+            local gZ = (isWide and i > 450) and WALL_Z_WIDE or WALL_Z_NEAR
             for _, sgn in ipairs({ 1.0, -1.0 }) do
                 local yawFace = baseYaw + ((sgn < 0) and 180.0 or 0.0)
-                for _, ga in ipairs(gAlong) do
+                for _, ga in ipairs(GRID2) do
                     for _, gz in ipairs(gZ) do
-                        local mxy = 0.82 + math.random() * 0.34
-                        local mz = 0.40 + math.random() * 0.22 -- tight wall protrusion (~28-40cm, never blocks hallways!)
+                        local mxy = 0.86 + math.random() * 0.32
+                        local mz = 0.38 + math.random() * 0.20 -- tight wall protrusion (~28-40cm, never blocks hallways!)
                         local along = (ga + (math.random() * 0.24 - 0.12)) * halfW
                         local zPos = w.z + (gz + (math.random() * 0.12 - 0.06)) * wallH
-                        pushCrystalRot(sBase * mxy, sBase * mxy, sBase * mz,
+                        queueCrystalRot(batches, sBase * mxy, sBase * mxy, sBase * mz,
                             w.cx + w.tx * along + w.nx * (sgn * 3.0),
                             w.cy + w.ty * along + w.ny * (sgn * 3.0),
                             zPos,
@@ -3471,21 +3788,26 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
                 end
             end
         end
+        flushGlassBatches(batches)
     end
 
-    -- 2x2 flat inverted crystal grid per CEILING tile -> dense faceted ceiling without giant dangling pillars!
+    -- 2x2 near / 1x1 wider far CEILING crystal grid (flush against ceiling, low overdraw!)
     local function addRoofRange(fromIdx, toIdx)
         if State.levelEpoch ~= myEpoch or (not State.glassFieldHisms[fAddr]) then return end
+        local batches = {}
         for i = fromIdx, math.min(toIdx, roofCnt) do
             local rf = inRoofs[i].rf
             local halfW = (rf.tileW or 180.0) * 0.48
-            for _, gx in ipairs(GRID2) do
-                for _, gy in ipairs(GRID2) do
-                    local mxy = 0.86 + math.random() * 0.34
-                    local mz = 0.32 + math.random() * 0.16 -- flush against ceiling (never dangles into player's face!)
-                    pushCrystalRot(sBase * mxy, sBase * mxy, sBase * mz,
-                        rf.cx + (gx + (math.random() * 0.24 - 0.12)) * halfW,
-                        rf.cy + (gy + (math.random() * 0.24 - 0.12)) * halfW,
+            local useSingle = (i > 120)
+            local g = useSingle and GRID1 or GRID2
+            local wideBoost = useSingle and 1.38 or 1.0
+            for _, gx in ipairs(g) do
+                for _, gy in ipairs(g) do
+                    local mxy = (0.86 + math.random() * 0.30) * wideBoost
+                    local mz = 0.30 + math.random() * 0.15 -- flush against ceiling (never dangles into player's face!)
+                    queueCrystalRot(batches, sBase * mxy, sBase * mxy, sBase * mz,
+                        rf.cx + (gx + (math.random() * 0.22 - 0.11)) * halfW,
+                        rf.cy + (gy + (math.random() * 0.22 - 0.11)) * halfW,
                         rf.z + 5.0,
                         180.0 + (math.random() * 2.0 - 1.0) * 12.0,
                         math.random() * 360.0,
@@ -3493,27 +3815,34 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
                 end
             end
         end
+        flushGlassBatches(batches)
     end
 
-    -- Instant fill of immediate room + corridor (nearest 45F / 45W / 40R), then smooth 30ms waves out to full effRadius
-    if floorCnt > 0 then addFloorRange(1, 45) end
-    if wallCnt > 0 then addWallRange(1, 45) end
-    if roofCnt > 0 then addRoofRange(1, 40) end
+    -- Instant fill of immediate room (20F / 20W / 20R via batched AddInstances = <1ms!), then smooth 45ms waves!
+    if floorCnt > 0 then addFloorRange(1, 20) end
+    if wallCnt > 0 then addWallRange(1, 20) end
+    if roofCnt > 0 then addRoofRange(1, 20) end
+    refreshGlassSectorBounds()
 
-    local dMs = 30
+    local dMs = 45
+    local chunkStep = isWide and 55 or 35
     local function scheduleChunks(total, startAt, step, fn)
         local s = startAt
         while s <= total do
             local sI = s
             local eI = math.min(total, s + step - 1)
-            DelayOnGameThread(dMs, function() fn(sI, eI) end)
+            local isLast = (eI >= total)
+            DelayOnGameThread(dMs, function()
+                fn(sI, eI)
+                if isLast then refreshGlassSectorBounds() end
+            end)
             s = eI + 1
-            dMs = dMs + 30
+            dMs = dMs + 45
         end
     end
-    if floorCnt > 45 then scheduleChunks(floorCnt, 46, 45, addFloorRange) end
-    if wallCnt > 45 then scheduleChunks(wallCnt, 46, 45, addWallRange) end
-    if roofCnt > 40 then scheduleChunks(roofCnt, 41, 45, addRoofRange) end
+    if floorCnt > 20 then scheduleChunks(floorCnt, 21, chunkStep, addFloorRange) end
+    if wallCnt > 20 then scheduleChunks(wallCnt, 21, chunkStep, addWallRange) end
+    if roofCnt > 20 then scheduleChunks(roofCnt, 21, chunkStep, addRoofRange) end
 
     -- 2. Vanilla Guests (Multiplayer only): replicated StaticMeshActor subset spanning center to outer radius edge
     local guestCreated = 0
@@ -3571,7 +3900,9 @@ local function SpawnGlassFloorCrystals(gi, gs, fieldActor, centerLoc, effRadius)
     local hCnt = 0
     local hostHid = false
     pcall(function() if Ctx.SafeIsValid(State.decorHostActor) then hostHid = (State.decorHostActor.bHidden == true) end end)
-    pcall(function() if Ctx.SafeIsValid(hCluster) then hCnt = tonumber(hCluster:GetInstanceCount()) or 0 end end)
+    for _, comp in pairs(glassSectors) do
+        pcall(function() if Ctx.SafeIsValid(comp) then hCnt = hCnt + (tonumber(comp:GetInstanceCount()) or 0) end end)
+    end
     LogAlwaysSafe("StageGimmick: Glass crystals filled (radius=%.0fcm, F=%d, W=%d, R=%d, initInst=%d, hismCnt=%d, rubyMat=%s, hostHid=%s, guestActors=%d)",
         radius, floorCnt, wallCnt, roofCnt, instAdded, hCnt, tostring(matApplied), tostring(hostHid), guestCreated)
     return instAdded
@@ -3640,14 +3971,15 @@ local function SpawnGlassSynced(gi, gs, loc, owner, count, offsetBaseIdx)
                 fldCls = StaticFindObject("/Game/BluePrints/Interaction/BP_Level7_GlassFeald.BP_Level7_GlassFeald_C")
             end
             RecordFieldForCleanup("glass", fldCls, pLoc)
-            SpawnGlassFloorCrystals(gi, gs, newField, pLoc, baseGlassR * r)
+            local isWide = IsKindMapWide("glass")
+            SpawnGlassFloorCrystals(gi, gs, newField, pLoc, isWide and MAP_WIDE_RADIUS or (baseGlassR * r), isWide)
             local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", pLoc.X, pLoc.Y, pLoc.Z)
             BroadcastGameStateCall(gs, "SpawnMapGimick_Level7_Glass", { gs }, { locStr })
             if i == 1 then
                 -- Vanilla Multiplayer SpawnMapGimick_Level7_Glass uses 3D Attenuation_3x3Room+Around; alert far-away guests too!
                 PlayGlobal2DSound(gs, SFX_L7_GLASS_PATH, "sfxGlassObj", true, pLoc, 1200.0)
             end
-            if math.abs(r - 1.0) > 0.01 then
+            if isWide or math.abs(r - 1.0) > 0.01 then
                 DelayOnGameThread(80, function()
                     local arr = FindAllOf("BP_Level7_GlassFeald_C")
                     if type(arr) == "table" then
@@ -3660,21 +3992,6 @@ local function SpawnGlassSynced(gi, gs, loc, owner, count, offsetBaseIdx)
         end
     end
     return spawnedCnt
-end
-
-local function EnsureMashroomMesh()
-    local m = LoadAssetCached(SM_MASHROOM_PATH, "mashMeshObj", "StaticMesh")
-    if Ctx.SafeIsValid(m) then
-        local sc, bx, by, bz = ComputeMeshScaleForTarget(m, 34.0, 0.35, 3.5, 1.0)
-        State.mashBaseScale = sc
-        if not State.mashMeshLogged then
-            State.mashMeshLogged = true
-            LogAlwaysSafe("StageGimmick: Mushroom mesh cached (mesh=%s, ext=%.0fx%.0fx%.0f, baseScale=%.2f)",
-                tostring(m:GetFullName()), bx, by, bz, sc)
-        end
-        return m, sc
-    end
-    return nil, 1.0
 end
 
 local function DestroyMashVisualsForField(fAddr)
@@ -3703,216 +4020,12 @@ local function DestroyMashVisualsForField(fAddr)
     return removed
 end
 
--- Spawns dense glowing mushroom colonies on FLOOR and LOWER WALL surfaces within exact spore field radius!
--- Zero-drawcall Host HISM + lightweight Vanilla-Guest replicated subset.
-local function SpawnMashFloorColony(gi, gs, fieldActor, centerLoc, radius)
-    if not Ctx.SafeIsValid(gs) or not centerLoc or (radius or 0) <= 100.0 then return 0 end
-    local mesh, sBase = EnsureMashroomMesh()
-    if not Ctx.SafeIsValid(mesh) then return 0 end
-    local geo = CollectAllMapGeometry(gs)
-    if #geo.floors == 0 then return 0 end
-
-    local fAddr = Ctx.SafeIsValid(fieldActor) and fieldActor:GetAddress()
-        or string.format("mash_%.0f_%.0f_%.0f", centerLoc.X or 0, centerLoc.Y or 0, os.clock() * 1000)
-    if State.mashFieldHisms[fAddr] then return 0 end
-
-    local hMash = CreateDecorHism(gs, mesh)
-    if not Ctx.SafeIsValid(hMash) then return 0 end
-
-    -- Coat spore-zone floor/wall fungi with glowing purple Snail/Wall spore material (distinct from orange BP_ExploadMashroom!)
-    local mashMat = LoadAssetCached(MAT_MASHROOM_PATH, "mashMatObj")
-    if not Ctx.SafeIsValid(mashMat) then
-        mashMat = LoadAssetCached(MAT_WALL_MASH_PATH, "mashMatObj")
-    end
-    if Ctx.SafeIsValid(mashMat) then
-        pcall(function() hMash:SetMaterial(0, mashMat) end)
-    end
-    State.mashFieldHisms[fAddr] = { hMash }
-
-    local radSq = radius * radius
-    local zTol = math.max(380.0, radius * 0.16)
-    local inFloors = {}
-    for _, t in ipairs(geo.floors) do
-        local d2 = DistSq2D({ X = t.cx, Y = t.cy }, centerLoc)
-        if d2 <= radSq and math.abs(t.z - centerLoc.Z) <= zTol then
-            local sk = string.format("MF_%d_%d_%d",
-                math.floor(t.cx / 90.0 + 0.5), math.floor(t.cy / 90.0 + 0.5), math.floor(t.z / 100.0 + 0.5))
-            if not State.mashTileClaimed[sk] then
-                State.mashTileClaimed[sk] = fAddr
-                inFloors[#inFloors + 1] = { t = t, d2 = d2 }
-            end
-        end
-    end
-    table.sort(inFloors, function(a, b) return a.d2 < b.d2 end)
-
-    local inWalls = {}
-    for _, w in ipairs(geo.walls) do
-        local d2 = DistSq2D({ X = w.cx, Y = w.cy }, centerLoc)
-        if d2 <= radSq and math.abs(w.z - centerLoc.Z) <= zTol then
-            local sk = string.format("MW_%d_%d_%d",
-                math.floor(w.cx / 60.0 + 0.5), math.floor(w.cy / 60.0 + 0.5), math.floor(w.z / 100.0 + 0.5))
-            if not State.mashTileClaimed[sk] then
-                State.mashTileClaimed[sk] = fAddr
-                inWalls[#inWalls + 1] = { w = w, d2 = d2 }
-            end
-        end
-    end
-    table.sort(inWalls, function(a, b) return a.d2 < b.d2 end)
-
-    local floorCnt = math.min(#inFloors, 320)
-    local wallCnt  = math.min(#inWalls,  320)
-    local myEpoch  = State.levelEpoch
-    local instAdded = 0
-
-    local function pushMash(sx, sy, sz, x, y, z, pitchDeg, yawDeg, rollDeg)
-        local xf = {
-            Rotation = MakeQuatFromEulerDeg(pitchDeg, yawDeg, rollDeg),
-            Translation = { X = x, Y = y, Z = z },
-            Scale3D = { X = sx, Y = sy, Z = sz },
-        }
-        pcall(function() hMash:AddInstance(xf, true) end)
-        instAdded = instAdded + 1
-    end
-
-    -- 2x2 organic mushroom clusters on floor tiles (edge-biased near walls & corners so corridors stay clear!)
-    local FLOOR_G = { -0.58, 0.58 }
-    local function addFloorRange(fromIdx, toIdx)
-        if State.levelEpoch ~= myEpoch or (not State.mashFieldHisms[fAddr]) then return end
-        for i = fromIdx, math.min(toIdx, floorCnt) do
-            local t = inFloors[i].t
-            local halfW = (t.tileW or 180.0) * 0.46
-            for _, gx in ipairs(FLOOR_G) do
-                for _, gy in ipairs(FLOOR_G) do
-                    local m = 0.55 + math.random() * 0.50
-                    local mz = m * (0.38 + math.random() * 0.22)
-                    local jx = (math.random() * 0.34 - 0.17)
-                    local jy = (math.random() * 0.34 - 0.17)
-                    pushMash(sBase * m, sBase * m, sBase * mz,
-                        t.cx + (gx + jx) * halfW,
-                        t.cy + (gy + jy) * halfW,
-                        t.z - 2.0,
-                        (math.random() * 2.0 - 1.0) * 14.0,
-                        math.random() * 360.0,
-                        (math.random() * 2.0 - 1.0) * 14.0)
-                end
-            end
-        end
-    end
-
-    -- Shelf-like mushroom clusters growing out of lower & mid walls (both sides)
-    local WALL_ALONG = { -0.52, 0.52 }
-    local WALL_Z     = { 0.14, 0.46 }
-    local function addWallRange(fromIdx, toIdx)
-        if State.levelEpoch ~= myEpoch or (not State.mashFieldHisms[fAddr]) then return end
-        for i = fromIdx, math.min(toIdx, wallCnt) do
-            local w = inWalls[i].w
-            local halfW = (w.w or 180.0) * 0.46
-            local wallH = math.max(180.0, w.h or 230.0)
-            local baseYaw = math.atan(w.ny, w.nx) * 57.2957795
-            for _, sgn in ipairs({ 1.0, -1.0 }) do
-                local yawFace = baseYaw + ((sgn < 0) and 180.0 or 0.0)
-                for _, ga in ipairs(WALL_ALONG) do
-                    for _, gz in ipairs(WALL_Z) do
-                        local m = 0.60 + math.random() * 0.55
-                        local along = (ga + (math.random() * 0.28 - 0.14)) * halfW
-                        local zPos = w.z + (gz + (math.random() * 0.14 - 0.07)) * wallH
-                        pushMash(sBase * m, sBase * m, sBase * m * 0.85,
-                            w.cx + w.tx * along + w.nx * (sgn * 4.0),
-                            w.cy + w.ty * along + w.ny * (sgn * 4.0),
-                            zPos,
-                            82.0 + (math.random() * 2.0 - 1.0) * 14.0,
-                            yawFace + (math.random() * 2.0 - 1.0) * 18.0,
-                            math.random() * 360.0)
-                    end
-                end
-            end
-        end
-    end
-
-    if floorCnt > 0 then addFloorRange(1, 45) end
-    if wallCnt > 0 then addWallRange(1, 45) end
-
-    local dMs = 30
-    local function scheduleChunks(total, startAt, step, fn)
-        local s = startAt
-        while s <= total do
-            local sI = s
-            local eI = math.min(total, s + step - 1)
-            DelayOnGameThread(dMs, function() fn(sI, eI) end)
-            s = eI + 1
-            dMs = dMs + 30
-        end
-    end
-    if floorCnt > 45 then scheduleChunks(floorCnt, 46, 45, addFloorRange) end
-    if wallCnt > 45 then scheduleChunks(wallCnt, 46, 45, addWallRange) end
-
-    -- Vanilla Guests (Multiplayer only): lightweight replicated StaticMeshActor subset marking the spore radius
-    local guestCreated = 0
-    if HasRemoteGuests(gi) and floorCnt > 0 then
-        local totalLive = 0
-        for fa, list in pairs(State.mashVisualMap) do
-            local keep = {}
-            for _, c in ipairs(list) do
-                if IsActorAlive(c) then
-                    keep[#keep + 1] = c
-                    totalLive = totalLive + 1
-                end
-            end
-            State.mashVisualMap[fa] = (#keep > 0) and keep or nil
-        end
-        local guestBudget = math.min(10, math.max(0, 24 - totalLive))
-        if guestBudget > 0 then
-            local smCls = StaticFindObject("/Script/Engine.StaticMeshActor")
-            local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-            local mapOwner = GetMapLifetimeOwner(gs)
-            if Ctx.SafeIsValid(smCls) and Ctx.SafeIsValid(gsStatics) then
-                local picks = {}
-                local step = math.max(1, math.floor(floorCnt / guestBudget))
-                for idx = 1, floorCnt, step do
-                    if #picks >= guestBudget then break end
-                    picks[#picks + 1] = inFloors[idx].t
-                end
-                local spawnedList = State.mashVisualMap[fAddr] or {}
-                State.mashVisualMap[fAddr] = spawnedList
-                local gMs = 20
-                for startI = 1, #picks, 4 do
-                    local sI = startI
-                    local eI = math.min(#picks, startI + 3)
-                    DelayOnGameThread(gMs, function()
-                        if State.levelEpoch ~= myEpoch or (not State.mashFieldHisms[fAddr]) then return end
-                        for k = sI, eI do
-                            local t = picks[k]
-                            local mult = 0.85 + math.random() * 0.45
-                            local sc = { X = sBase * mult, Y = sBase * mult, Z = sBase * mult }
-                            local sp = { X = t.cx, Y = t.cy, Z = t.z - 2.0 }
-                            local spawned = SpawnReplicatedDecorMesh(gs, smCls, gsStatics, mapOwner, mesh, sp, math.random() * 6.283185, sc, myEpoch, mashMat)
-                            if Ctx.SafeIsValid(spawned) then
-                                spawnedList[#spawnedList + 1] = spawned
-                            end
-                        end
-                    end)
-                    gMs = gMs + 90
-                end
-                guestCreated = #picks
-            end
-        end
-    end
-
-    LogAlwaysSafe("StageGimmick: Mushroom colony filled (radius=%.0fcm, F=%d, W=%d, initInst=%d, guestActors=%d)",
-        radius, floorCnt, wallCnt, instAdded, guestCreated)
-    return instAdded
-end
-
 local function SpawnMashroomSynced(gi, gs, loc, owner, count, offsetBaseIdx)
     if not Ctx.SafeIsValid(gs) or not loc then return 0 end
     local spawnedCnt = 0
     local cnt = ClampInt(count, 1, 3, 1)
     local startIdx = offsetBaseIdx or 1
     local r = M.GetRangeScale()
-    local diff = 1
-    pcall(function() diff = tonumber(gi.CurrentDificulty) or 1 end)
-    local baseMashR = ({ [0] = 1500.0, [1] = 2000.0, [2] = 2500.0, [3] = 3000.0 })[diff] or 2000.0
-    local curLvl = tonumber(gi.CurrentLevel) or 0
     local mapOwner = GetMapLifetimeOwner(gs)
     for i = 1, cnt do
         local rawLoc = OffsetLoc(loc, startIdx + i - 1)
@@ -3942,12 +4055,11 @@ local function SpawnMashroomSynced(gi, gs, loc, owner, count, offsetBaseIdx)
                 fldCls = StaticFindObject("/Game/BluePrints/Interaction/BP_Level8_MashroomArea.BP_Level8_MashroomArea_C")
             end
             RecordFieldForCleanup("mashroom", fldCls, pLoc)
-            if curLvl ~= 11 or r > 1.05 then
-                SpawnMashFloorColony(gi, gs, newField, pLoc, baseMashR * r)
-            end
+            -- Use ONLY native BP_Level8_MashroomArea_C spore Niagara mist + PointLight + MPC floor shader
+            -- (no synthetic glowing 3D mushroom blobs glued to corridor walls/floors!)
             local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", pLoc.X, pLoc.Y, pLoc.Z)
             BroadcastGameStateCall(gs, "SpawnMapGimick_Level8_Mashroom", { gs }, { locStr })
-            if math.abs(r - 1.0) > 0.01 then
+            if IsKindMapWide("mashroom") or math.abs(r - 1.0) > 0.01 then
                 DelayOnGameThread(80, function()
                     local arr = FindAllOf("BP_Level8_MashroomArea_C")
                     if type(arr) == "table" then
@@ -4127,7 +4239,7 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
         if not startLoc then return false end
         if math.abs((z or 0.0) - (startLoc.Z or 0.0)) > 220.0 then return false end
         local dx, dy = x - (startLoc.X or 0.0), y - (startLoc.Y or 0.0)
-        return (dx * dx + dy * dy) < (520.0 * 520.0)
+        return (dx * dx + dy * dy) < (400.0 * 400.0)
     end
 
     local function isTooCloseToList(list, x, y, z, minDist)
@@ -4141,93 +4253,239 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
         return false
     end
 
-    -- Harvest area-to-area transition corridors ("구역 이동하는 쪽") matching native Level 8 hub placement!
-    -- Priority 1: BP_MapGenerateManager.MapArearState[*].MapConectionTileLocation via GetTileLocationByTile/ArearIndex
-    -- Priority 2: Native CorridorHubSet actors (BP_Level1/5/9_CorridorHubSet_C) already placed at area borders
-    -- Priority 3: Geometric area-boundary corridor bridge tiles (corridor tiles crossing 1600cm cell borders)
+    -- Harvest EVERY area-to-area transition corridor ("구역 이동하는 쪽") across ALL stages!
+    -- Combines ALL 3 sources instead of stopping early at CorridorHubSet:
+    --   1) BP_MapGenerateManager.MapArearState[*].MapConectionTileLocation + StairTopConectionTiles (authoritative map graph!)
+    --   2) Native Hub actors (BP_Level1/5/9_CorridorHubSet_C, BP_Level8_Hub1F/2F/StaireHub_C) — snaps matching edges to exact hub center & adds any extras
+    --   3) True geometric area-boundary bridges using exact MapFloorTilesList * MapFloorSizeList span (fallback if graph unavailable)
     local transitionPoints = {}
-    local function pushUniqueTransition(x, y, z)
-        if not x or not y or not z then return end
-        if isTooCloseToStart(x, y, z) then return end
-        -- Merge adjacent area border pair (Area A exit + Area B entry are ~230cm apart) into 1 gate point!
+    local cntMapCon, cntStair, cntHubs, cntGeo = 0, 0, 0, 0
+
+    local function pushUniqueTransition(x, y, z, snapExistingRadius)
+        if not x or not y or not z then return false end
+        if isTooCloseToStart(x, y, z) then return false end
+        local mergeR = snapExistingRadius or 210.0
+        local mergeR2 = mergeR * mergeR
         for _, tp in ipairs(transitionPoints) do
             if math.abs((tp.Z or 0.0) - z) <= 180.0 then
                 local dx, dy = (tp.X or 0.0) - x, (tp.Y or 0.0) - y
-                if (dx * dx + dy * dy) <= (380.0 * 380.0) then
-                    tp.X = (tp.X + x) * 0.5
-                    tp.Y = (tp.Y + y) * 0.5
-                    return
+                if (dx * dx + dy * dy) <= mergeR2 then
+                    if snapExistingRadius then
+                        -- Hub actor exact center overrides averaged tile edge
+                        tp.X, tp.Y, tp.Z = x, y, z
+                        tp.fromHub = true
+                    else
+                        tp.X = (tp.X + x) * 0.5
+                        tp.Y = (tp.Y + y) * 0.5
+                        tp.Z = (tp.Z + z) * 0.5
+                    end
+                    return false
                 end
             end
         end
-        transitionPoints[#transitionPoints + 1] = { X = x, Y = y, Z = z }
+        transitionPoints[#transitionPoints + 1] = { X = x, Y = y, Z = z, fromHub = (snapExistingRadius ~= nil) }
+        return true
     end
 
-    local transSource = "none"
-    -- Priority 1: Native CorridorHubSet actors (Level 1 School, Level 5 Hall, Level 9 Abyss) placed directly at area borders!
-    for _, hubCls in ipairs({ "BP_Level1_CorridorHubSet_C", "BP_Level5_CorridorHubSet_C", "BP_Level9_CorridorHubSet_C" }) do
-        for _, ha in ipairs(CountLiveActors(hubCls)) do
-            local hl = GetActorLocSafe(ha)
-            if hl then pushUniqueTransition(hl.X, hl.Y, hl.Z) end
+    -- Exact MapFloorSize enum table verified from Default__BP_MapGenerateManager_C
+    local FLOOR_SIZE_SPECS = {
+        [1] = { tiles = 20, size = 160.0 },
+        [2] = { tiles = 18, size = 180.0 },
+        [3] = { tiles = 14, size = 230.0 },
+        [4] = { tiles = 11, size = 300.0 },
+    }
+    local areaTilesPerSide = 14
+    local areaTileCm = (#geoFloors > 0 and tonumber(geoFloors[1].tileW)) or 230.0
+    local mgmOrigin = nil
+
+    -- Source 1: BP_MapGenerateManager.MapArearState[*].MapConectionTileLocation + StairTopConectionTiles
+    pcall(function()
+        local mgm = gs.MapGenerateManagerRef
+        if not Ctx.SafeIsValid(mgm) then mgm = FindFirstOf("BP_MapGenerateManager_C") end
+        if not Ctx.SafeIsValid(mgm) then return end
+
+        local floorSizeEnum = tonumber(mgm["Map Floor Size"]) or 0
+        local spec = FLOOR_SIZE_SPECS[floorSizeEnum]
+        if spec then
+            areaTilesPerSide = spec.tiles
+            areaTileCm = spec.size
+        else
+            if math.abs(areaTileCm - 180.0) < 20.0 then areaTilesPerSide = 18
+            elseif math.abs(areaTileCm - 160.0) < 20.0 then areaTilesPerSide = 20
+            elseif math.abs(areaTileCm - 300.0) < 20.0 then areaTilesPerSide = 11
+            else areaTilesPerSide = 14 end
         end
-    end
-    if #transitionPoints > 0 then transSource = "CorridorHubSet" end
-
-    -- Priority 2: BP_MapGenerateManager.MapArearState[*].MapConectionTileLocation via GetTileLocationByTile/ArearIndex (all stages!)
-    if #transitionPoints == 0 then
         pcall(function()
-            local mgm = gs.MapGenerateManagerRef
-            if not Ctx.SafeIsValid(mgm) then mgm = FindFirstOf("BP_MapGenerateManager_C") end
-            if not Ctx.SafeIsValid(mgm) then return end
-            local areasArr = mgm.MapArearState
-            local getLocFn = mgm["GetTileLocationByTile/ArearIndex"]
-            if areasArr and getLocFn then
-                local function handleArea(st)
-                    if not st then return end
-                    local aIdx = st.AreaIndex_4_6F3EAA414456DA43AEC1E08D55095335
-                    local aHgt = tonumber(st.AreaHight_9_A80ACC274B634F2009D6F1B70114348E) or 0
-                    local cArr = st.MapConectionTileLocation_27_AF22F9F94045EED1F77ADA830BBEBFF0
-                    if (not aIdx) or (not cArr) then return end
-                    local ax, ay = tonumber(aIdx.X) or 0.0, tonumber(aIdx.Y) or 0.0
-                    local function handleConTile(ct)
-                        if not ct or ct.X == nil then return end
-                        local tx, ty = tonumber(ct.X) or 0.0, tonumber(ct.Y) or 0.0
-                        local outTile, outBase, outFail = { X = 0.0, Y = 0.0, Z = 0.0 }, { X = 0.0, Y = 0.0, Z = 0.0 }, {}
-                        local okC, r1, r2, r3 = pcall(function()
-                            return getLocFn(mgm, { X = ax, Y = ay }, { X = tx, Y = ty }, aHgt, outTile, outBase, outFail)
-                        end)
-                        if not okC then
-                            okC, r1, r2, r3 = pcall(function()
-                                return getLocFn(mgm, { X = ax, Y = ay }, { X = tx, Y = ty }, aHgt, outTile, outBase, false)
-                            end)
-                        end
-                        if okC then
-                            local vec = (type(outTile) == "table" and outTile.X ~= nil and (math.abs(outTile.X) + math.abs(outTile.Y) > 1.0)) and outTile
-                                or (type(r1) == "table" and r1.X ~= nil and r1)
-                                or nil
-                            local failed = (outFail == true) or (type(outFail) == "table" and outFail[1] == true) or (r3 == true)
-                            if vec and (not failed) then
-                                local vx, vy, vz = tonumber(vec.X) or 0.0, tonumber(vec.Y) or 0.0, tonumber(vec.Z) or 0.0
-                                if math.abs(vx) + math.abs(vy) > 1.0 then
-                                    pushUniqueTransition(vx, vy, vz)
-                                end
-                            end
-                        end
-                    end
+            local orig = mgm["Origine Location"]
+            if orig and orig.X ~= nil then
+                mgmOrigin = { X = tonumber(orig.X) or 0.0, Y = tonumber(orig.Y) or 0.0, Z = tonumber(orig.Z) or 0.0 }
+            end
+        end)
+
+        local getLocFn = mgm["GetTileLocationByTile/ArearIndex"]
+        local function callGetTileLoc(ax, ay, tx, ty, aHgt)
+            if not getLocFn then return nil end
+            local outTile = { X = 0.0, Y = 0.0, Z = 0.0 }
+            local outBase = { X = 0.0, Y = 0.0, Z = 0.0 }
+            local outFail = { false }
+            local okC, r1, r2, r3 = pcall(function()
+                return getLocFn(mgm, { X = ax, Y = ay }, { X = tx, Y = ty }, aHgt, outTile, outBase, outFail)
+            end)
+            if not okC then
+                outTile = { X = 0.0, Y = 0.0, Z = 0.0 }
+                outBase = { X = 0.0, Y = 0.0, Z = 0.0 }
+                okC, r1, r2, r3 = pcall(function()
+                    return getLocFn(mgm, { X = ax, Y = ay }, { X = tx, Y = ty }, aHgt, outTile, outBase, false)
+                end)
+            end
+            if not okC then return nil end
+            local failed = (outFail == true) or (type(outFail) == "table" and outFail[1] == true) or (r3 == true)
+            if failed then return nil end
+            local vec = (type(outTile) == "table" and outTile.X ~= nil and (math.abs(outTile.X) + math.abs(outTile.Y) > 1.0)) and outTile
+                or (type(r1) == "table" and r1.X ~= nil and (math.abs(r1.X) + math.abs(r1.Y) > 1.0) and r1)
+                or nil
+            if not vec then return nil end
+            return { X = tonumber(vec.X) or 0.0, Y = tonumber(vec.Y) or 0.0, Z = tonumber(vec.Z) or 0.0 }
+        end
+
+        local areasArr = mgm.MapArearState
+        local areaHeightByKey = {}
+        local rawEdges = {} -- [canonicalEdgeKey] = { { X, Y, Z }, ... }
+        local maxIdx = areaTilesPerSide - 1
+
+        if areasArr and getLocFn then
+            -- First pass: detect actual max tile index in case a stage uses custom tiles/area
+            areasArr:ForEach(function(_, ae)
+                local st = nil
+                pcall(function() st = ae:get() end)
+                st = st or ae
+                if not st then return end
+                local aIdx = st.AreaIndex_4_6F3EAA414456DA43AEC1E08D55095335
+                local aHgt = tonumber(st.AreaHight_9_A80ACC274B634F2009D6F1B70114348E) or 0
+                if aIdx and aIdx.X ~= nil then
+                    areaHeightByKey[string.format("%d_%d", math.floor((tonumber(aIdx.X) or 0) + 0.5), math.floor((tonumber(aIdx.Y) or 0) + 0.5))] = aHgt
+                end
+                local cArr = st.MapConectionTileLocation_27_AF22F9F94045EED1F77ADA830BBEBFF0
+                if cArr then
                     cArr:ForEach(function(_, ce)
                         local v = nil
                         pcall(function() v = ce:get() end)
-                        handleConTile(v or ce)
+                        v = v or ce
+                        if v and v.X ~= nil then
+                            local tx = math.floor((tonumber(v.X) or 0) + 0.5)
+                            local ty = math.floor((tonumber(v.Y) or 0) + 0.5)
+                            if tx > maxIdx then maxIdx = tx end
+                            if ty > maxIdx then maxIdx = ty end
+                        end
                     end)
                 end
-                areasArr:ForEach(function(_, ae)
-                    local st = nil
-                    pcall(function() st = ae:get() end)
-                    handleArea(st or ae)
+            end)
+
+            -- Second pass: convert every area's MapConectionTileLocation to world coords & pair opposing border edges!
+            areasArr:ForEach(function(_, ae)
+                local st = nil
+                pcall(function() st = ae:get() end)
+                st = st or ae
+                if not st then return end
+                local aIdx = st.AreaIndex_4_6F3EAA414456DA43AEC1E08D55095335
+                local aHgt = tonumber(st.AreaHight_9_A80ACC274B634F2009D6F1B70114348E) or 0
+                local cArr = st.MapConectionTileLocation_27_AF22F9F94045EED1F77ADA830BBEBFF0
+                if (not aIdx) or (not cArr) then return end
+                local ax = math.floor((tonumber(aIdx.X) or 0.0) + 0.5)
+                local ay = math.floor((tonumber(aIdx.Y) or 0.0) + 0.5)
+                cArr:ForEach(function(_, ce)
+                    local ct = nil
+                    pcall(function() ct = ce:get() end)
+                    ct = ct or ce
+                    if not ct or ct.X == nil then return end
+                    local tx = math.floor((tonumber(ct.X) or 0.0) + 0.5)
+                    local ty = math.floor((tonumber(ct.Y) or 0.0) + 0.5)
+                    local loc = callGetTileLoc(ax, ay, tx, ty, aHgt)
+                    if not loc then return end
+
+                    -- Canonical shared edge key: Area A's exit tile + Area B's entry tile map to the EXACT same edge!
+                    local edgeKey
+                    if tx <= 0 then
+                        edgeKey = string.format("X_%d_%d_%d", ax - 1, ay, ty)
+                    elseif tx >= maxIdx then
+                        edgeKey = string.format("X_%d_%d_%d", ax, ay, ty)
+                    elseif ty <= 0 then
+                        edgeKey = string.format("Y_%d_%d_%d", ax, ay - 1, tx)
+                    elseif ty >= maxIdx then
+                        edgeKey = string.format("Y_%d_%d_%d", ax, ay, tx)
+                    else
+                        edgeKey = string.format("I_%d_%d_%d_%d", ax, ay, tx, ty)
+                    end
+                    local bucket = rawEdges[edgeKey]
+                    if not bucket then
+                        bucket = {}
+                        rawEdges[edgeKey] = bucket
+                    end
+                    bucket[#bucket + 1] = loc
                 end)
-                if #transitionPoints > 0 then transSource = "MapConection" end
+            end)
+
+            for _, bucket in pairs(rawEdges) do
+                if #bucket == 1 then
+                    local p = bucket[1]
+                    if pushUniqueTransition(p.X, p.Y, p.Z) then cntMapCon = cntMapCon + 1 end
+                elseif #bucket >= 2 then
+                    local p1, p2 = bucket[1], bucket[2]
+                    if math.abs(p1.Z - p2.Z) <= 140.0 then
+                        -- Same floor: dead-center midpoint right inside the connecting hub/doorway!
+                        if pushUniqueTransition((p1.X + p2.X) * 0.5, (p1.Y + p2.Y) * 0.5, (p1.Z + p2.Z) * 0.5) then
+                            cntMapCon = cntMapCon + 1
+                        end
+                    else
+                        -- Different floors (stairway between areas): place at the lower walkable landing tile
+                        local pick = (p1.Z <= p2.Z) and p1 or p2
+                        if pushUniqueTransition(pick.X, pick.Y, pick.Z) then cntMapCon = cntMapCon + 1 end
+                    end
+                end
             end
-        end)
+        end
+
+        -- Also collect stair-top area connection tiles (1F <-> 2F transitions)
+        local stairArr = mgm.StairTopConectionTiles
+        if stairArr and getLocFn then
+            stairArr:ForEach(function(_, se)
+                local st = nil
+                pcall(function() st = se:get() end)
+                st = st or se
+                if not st then return end
+                local aIdx = st.AreaIndex_3_E1E43AB44810B842C2BBEF8FA6881E0E
+                local tIdx = st.TileIndex_5_4373B2FB47DD4596BE58DA810293152A
+                if (not aIdx) or (not tIdx) or aIdx.X == nil or tIdx.X == nil then return end
+                local ax = math.floor((tonumber(aIdx.X) or 0.0) + 0.5)
+                local ay = math.floor((tonumber(aIdx.Y) or 0.0) + 0.5)
+                local tx = math.floor((tonumber(tIdx.X) or 0.0) + 0.5)
+                local ty = math.floor((tonumber(tIdx.Y) or 0.0) + 0.5)
+                local aHgt = areaHeightByKey[string.format("%d_%d", ax, ay)] or 0
+                local loc = callGetTileLoc(ax, ay, tx, ty, aHgt)
+                if loc and pushUniqueTransition(loc.X, loc.Y, loc.Z) then
+                    cntStair = cntStair + 1
+                end
+            end)
+        end
+    end)
+
+    -- Source 2: ALWAYS merge native Hub actors (snaps matching MapConection gates to exact hub center & adds any uncovered hubs!)
+    for _, hubCls in ipairs({
+        "BP_Level1_CorridorHubSet_C",
+        "BP_Level5_CorridorHubSet_C",
+        "BP_Level9_CorridorHubSet_C",
+        "BP_Level8_Hub1F_C",
+        "BP_Level8_Hub2F_C",
+        "BP_Level8_StaireHub_C",
+    }) do
+        for _, ha in ipairs(CountLiveActors(hubCls)) do
+            local hl = GetActorLocSafe(ha)
+            if hl then
+                if pushUniqueTransition(hl.X, hl.Y, hl.Z, 420.0) then
+                    cntHubs = cntHubs + 1
+                end
+            end
+        end
     end
 
     -- Build walkable fallback pool (prefer CorridorTileLocation_Divided for open corridors!)
@@ -4248,15 +4506,19 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
         end
     end
 
-    -- Priority 3: Geometric area-boundary bridge corridor tiles (tiles adjacent to another 1600cm area cell!)
-    if #transitionPoints == 0 and #primaryPool > 0 then
+    -- Source 3: True geometric area-boundary bridge fallback ONLY if MapConection + Hubs found < 8 transitions
+    if #transitionPoints < 8 and #primaryPool > 0 then
+        local areaSpan = math.max(2000.0, areaTilesPerSide * areaTileCm)
+        local ox = (mgmOrigin and mgmOrigin.X) or 0.0
+        local oy = (mgmOrigin and mgmOrigin.Y) or 0.0
         local cellOf = {}
         for i, t in ipairs(primaryPool) do
             cellOf[i] = string.format("%d_%d_%d",
-                math.floor(t.X / 1600.0),
-                math.floor(t.Y / 1600.0),
+                math.floor((t.X - ox) / areaSpan),
+                math.floor((t.Y - oy) / areaSpan),
                 math.floor(t.Z / 300.0 + 0.5))
         end
+        local maxBridgeD2 = (areaTileCm * 1.45) * (areaTileCm * 1.45)
         for i = 1, #primaryPool do
             local ti = primaryPool[i]
             local ci = cellOf[i]
@@ -4265,35 +4527,54 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
                     local tj = primaryPool[j]
                     if math.abs(ti.Z - tj.Z) <= 150.0 then
                         local dx, dy = ti.X - tj.X, ti.Y - tj.Y
-                        if (dx * dx + dy * dy) <= (290.0 * 290.0) then
-                            pushUniqueTransition((ti.X + tj.X) * 0.5, (ti.Y + tj.Y) * 0.5, (ti.Z + tj.Z) * 0.5)
+                        if (dx * dx + dy * dy) <= maxBridgeD2 then
+                            if pushUniqueTransition((ti.X + tj.X) * 0.5, (ti.Y + tj.Y) * 0.5, (ti.Z + tj.Z) * 0.5) then
+                                cntGeo = cntGeo + 1
+                            end
                             break
                         end
                     end
                 end
             end
         end
-        if #transitionPoints > 0 then transSource = "AreaBorder" end
     end
 
     if #transitionPoints == 0 and #primaryPool == 0 then return end
 
-    -- Snap each transition point onto the nearest walkable corridor tile (within 260cm) so it never clips a pillar/wall!
-    if #corrTiles > 0 and #transitionPoints > 0 then
+    -- Snap non-Hub transition points gently onto the nearest walkable floor/corridor tile (<= 180cm) so none clip a wall!
+    if #transitionPoints > 0 and (#corrTiles > 0 or #geoFloors > 0) then
         for _, tp in ipairs(transitionPoints) do
-            local bestT, bestD2 = nil, 260.0 * 260.0
-            for _, ct in ipairs(corrTiles) do
-                if math.abs((ct.Z or 0.0) - tp.Z) <= 160.0 then
-                    local dx, dy = (ct.X or 0.0) - tp.X, (ct.Y or 0.0) - tp.Y
-                    local d2 = dx * dx + dy * dy
-                    if d2 < bestD2 then
-                        bestD2 = d2
-                        bestT = ct
+            if not tp.fromHub then
+                -- First verify whether a floor tile already sits right under tp (e.g. hub corridor floor between areas)
+                local hasFloorUnder = false
+                if #geoFloors > 0 then
+                    for _, gf in ipairs(geoFloors) do
+                        if math.abs((gf.z or 0.0) - tp.Z) <= 160.0 then
+                            local dx, dy = (gf.cx or 0.0) - tp.X, (gf.cy or 0.0) - tp.Y
+                            if (dx * dx + dy * dy) <= (125.0 * 125.0) then
+                                hasFloorUnder = true
+                                tp.Z = gf.z or tp.Z
+                                break
+                            end
+                        end
                     end
                 end
-            end
-            if bestT then
-                tp.X, tp.Y, tp.Z = tonumber(bestT.X) or tp.X, tonumber(bestT.Y) or tp.Y, tonumber(bestT.Z) or tp.Z
+                if (not hasFloorUnder) and #corrTiles > 0 then
+                    local bestT, bestD2 = nil, 240.0 * 240.0
+                    for _, ct in ipairs(corrTiles) do
+                        if math.abs((ct.Z or 0.0) - tp.Z) <= 160.0 then
+                            local dx, dy = (ct.X or 0.0) - tp.X, (ct.Y or 0.0) - tp.Y
+                            local d2 = dx * dx + dy * dy
+                            if d2 < bestD2 then
+                                bestD2 = d2
+                                bestT = ct
+                            end
+                        end
+                    end
+                    if bestT then
+                        tp.X, tp.Y, tp.Z = tonumber(bestT.X) or tp.X, tonumber(bestT.Y) or tp.Y, tonumber(bestT.Z) or tp.Z
+                    end
+                end
             end
         end
     end
@@ -4306,7 +4587,8 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
         end
     end
 
-    local defaultTarget = (#transitionPoints > 0) and math.min(45, #transitionPoints) or math.min(20, #primaryPool)
+    -- Default (reqCnt == 0): cover EVERY discovered area transition across the entire map (up to 80)!
+    local defaultTarget = (#transitionPoints > 0) and math.min(80, #transitionPoints) or math.min(20, #primaryPool)
     local targetTotal = (reqCnt > 0) and reqCnt or math.max(defaultTarget, #existing)
     local needed = math.max(0, targetTotal - #existing)
     if needed <= 0 then
@@ -4327,11 +4609,11 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
         usedLocs[#usedLocs + 1] = loc
     end
 
-    -- Pass 1: Place at EVERY area-to-area transition gate first (exact vanilla Forest Village behavior!)
+    -- Pass 1: Place at EVERY area-to-area transition gate first (200cm spacing so adjacent doorways never cancel each other!)
     shuffleList(transitionPoints)
     for _, tp in ipairs(transitionPoints) do
         if #picks >= needed then break end
-        if not isTooCloseToList(usedLocs, tp.X, tp.Y, tp.Z, 340.0) then
+        if not isTooCloseToList(usedLocs, tp.X, tp.Y, tp.Z, 200.0) then
             pushPick(tp)
         end
     end
@@ -4339,7 +4621,7 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
     -- Pass 2: Only if user requested MORE than the map's transition gates (e.g. count=60), fill remaining corridor tiles
     if #picks < needed then
         local extraPool = {}
-        local baseExtra = (#allFloorTiles > 0) and allFloorTiles or primaryPool
+        local baseExtra = (#corrTiles >= 6) and corrTiles or ((#allFloorTiles > 0) and allFloorTiles or primaryPool)
         for _, t in ipairs(baseExtra) do
             local x, y, z = tonumber(t.X) or 0.0, tonumber(t.Y) or 0.0, tonumber(t.Z) or 0.0
             if not isTooCloseToStart(x, y, z) then
@@ -4361,7 +4643,6 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
     if #picks == 0 then return end
 
     local r = M.GetRangeScale()
-    local visScale = math.max(0.4, math.min(2.0, r))
     local batchSize = 5
     local waveMs = 40
     for startI = 1, #picks, batchSize do
@@ -4373,9 +4654,10 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
             if not Ctx.SafeIsValid(gsNow) then return end
             for k = sI, eI do
                 local loc = picks[k]
+                -- ALWAYS keep pumpkin mesh at normal 1.0x visual size; scale ONLY DamageAreaCollision by r!
                 -- Spawn on Host with skipGuestBroadcast=true; SyncExploadMashToReadyGuests pre-warms BP_ExploadMashroom_C
                 -- and streams paced ClientSC2Spawn ONLY after each Guest has finished loading into the stage!
-                local sp = SpawnActorClassAt(gsNow, EXPLOAD_MASH_PATH, loc, visScale, true)
+                local sp = SpawnActorClassAt(gsNow, EXPLOAD_MASH_PATH, loc, 1.0, true)
                 if Ctx.SafeIsValid(sp) then
                     pcall(function()
                         sp:SetActorHiddenInGame(false)
@@ -4396,29 +4678,100 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
                     State.spawnedExploadMash[#State.spawnedExploadMash + 1] = {
                         actor = sp,
                         loc = loc,
-                        scale = visScale,
+                        scale = 1.0,
                     }
-                    if r > visScale + 0.01 then
+                    if math.abs(r - 1.0) > 0.01 then
                         pcall(function()
                             local dmgCol = sp.DamageAreaCollision
                             if Ctx.SafeIsValid(dmgCol) and dmgCol.GetUnscaledSphereRadius then
                                 local baseR = tonumber(dmgCol:GetUnscaledSphereRadius()) or 300.0
                                 State.exploadMashBaseRadius[sp:GetAddress()] = baseR
-                                dmgCol:SetSphereRadius(baseR * (r / visScale), true)
+                                dmgCol:SetSphereRadius(baseR * r, true)
                             end
                         end)
                     end
-                    State.processedActors[sp:GetAddress()] = { epoch = myEpoch, scale = r, off = false }
+                    State.processedActors[sp:GetAddress()] = { epoch = myEpoch, scale = r, off = false, wide = false }
+                    CacheExploadPod(sp, loc, r)
                 end
             end
         end)
         waveMs = waveMs + 65
     end
 
-    for _, em in ipairs(existing) do ApplyRangeOrOffToActor(em, "expload_mash", curLvl) end
-    LogAlwaysSafe("StageGimmick: ExploadMashroom placed %d new (existing=%d, transitions=%d[%s], lvl=%d, scale=%.2fx)",
-        #picks, #existing, #transitionPoints, transSource, curLvl, visScale)
+    for _, em in ipairs(existing) do
+        ApplyRangeOrOffToActor(em, "expload_mash", curLvl)
+        CacheExploadPod(em, nil, r)
+    end
+    LogAlwaysSafe("StageGimmick: ExploadMashroom placed %d new (existing=%d, transitions=%d[mapCon=%d,hubs=%d,stair=%d,geo=%d], lvl=%d, mesh=1.00x, dmgScale=%.2fx)",
+        #picks, #existing, #transitionPoints, cntMapCon, cntHubs, cntStair, cntGeo, curLvl, r)
     Ctx.Notify(T("[숲의 마을 기믹] 구역 폭발 버섯(호박) %d개 배치", #picks), 0)
+end
+
+-- Spawns persistent Map-Wide Glass Field / Spore Mushroom Area right at stage start when globalGlass==2 or globalMashroom==2!
+local function SpawnMapWideStartFields(gi, gs, myEpoch, attempt)
+    if State.levelEpoch ~= myEpoch then return end
+    if State.mapWideStartEpoch == myEpoch then return end
+    if not Ctx.SafeIsValid(gi) then gi = Ctx.GetGameInstance() end
+    if not M.CanRun(gi) then return end
+    if not Ctx.SafeIsValid(gs) then gs = Ctx.GetGameState() end
+    if not Ctx.SafeIsValid(gs) then return end
+
+    local s = M.GetSettings()
+    local wantGlassStart = (ClampInt(s.globalGlass, 0, 2, 0) == 2) and (tonumber(s.enGlass) ~= 0)
+    local wantMashStart  = (ClampInt(s.globalMashroom, 0, 2, 0) == 2) and (tonumber(s.enMashroom) ~= 0)
+    if (not wantGlassStart) and (not wantMashStart) then
+        State.mapWideStartEpoch = myEpoch
+        return
+    end
+
+    local geo = CollectAllMapGeometry(gs)
+    local floors = (geo and geo.floors) or {}
+    if #floors == 0 then
+        local tries = (attempt or 0) + 1
+        if tries <= 4 then
+            DelayOnGameThread(1200, function()
+                SpawnMapWideStartFields(Ctx.GetGameInstance(), Ctx.GetGameState(), myEpoch, tries)
+            end)
+        end
+        return
+    end
+
+    State.mapWideStartEpoch = myEpoch
+
+    -- Compute exact map center snapped to nearest floor tile
+    local sx, sy, sz = 0.0, 0.0, 0.0
+    for _, t in ipairs(floors) do
+        sx = sx + (t.cx or 0.0)
+        sy = sy + (t.cy or 0.0)
+        sz = sz + (t.z or 0.0)
+    end
+    local ax, ay, az = sx / #floors, sy / #floors, sz / #floors
+    local bestT, bestD2 = floors[1], math.huge
+    for _, t in ipairs(floors) do
+        local dx, dy = (t.cx or 0.0) - ax, (t.cy or 0.0) - ay
+        local d2 = dx * dx + dy * dy
+        if d2 < bestD2 then
+            bestD2 = d2
+            bestT = t
+        end
+    end
+    local centerLoc = { X = bestT.cx or ax, Y = bestT.cy or ay, Z = bestT.z or az }
+    local fired = {}
+
+    if wantGlassStart and #CountLiveActors("BP_Level7_GlassFeald_C") == 0 then
+        local n = SpawnGlassSynced(gi, gs, centerLoc, nil, 1, 1)
+        if n > 0 then fired[#fired + 1] = T("유리지대(상시)") end
+    end
+    if wantMashStart and #CountLiveActors("BP_Level8_MashroomArea_C") == 0 then
+        local n = SpawnMashroomSynced(gi, gs, centerLoc, nil, 1, 1)
+        if n > 0 then fired[#fired + 1] = T("포자버섯(상시)") end
+    end
+
+    if #fired > 0 then
+        LogAlwaysSafe("StageGimmick: Map-Wide start fields active (%s, center=%.0f,%.0f,%.0f)",
+            table.concat(fired, ", "), centerLoc.X, centerLoc.Y, centerLoc.Z)
+        Ctx.Notify(T("[맵 전역 기믹] ") .. table.concat(fired, ", "), 0)
+    end
 end
 
 local function ScanStagePlacedGimmicks(gi)
@@ -4430,13 +4783,17 @@ local function ScanStagePlacedGimmicks(gi)
     elseif curLvl == 5 then
         for _, a in ipairs(CountLiveActors("BP_RainCurseArea_C")) do ApplyRangeOrOffToActor(a, "rain", curLvl) end
         for _, m in ipairs(CountLiveActors("BP_Magatama_C")) do ApplyRangeOrOffToActor(m, "mag_rain", curLvl) end
-    elseif curLvl == 16 then
-        for _, v in ipairs(CountLiveActors("BP_Higurashi_Vine_C")) do ApplyRangeOrOffToActor(v, "vine", curLvl) end
     end
 
     for _, a in ipairs(CountLiveActors("BP_Level7_GlassFeald_C")) do ApplyRangeOrOffToActor(a, "glass", curLvl) end
     for _, a in ipairs(CountLiveActors("BP_Level8_MashroomArea_C")) do ApplyRangeOrOffToActor(a, "mashroom", curLvl) end
-    for _, a in ipairs(CountLiveActors("BP_ExploadMashroom_C")) do ApplyRangeOrOffToActor(a, "expload_mash", curLvl) end
+    if curLvl == 11 then
+        local rNow = M.GetRangeScale()
+        for _, a in ipairs(CountLiveActors("BP_ExploadMashroom_C")) do
+            ApplyRangeOrOffToActor(a, "expload_mash", curLvl)
+            CacheExploadPod(a, nil, rNow)
+        end
+    end
     for _, a in ipairs(CountLiveActors("BP_Level4_Ghost_C")) do ApplyRangeOrOffToActor(a, "ghost", curLvl) end
     for _, a in ipairs(CountLiveActors("School_MagatamaBell_C")) do ApplyRangeOrOffToActor(a, "bell", curLvl) end
 end
@@ -4526,26 +4883,30 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
     local fired = {}
 
     -- 1) Level 7 Glass Field (cross-stage enGlass==2 OR native Level 7 extra fieldSpawnCount)
+    local wideGlass = IsKindMapWide("glass")
     local wantGlass = (s.enGlass == 2) or (curLvl == 10 and s.enGlass == 1 and s.fieldSpawnCount > 1)
     if wantGlass then
-        local target = ClampInt(s.fieldSpawnCount, 1, 3, 1)
+        local target = wideGlass and 1 or ClampInt(s.fieldSpawnCount, 1, 3, 1)
         local already = vanillaGlassSpawned and 1 or 0
+        if wideGlass and liveGlassNow > 0 then already = 1 end
         local needed = math.max(0, target - already)
         if needed > 0 then
             local n = SpawnGlassSynced(gi, gs, magLoc, anchorPawn, needed, already + 1)
-            if n > 0 then fired[#fired + 1] = T("유리지대x%d", n) end
+            if n > 0 then fired[#fired + 1] = wideGlass and T("유리지대(전역)") or T("유리지대x%d", n) end
         end
     end
 
     -- 2) Level 8 Mashroom Area (cross-stage enMashroom==2 OR native Level 8 extra fieldSpawnCount)
+    local wideMash = IsKindMapWide("mashroom")
     local wantMash = (s.enMashroom == 2) or (curLvl == 11 and s.enMashroom == 1 and s.fieldSpawnCount > 1)
     if wantMash then
-        local target = ClampInt(s.fieldSpawnCount, 1, 3, 1)
+        local target = wideMash and 1 or ClampInt(s.fieldSpawnCount, 1, 3, 1)
         local already = vanillaMashSpawned and 1 or 0
+        if wideMash and liveMashNow > 0 then already = 1 end
         local needed = math.max(0, target - already)
         if needed > 0 then
             local n = SpawnMashroomSynced(gi, gs, magLoc, anchorPawn, needed, already + 1)
-            if n > 0 then fired[#fired + 1] = T("포자버섯x%d", n) end
+            if n > 0 then fired[#fired + 1] = wideMash and T("포자버섯(전역)") or T("포자버섯x%d", n) end
         end
     end
 
@@ -4555,7 +4916,8 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
     --      - If true (spawned via ClientSC2Spawn): stays at the exact SpawnTransform and does NOT re-broadcast!
     --    Therefore, when a REMOTE GUEST picks up the Magatama, spawn via ClientSC2Spawn on ALL SC2PlayerControllers
     --    (including Host's localPC!) positioned directly in front of the Guest taker so it NEVER teleports to Host!
-    local wantGhost = (s.enGhost == 2) or (curLvl == 7 and s.enGhost == 1 and s.fieldSpawnCount > 1)
+    local wideGhost = IsKindMapWide("ghost")
+    local wantGhost = (s.enGhost == 2) or (curLvl == 7 and s.enGhost == 1 and (s.fieldSpawnCount > 1 or wideGhost))
     if wantGhost then
         local cnt = ClampInt(s.fieldSpawnCount, 1, 3, 1)
         local isRemoteTaker = false
@@ -4569,48 +4931,87 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
                 end
             end
         end
-        local spawned = 0
-        if isRemoteTaker then
-            local ghostCls = LoadAssetCached("/Game/BluePrints/Enemy/Level4_Ghost/BP_Level4_Ghost.BP_Level4_Ghost_C", nil)
-            if Ctx.SafeIsValid(ghostCls) then
-                local baseLoc = GetActorLocSafe(anchorPawn) or magLoc
-                local fx, fy = 1.0, 0.0
-                pcall(function()
-                    if Ctx.SafeIsValid(anchorPawn) and anchorPawn.GetActorForwardVector then
-                        local fv = anchorPawn:GetActorForwardVector()
-                        if fv then
-                            local x2, y2 = tonumber(fv.X) or 0.0, tonumber(fv.Y) or 0.0
-                            local len = math.sqrt(x2 * x2 + y2 * y2)
-                            if len > 0.01 then fx, fy = x2 / len, y2 / len end
+        local ghostCls = LoadAssetCached("/Game/BluePrints/Enemy/Level4_Ghost/BP_Level4_Ghost.BP_Level4_Ghost_C", nil)
+        local function spawnGhostInFrontOfPawn(targetP, numSpawns)
+            if (not Ctx.SafeIsValid(ghostCls)) or (not Ctx.SafeIsValid(targetP)) then return 0 end
+            local baseLoc = GetActorLocSafe(targetP)
+            if not baseLoc then return 0 end
+            local fx, fy = 1.0, 0.0
+            pcall(function()
+                if targetP.GetActorForwardVector then
+                    local fv = targetP:GetActorForwardVector()
+                    if fv then
+                        local x2, y2 = tonumber(fv.X) or 0.0, tonumber(fv.Y) or 0.0
+                        local len = math.sqrt(x2 * x2 + y2 * y2)
+                        if len > 0.01 then fx, fy = x2 / len, y2 / len end
+                    end
+                end
+            end)
+            local pcs = FindAllOf("SC2PlayerController")
+            local made = 0
+            for i = 1, numSpawns do
+                local gLoc = (i == 1)
+                    and { X = (baseLoc.X or 0.0) + fx * 130.0, Y = (baseLoc.Y or 0.0) + fy * 130.0, Z = (baseLoc.Z or 0.0) }
+                    or OffsetLoc(baseLoc, i)
+                local dx = (baseLoc.X or 0.0) - gLoc.X
+                local dy = (baseLoc.Y or 0.0) - gLoc.Y
+                local yawHalf = math.atan(dy, dx) * 0.5
+                local ghostXf = {
+                    Rotation = { X = 0.0, Y = 0.0, Z = math.sin(yawHalf), W = math.cos(yawHalf) },
+                    Translation = { X = gLoc.X, Y = gLoc.Y, Z = gLoc.Z },
+                    Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+                }
+                if type(pcs) == "table" then
+                    for _, pc in ipairs(pcs) do
+                        if Ctx.SafeIsValid(pc) then
+                            pcall(function() pc:ClientSC2Spawn(ghostCls, ghostXf, FName(""), {}, {}) end)
                         end
                     end
-                end)
+                end
+                made = made + 1
+            end
+            return made
+        end
+
+        local spawned = 0
+        if wideGhost and Ctx.IsMultiplayer(gi) then
+            -- Map-Wide Multiplayer Ghost: spawn normal 1.0x Ghost in front of EVERY live non-Snail player across the map!
+            local pcs = FindAllOf("SC2PlayerController")
+            local seenP = {}
+            if type(pcs) == "table" then
+                for _, pc in ipairs(pcs) do
+                    if IsActorAlive(pc) then
+                        local p = nil
+                        pcall(function() p = pc:K2_GetPawn() end)
+                        if not Ctx.SafeIsValid(p) then pcall(function() p = pc.Pawn end) end
+                        if IsActorAlive(p) then
+                            local addr = p:GetAddress()
+                            local fn = ""
+                            pcall(function() fn = p:GetFullName() end)
+                            if (not seenP[addr]) and type(fn) == "string" and (not fn:find("Snail", 1, true)) then
+                                seenP[addr] = true
+                                local perPlayer = (Ctx.SafeIsValid(anchorPawn) and addr == anchorPawn:GetAddress()) and cnt or 1
+                                spawned = spawned + spawnGhostInFrontOfPawn(p, perPlayer)
+                            end
+                        end
+                    end
+                end
+            end
+        elseif isRemoteTaker then
+            if Ctx.SafeIsValid(anchorPawn) then
+                spawned = spawnGhostInFrontOfPawn(anchorPawn, cnt)
+            elseif Ctx.SafeIsValid(ghostCls) then
                 local pcs = FindAllOf("SC2PlayerController")
                 for i = 1, cnt do
-                    local gLoc
-                    if i == 1 then
-                        gLoc = {
-                            X = (baseLoc.X or 0.0) + fx * 130.0,
-                            Y = (baseLoc.Y or 0.0) + fy * 130.0,
-                            Z = (baseLoc.Z or 0.0),
-                        }
-                    else
-                        gLoc = OffsetLoc(baseLoc, i)
-                    end
-                    -- Face directly toward the Guest taker!
-                    local dx = (baseLoc.X or 0.0) - gLoc.X
-                    local dy = (baseLoc.Y or 0.0) - gLoc.Y
-                    local yawHalf = math.atan(dy, dx) * 0.5
+                    local gLoc = OffsetLoc(magLoc, i)
                     local ghostXf = {
-                        Rotation = { X = 0.0, Y = 0.0, Z = math.sin(yawHalf), W = math.cos(yawHalf) },
+                        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
                         Translation = { X = gLoc.X, Y = gLoc.Y, Z = gLoc.Z },
                         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
                     }
                     if type(pcs) == "table" then
                         for _, pc in ipairs(pcs) do
-                            if Ctx.SafeIsValid(pc) then
-                                pcall(function() pc:ClientSC2Spawn(ghostCls, ghostXf, FName(""), {}, {}) end)
-                            end
+                            if Ctx.SafeIsValid(pc) then pcall(function() pc:ClientSC2Spawn(ghostCls, ghostXf, FName(""), {}, {}) end) end
                         end
                     end
                     spawned = spawned + 1
@@ -4624,14 +5025,22 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
                 if Ctx.SafeIsValid(gObj) then spawned = spawned + 1 end
             end
         end
-        if spawned > 0 then fired[#fired + 1] = T("유령x%d", spawned) end
+        if spawned > 0 then fired[#fired + 1] = wideGhost and T("유령(전역)") or T("유령x%d", spawned) end
     end
 
-    -- 4) Level 1 School Bell (non-replicated -> BroadcastActorSpawn to vanilla guests!)
+    -- 4) Level 1 School Bell (non-replicated -> BroadcastActorSpawn to vanilla guests; no visual mesh so scale affects ONLY AreaCollision!)
     if s.enBell == 2 and (not vanillaBellSpawned) then
-        local bell = SpawnActorClassAt(gs or gi, "/Game/BluePrints/School_MagatamaBell.School_MagatamaBell_C", magLoc, r, false)
+        local wideBell = IsKindMapWide("bell")
+        local guestBellScale = wideBell and 25.0 or r
+        local bell = SpawnActorClassAt(gs or gi, "/Game/BluePrints/School_MagatamaBell.School_MagatamaBell_C", magLoc, 1.0, true)
         if Ctx.SafeIsValid(bell) then
-            fired[#fired + 1] = T("종소리")
+            local bellCls = nil
+            pcall(function() bellCls = bell:GetClass() end)
+            if Ctx.SafeIsValid(bellCls) then
+                BroadcastActorSpawn(bellCls, magLoc, { X = guestBellScale, Y = guestBellScale, Z = guestBellScale })
+            end
+            ApplyRangeOrOffToActor(bell, "bell", curLvl)
+            fired[#fired + 1] = wideBell and T("종소리(전역)") or T("종소리")
         end
     end
 
@@ -4643,7 +5052,7 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
         end
     end
 
-    -- 6) Level 5 Mechanical Guardian (random nearby corridor tiles 1000..2000cm, auto-replicated to Vanilla Guests!)
+    -- 6) Level 5 Mechanical Guardian (staggered 80ms after fields so all spawns don't pile on Frame 0!)
     -- Note: on Level 5 when willVanillaTrigger is true, BP_Magatama calls SpawnLevel5Gardians after 0.5s,
     -- which our SpawnLevel5Gardians hook already intercepts & adjusts. Handle all other cases here!
     local vanillaWillSpawnGardian = (curLvl == 8 and willVanillaTrigger)
@@ -4655,10 +5064,13 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
         local cap = (s.gardianMax > 0) and s.gardianMax or 6
         local toSpawn = math.max(0, math.min(desired, cap - existingCnt))
         if toSpawn > 0 then
-            local nG = SpawnGardiansRandomNearby(em, gs, magLoc, toSpawn, cap)
-            if nG > 0 then
-                fired[#fired + 1] = T("기계인형x%d", nG)
-            end
+            fired[#fired + 1] = T("기계인형x%d", toSpawn)
+            local emRef, gsRef, locRef = em, gs, magLoc
+            DelayOnGameThread(80, function()
+                if State.levelEpoch == myEpoch and Ctx.SafeIsValid(emRef) then
+                    SpawnGardiansRandomNearby(emRef, gsRef, locRef, toSpawn, cap)
+                end
+            end)
         end
     end
 
@@ -4669,12 +5081,15 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
         fired[#fired + 1] = T("그림자경고(3초후)")
     end
 
-    -- 8) DLC 1-1 Higanbana Vine (corridor BP_Higurashi_Vine_C meshes + Higanbana burst + Start/Stop_SC1Vine AI frenzy!)
+    -- 8) DLC 1-1 Higanbana Vine (staggered 130ms after fields so Magatama#1 never spikes CPU!)
     if s.enVine == 2 and (curLvl ~= 16 or not willVanillaTrigger) then
-        local okV, nV = TriggerHigurashiVineAt(gi, gs, magLoc, r, curLvl)
-        if okV then
-            fired[#fired + 1] = (nV > 0) and T("덩굴x%d", nV) or T("덩굴")
-        end
+        fired[#fired + 1] = T("덩굴")
+        local gsRef, locRef = gs, magLoc
+        DelayOnGameThread(130, function()
+            if State.levelEpoch == myEpoch then
+                TriggerHigurashiVineAt(Ctx.GetGameInstance(), gsRef, locRef, r, curLvl)
+            end
+        end)
     end
 
     if #fired > 0 then
@@ -5090,10 +5505,15 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     State.allDecorActors = {}
     State.spawnedFieldRecords = {}
     State.exploadMashPlacedEpoch = -1
+    State.mapWideStartEpoch = -1
+    State.glassMapWideFilled = -1
     State.exploadMashBaseRadius = {}
     State.spawnedExploadMash = {}
     State.exploadMashSyncedPCs = {}
     State.exploadTriggered = {}
+    State.exploadPodCache = {}
+    State.nonCdoAddrs = {}
+    State.cdoAddrs = {}
     State.guestRpcQueues = {}
     State.removedVanillaExpload = {}
     State.decorHostActor = nil
@@ -5352,8 +5772,14 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
     local glassMesh1 = (#glassMeshes > 0) and glassMeshes[1].mesh or nil
     local rubyMat = (#glassFields > 0) and LoadAssetCached("/Game/Materials/Master/M_RomanGlassFeald_Inst.M_RomanGlassFeald_Inst", "glassOverlayMat") or nil
     if #glassFields > 0 then
+        local wideG = IsKindMapWide("glass")
+        local gScaleVal = wideG and 25.0 or r
+        local needScale = wideG or (math.abs(r - 1.0) > 0.01)
+        local gScaleStr = string.format("(X=%.3f,Y=%.3f,Z=%.3f)", gScaleVal, gScaleVal, gScaleVal)
         for _, fa in ipairs(glassFields) do
             local loc = GetActorLocSafe(fa)
+            local cls = nil
+            pcall(function() cls = fa:GetClass() end)
             if loc then
                 local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0, loc.Y or 0, loc.Z or 0)
                 EnqueueGuestRpc(pc, function(qpc)
@@ -5362,19 +5788,21 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                         pcall(function() qpc:ClientSC2Call(gsNow, FName("SpawnMapGimick_Level7_Glass"), { gsNow }, { locStr }) end)
                     end
                 end, myEpoch, 1)
+                if needScale and Ctx.SafeIsValid(cls) then
+                    local cRef, lRef = cls, loc
+                    EnqueueGuestRpc(pc, function(qpc)
+                        pcall(function() qpc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("SetActorScale3D"), {}, { gScaleStr }) end)
+                    end, myEpoch, 1)
+                end
             end
         end
         enqueueMpcRadiiToGuest("glass")
         syncedParts[#syncedParts + 1] = string.format("glass=%d", #glassFields)
     end
 
-    -- 2) Active Level 8 Mushroom Areas + MPC radii
+    -- 2) Active Level 8 Mushroom Areas + MPC radii (native spore mist + MPC only, no synthetic wall/floor mushroom blobs!)
     local mashFields = CountLiveActors("BP_Level8_MashroomArea_C")
-    local mashMesh, mashScale = nil, 1.0
-    local mashMat = nil
     if #mashFields > 0 then
-        mashMesh, mashScale = EnsureMashroomMesh()
-        mashMat = LoadAssetCached(MAT_MASHROOM_PATH, "mashMatObj")
         for _, ma in ipairs(mashFields) do
             local loc = GetActorLocSafe(ma)
             if loc then
@@ -5564,29 +5992,19 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
             end
         end
 
-        -- 2b) Existing Glass/Mashroom decor (or capped 10/24 backfill if Host had 0 guests originally)
+        -- 2b) Existing Glass crystal decor (or capped 10/24 backfill if Host had 0 guests originally)
         local baseFieldR = ({ [0] = 1500.0, [1] = 2000.0, [2] = 2500.0, [3] = 3000.0 })[diff] or 2000.0
+        local glassBackfillR = IsKindMapWide("glass") and MAP_WIDE_RADIUS or (baseFieldR * r)
         if #glassFields > 0 and Ctx.SafeIsValid(glassMesh1) then
             for _, fa in ipairs(glassFields) do
                 if IsActorAlive(fa) then
                     local loc = GetActorLocSafe(fa)
                     if loc then
-                        backfillGuestDecorForField("glass", fa, fa:GetAddress(), loc, baseFieldR * r, glassMesh1, rubyMat, 8.4, 0.55, 10, 24)
+                        backfillGuestDecorForField("glass", fa, fa:GetAddress(), loc, glassBackfillR, glassMesh1, rubyMat, 8.4, 0.55, 10, 24)
                     end
                 end
             end
             enqueueDecorActorsToGuest(State.glassCrystalMap, glassMesh1, rubyMat)
-        end
-        if #mashFields > 0 and Ctx.SafeIsValid(mashMesh) then
-            for _, ma in ipairs(mashFields) do
-                if IsActorAlive(ma) then
-                    local loc = GetActorLocSafe(ma)
-                    if loc then
-                        backfillGuestDecorForField("mashroom", ma, ma:GetAddress(), loc, baseFieldR * r, mashMesh, mashMat, mashScale, 1.0, 10, 24)
-                    end
-                end
-            end
-            enqueueDecorActorsToGuest(State.mashVisualMap, mashMesh, mashMat)
         end
 
         -- 2c) Active Higanbana Vine: nearest 120 tiles around late-joiner (pre-warm NetGUID first, paced!)
@@ -5671,6 +6089,19 @@ function M.OnLevelChange(gi, lvl, gm)
             end)
         end
         return
+    end
+
+    -- Fix vanilla DLC 1-1 (Level 16) Higanbana view-angle frustum culling in ALL modes!
+    if lvl == 16 then
+        local vineEpoch = State.levelEpoch
+        for _, dMs in ipairs({ 1500, 4500 }) do
+            DelayOnGameThread(dMs, function()
+                if State.levelEpoch ~= vineEpoch then return end
+                for _, v in ipairs(CountLiveActors("BP_Higurashi_Vine_C")) do
+                    FixVineActorBounds(v)
+                end
+            end)
+        end
     end
 
     if Ctx and Ctx.SafeIsValid(gi) and M.CanRun(gi) then
@@ -5898,7 +6329,7 @@ function M.RegisterHooks()
                 local gi = Ctx.GetGameInstance()
                 if not M.CanRun(gi) then return end
                 local r = M.GetRangeScale()
-                if math.abs(r - 1.0) <= 0.01 then return end
+                if (not IsKindMapWide(kind)) and math.abs(r - 1.0) <= 0.01 then return end
                 local a = nil
                 pcall(function() a = selfP:get() end)
                 if Ctx.SafeIsValid(a) then
@@ -5911,7 +6342,7 @@ function M.RegisterHooks()
                 local gi = Ctx.GetGameInstance()
                 if not M.CanRun(gi) then return end
                 local r = M.GetRangeScale()
-                if math.abs(r - 1.0) <= 0.01 then return end
+                if (not IsKindMapWide(kind)) and math.abs(r - 1.0) <= 0.01 then return end
                 local a = nil
                 pcall(function() a = selfP:get() end)
                 if Ctx.SafeIsValid(a) then
@@ -6016,6 +6447,11 @@ function M.RegisterHooks()
                 SpawnExploadMashroomsForStage(Ctx.GetGameInstance(), Ctx.GetGameState(), myEpoch, 0)
             end
         end)
+        DelayOnGameThread(1050, function()
+            if State.levelEpoch == myEpoch then
+                SpawnMapWideStartFields(Ctx.GetGameInstance(), Ctx.GetGameState(), myEpoch, 0)
+            end
+        end)
     end)
     -- Track native Host/Guest pumpkin explosions so Host proximity trigger never double-fires!
     hookOnce("/Game/BluePrints/MapSpawnSet/Traps/BP_ExploadMashroom.BP_ExploadMashroom_C:Expload", function(selfP)
@@ -6070,10 +6506,14 @@ function M.RegisterHooks()
     for _, dh in ipairs(dynamicHooks) do
         local fpath, dkind = dh[1], dh[2]
         hookOnce(fpath, function(selfP)
-            local gi = Ctx.GetGameInstance()
-            if not M.CanRun(gi) then return end
             local a = nil
             pcall(function() a = selfP:get() end)
+            if dkind == "vine" and Ctx.SafeIsValid(a) then
+                -- Always fix DLC Higanbana view-angle frustum culling on native BP_Higurashi_Vine_C!
+                FixVineActorBounds(a)
+            end
+            local gi = Ctx.GetGameInstance()
+            if not M.CanRun(gi) then return end
             if Ctx.SafeIsValid(a) then
                 ApplyRangeOrOffToActor(a, dkind, tonumber(gi.CurrentLevel) or 0)
             end
@@ -6192,8 +6632,9 @@ local function BuildGimmickTabContent(outer, cp, refs, H, isNormalTab)
 
         if not isNormalTab then
             refs.dialSgStage = H.addDialTo(vb, refs.stageGimmickControls, "sgStage", T("현재 스테이지 (기본설정 연동)"), 6, 0, 0, 0.0)
+        else
+            refs.dialSgNormalEnable = H.addDialTo(vb, refs.stageGimmickControls, "sgNormalEnable", T("일반 스테이지 기믹 적용"), 0, 0, 1, 0.0)
         end
-        refs.dialSgNormalEnable = H.addDialTo(vb, refs.stageGimmickControls, "sgNormalEnable", T("일반 스테이지 기믹 적용"), 0, 0, 1, isNormalTab and 0.0 or 4.0)
 
         -- 9 individual stage gimmick switches (0=OFF, 1=기본, 2=추가)
         for i, def in ipairs(GIMMICK_DEFS) do
@@ -6202,13 +6643,17 @@ local function BuildGimmickTabContent(outer, cp, refs, H, isNormalTab)
             refs.sgToggleDials[def.dialKey] = d
         end
 
-        -- Range scale & count tuning dials
-        refs.dialSgRangeScale     = H.addDialTo(vb, refs.stageGimmickControls, "sgRangeScale",     T("기믹 범위 배율 (전체 적용)"),      0, 0, 11, 8.0)
-        refs.dialSgGardianCnt     = H.addDialTo(vb, refs.stageGimmickControls, "sgGardianCnt",     T("기계인형 출현 수 (1회당)"),        0, 0, 60, 4.0)
-        refs.dialSgGardianMax     = H.addDialTo(vb, refs.stageGimmickControls, "sgGardianMax",     T("기계인형 최대 유지 상한"),         0, 0, 60, 4.0)
-        refs.dialSgShadowCnt      = H.addDialTo(vb, refs.stageGimmickControls, "sgShadowCnt",      T("그림자 출현 수 (1파도당)"),        0, 0, 25, 4.0)
-        refs.dialSgFieldCnt       = H.addDialTo(vb, refs.stageGimmickControls, "sgFieldCnt",       T("지대형 동시 생성 (유리·버섯·유령)"), 0, 1, 3,  4.0)
-        refs.dialSgExploadMashCnt = H.addDialTo(vb, refs.stageGimmickControls, "sgExploadMashCnt", T("폭발 버섯(호박) 배치 수"),          0, 0, 60, 4.0)
+        -- Range scale, Map-Wide (4 zone gimmicks), & count tuning dials
+        refs.dialSgRangeScale       = H.addDialTo(vb, refs.stageGimmickControls, "sgRangeScale",       T("기믹 범위 배율 (전체 적용)"),        0, 0, 11, 8.0)
+        refs.dialSgGlobalBell       = H.addDialTo(vb, refs.stageGimmickControls, "sgGlobalBell",       T("1장 학사 맵 전역 (종소리)"),         0, 0, 1,  4.0)
+        refs.dialSgGlobalGhost      = H.addDialTo(vb, refs.stageGimmickControls, "sgGlobalGhost",      T("4장 영혼 맵 전역 (유령 비명)"),      0, 0, 1,  3.0)
+        refs.dialSgGlobalGlass      = H.addDialTo(vb, refs.stageGimmickControls, "sgGlobalGlass",      T("7장 유리 맵 전역 (유리 지대)"),      0, 0, 2,  3.0)
+        refs.dialSgGlobalMashroom   = H.addDialTo(vb, refs.stageGimmickControls, "sgGlobalMashroom",   T("8장 숲 맵 전역 (포자 버섯)"),        0, 0, 2,  3.0)
+        refs.dialSgGardianCnt       = H.addDialTo(vb, refs.stageGimmickControls, "sgGardianCnt",       T("기계인형 출현 수 (1회당)"),          0, 0, 60, 8.0)
+        refs.dialSgGardianMax       = H.addDialTo(vb, refs.stageGimmickControls, "sgGardianMax",       T("기계인형 최대 유지 상한"),           0, 0, 60, 4.0)
+        refs.dialSgShadowCnt        = H.addDialTo(vb, refs.stageGimmickControls, "sgShadowCnt",        T("그림자 출현 수 (1파도당)"),          0, 0, 25, 4.0)
+        refs.dialSgFieldCnt         = H.addDialTo(vb, refs.stageGimmickControls, "sgFieldCnt",         T("지대형 동시 생성 (유리·버섯·유령)"), 0, 1, 3,  4.0)
+        refs.dialSgExploadMashCnt   = H.addDialTo(vb, refs.stageGimmickControls, "sgExploadMashCnt",   T("폭발 버섯(호박) 배치 수"),           0, 0, 60, 4.0)
 
         -- Quick action buttons
         refs.btnSgAllAdd     = H.addBtnTo(vb, refs.stageGimmickControls, "sgAllAdd",     T("곡옥 기믹 전체 추가 (모든 스테이지 발동)"), 10.0)
@@ -6254,7 +6699,7 @@ function M.BuildNormalTabWidgets(wls, outer, sw, refs, H)
 end
 
 function M.SetupTabDials(refs, setupDial, setupBtn, selLvl)
-    local s = M.GetSettings()
+    local s = M.GetSettings(refs)
     local normalEn = (Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) == 1) and 1 or 0
     if Ctx.SafeIsValid(refs.dialSgStage) then
         setupDial(refs.dialSgStage, 0, selLvl or 4, T("현재 스테이지 (기본설정 연동)"))
@@ -6268,6 +6713,10 @@ function M.SetupTabDials(refs, setupDial, setupBtn, selLvl)
         end
     end
     setupDial(refs.dialSgRangeScale,     s.rangeScaleIdx,    4, T("기믹 범위 배율 (전체 적용)"))
+    setupDial(refs.dialSgGlobalBell,     s.globalBell,       4, T("1장 학사 맵 전역 (종소리)"))
+    setupDial(refs.dialSgGlobalGhost,    s.globalGhost,      4, T("4장 영혼 맵 전역 (유령 비명)"))
+    setupDial(refs.dialSgGlobalGlass,    s.globalGlass,      4, T("7장 유리 맵 전역 (유리 지대)"))
+    setupDial(refs.dialSgGlobalMashroom, s.globalMashroom,   4, T("8장 숲 맵 전역 (포자 버섯)"))
     setupDial(refs.dialSgGardianCnt,     s.gardianCount,     4, T("기계인형 출현 수 (1회당)"))
     setupDial(refs.dialSgGardianMax,     s.gardianMax,       4, T("기계인형 최대 유지 상한"))
     setupDial(refs.dialSgShadowCnt,      s.shadowCount,      4, T("그림자 출현 수 (1파도당)"))
@@ -6301,6 +6750,10 @@ function M.RefreshTabLabels(refs, SetWidgetText)
         end
     end
     setDialTitle(refs.dialSgRangeScale,     "기믹 범위 배율 (전체 적용)")
+    setDialTitle(refs.dialSgGlobalBell,     "1장 학사 맵 전역 (종소리)")
+    setDialTitle(refs.dialSgGlobalGhost,    "4장 영혼 맵 전역 (유령 비명)")
+    setDialTitle(refs.dialSgGlobalGlass,    "7장 유리 맵 전역 (유리 지대)")
+    setDialTitle(refs.dialSgGlobalMashroom, "8장 숲 맵 전역 (포자 버섯)")
     setDialTitle(refs.dialSgGardianCnt,     "기계인형 출현 수 (1회당)")
     setDialTitle(refs.dialSgGardianMax,     "기계인형 최대 유지 상한")
     setDialTitle(refs.dialSgShadowCnt,      "그림자 출현 수 (1파도당)")
@@ -6320,7 +6773,7 @@ end
 
 function M.FormatDialLabel(key, val)
     if key == "sgNormalEnable" then
-        return (val == 1) and T("ON (일반 스테이지 적용)") or T("OFF (커스텀만 적용)")
+        return (val == 1) and T("ON (일반 스테이지 적용)") or T("OFF (바닐라 원본 유지)")
     end
     local def = DIALKEY_TO_DEF[key]
     if def then
@@ -6338,6 +6791,12 @@ function M.FormatDialLabel(key, val)
         end
     elseif key == "sgRangeScale" then
         return M.GetRangeScaleLabel(val)
+    elseif key == "sgGlobalBell" or key == "sgGlobalGhost" then
+        return (val >= 1) and T("ON (발동 시 맵 전역)") or T("OFF (범위 배율)")
+    elseif key == "sgGlobalGlass" or key == "sgGlobalMashroom" then
+        if val == 2 then return T("시작부터 맵 전역 (상시)")
+        elseif val == 1 then return T("발동 시 맵 전역")
+        else return T("OFF (범위 배율)") end
     elseif key == "sgGardianCnt" then
         return (val <= 0) and T("기본 (원본 수량)") or T("%d 마리", val)
     elseif key == "sgGardianMax" then
@@ -6347,13 +6806,14 @@ function M.FormatDialLabel(key, val)
     elseif key == "sgFieldCnt" then
         return (val <= 1) and T("1 개 (기본)") or T("%d 개 동시 생성", val)
     elseif key == "sgExploadMashCnt" then
-        return (val <= 0) and T("기본 (구역당 1개)") or T("%d 개", val)
+        return (val <= 0) and T("기본 (모든 구역 경계)") or T("%d 개", val)
     end
     return nil
 end
 
 function M.HandleDialChange(key, dialObj, val, refs)
-    local s = M.GetSettings()
+    local isNormal = (refs and refs.isNormalTab == true)
+    local s = M.GetSettings(isNormal)
     if key == "sgStage" then
         if refs and Ctx.SafeIsValid(refs.wcg) then
             pcall(function()
@@ -6369,31 +6829,51 @@ function M.HandleDialChange(key, dialObj, val, refs)
         if Ctx and Ctx.Config then
             Ctx.Config.normalStageGimmickEnabled = (ClampInt(val, 0, 1, 0) == 1) and 1 or 0
             Ctx.Notify(T("일반 스테이지 기믹 적용: %s",
-                (Ctx.Config.normalStageGimmickEnabled == 1) and T("ON (일반 스테이지 적용)") or T("OFF (커스텀만 적용)")), 0)
+                (Ctx.Config.normalStageGimmickEnabled == 1) and T("ON (일반 스테이지 적용)") or T("OFF (바닐라 원본 유지)")), 0)
         end
         return true, true
     end
+    local handled = false
     local def = DIALKEY_TO_DEF[key]
     if def then
         s[def.key] = ClampInt(val, 0, def.maxVal, 1)
-        return true, true
+        handled = true
     elseif key == "sgRangeScale" then
         s.rangeScaleIdx = ClampInt(val, 0, 11, 3)
-        return true, true
+        handled = true
+    elseif key == "sgGlobalBell" then
+        s.globalBell = ClampInt(val, 0, 1, 0)
+        handled = true
+    elseif key == "sgGlobalGhost" then
+        s.globalGhost = ClampInt(val, 0, 1, 0)
+        handled = true
+    elseif key == "sgGlobalGlass" then
+        s.globalGlass = ClampInt(val, 0, 2, 0)
+        handled = true
+    elseif key == "sgGlobalMashroom" then
+        s.globalMashroom = ClampInt(val, 0, 2, 0)
+        handled = true
     elseif key == "sgGardianCnt" then
         s.gardianCount = ClampInt(val, 0, 60, 0)
-        return true, true
+        handled = true
     elseif key == "sgGardianMax" then
         s.gardianMax = ClampInt(val, 0, 60, 0)
-        return true, true
+        handled = true
     elseif key == "sgShadowCnt" then
         s.shadowCount = ClampInt(val, 0, 25, 0)
-        return true, true
+        handled = true
     elseif key == "sgFieldCnt" then
         s.fieldSpawnCount = ClampInt(val, 1, 3, 1)
-        return true, true
+        handled = true
     elseif key == "sgExploadMashCnt" then
         s.exploadMashCount = ClampInt(val, 0, 60, 0)
+        handled = true
+    end
+    if handled then
+        -- Auto-enable Normal Stage Gimmicks when user edits any gimmick dial on Normal tab!
+        if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 and M.IsModified(true) then
+            Ctx.Config.normalStageGimmickEnabled = 1
+        end
         return true, true
     end
     return false, false
@@ -6404,14 +6884,20 @@ local function SyncAllTab8Dials(refs, s)
     local function sync(d, v)
         if Ctx.SafeIsValid(d) then d.IntVal = v end
     end
-    local normalEn = (Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) == 1) and 1 or 0
-    sync(refs.dialSgNormalEnable, normalEn)
+    if Ctx.SafeIsValid(refs.dialSgNormalEnable) then
+        local normalEn = (Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) == 1) and 1 or 0
+        sync(refs.dialSgNormalEnable, normalEn)
+    end
     if refs.sgToggleDials then
         for _, def in ipairs(GIMMICK_DEFS) do
             sync(refs.sgToggleDials[def.dialKey], ClampInt(s[def.key], 0, def.maxVal, 1))
         end
     end
     sync(refs.dialSgRangeScale,     s.rangeScaleIdx)
+    sync(refs.dialSgGlobalBell,     s.globalBell)
+    sync(refs.dialSgGlobalGhost,    s.globalGhost)
+    sync(refs.dialSgGlobalGlass,    s.globalGlass)
+    sync(refs.dialSgGlobalMashroom, s.globalMashroom)
     sync(refs.dialSgGardianCnt,     s.gardianCount)
     sync(refs.dialSgGardianMax,     s.gardianMax)
     sync(refs.dialSgShadowCnt,      s.shadowCount)
@@ -6420,33 +6906,34 @@ local function SyncAllTab8Dials(refs, s)
 end
 
 function M.SyncDialsFromSettings(refs)
-    SyncAllTab8Dials(refs, M.GetSettings())
+    SyncAllTab8Dials(refs, M.GetSettings(refs))
 end
 
 function M.HandleButtonClick(key, refs)
+    local isNormal = (refs and refs.isNormalTab == true)
     if key == "sgAllAdd" then
-        if refs and refs.isNormalTab and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 then
+        if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 then
             Ctx.Config.normalStageGimmickEnabled = 1
         end
-        local s = M.SetAllGimmicksMode(2)
+        local s = M.SetAllGimmicksMode(2, isNormal)
         SyncAllTab8Dials(refs, s)
         Ctx.Notify(T("스테이지 기믹 %d종을 '추가 (전 스테이지 발동)'으로 설정했습니다.", #GIMMICK_DEFS), 0)
         return true
     elseif key == "sgAllDefault" or key == "sgAllOn" then
-        local s = M.SetAllGimmicksMode(1)
+        local s = M.SetAllGimmicksMode(1, isNormal)
         SyncAllTab8Dials(refs, s)
         Ctx.Notify(T("모든 스테이지 기믹을 '기본 (해당 스테이지만)'으로 설정했습니다."), 0)
         return true
     elseif key == "sgAllOff" then
-        local s = M.SetAllGimmicksMode(0)
+        if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 then
+            Ctx.Config.normalStageGimmickEnabled = 1
+        end
+        local s = M.SetAllGimmicksMode(0, isNormal)
         SyncAllTab8Dials(refs, s)
         Ctx.Notify(T("모든 스테이지 기믹을 OFF로 설정했습니다."), 0)
         return true
     elseif key == "sgReset" then
-        if Ctx and Ctx.Config then
-            Ctx.Config.normalStageGimmickEnabled = 0
-        end
-        local def = M.ResetToDefaults()
+        local def = M.ResetToDefaults(isNormal)
         SyncAllTab8Dials(refs, def)
         Ctx.Notify(T("스테이지 기믹 설정을 기본값으로 복원했습니다."), 0)
         return true
@@ -6456,8 +6943,9 @@ end
 
 function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
     if not refs or not Ctx.SafeIsValid(refs.stageGimmickCanvas) then return end
+    local isNormal = (refs.isNormalTab == true)
     M.RefreshTabLabels(refs, SetWidgetText)
-    SyncAllTab8Dials(refs, M.GetSettings())
+    SyncAllTab8Dials(refs, M.GetSettings(isNormal))
     if Ctx.SafeIsValid(refs.dialSgNormalEnable) then
         FormatDialFn(refs.dialSgNormalEnable)
     end
@@ -6467,6 +6955,10 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
         end
     end
     FormatDialFn(refs.dialSgRangeScale)
+    FormatDialFn(refs.dialSgGlobalBell)
+    FormatDialFn(refs.dialSgGlobalGhost)
+    FormatDialFn(refs.dialSgGlobalGlass)
+    FormatDialFn(refs.dialSgGlobalMashroom)
     FormatDialFn(refs.dialSgGardianCnt)
     FormatDialFn(refs.dialSgGardianMax)
     FormatDialFn(refs.dialSgShadowCnt)
@@ -6482,17 +6974,17 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
         end)
     end
 
-    local s = M.GetSettings()
+    local s = M.GetSettings(isNormal)
     local normalOn = (Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) == 1)
-    local normalStatus = normalOn and T("ON (일반 스테이지 적용)") or T("OFF (커스텀만 적용)")
+    local normalStatus = normalOn and T("ON (일반 스테이지 적용)") or T("OFF (바닐라 원본 유지)")
 
     local sumLines
-    if refs.isNormalTab then
+    if isNormal then
         sumLines = {
             T("일반 스테이지 적용 상태: %s", normalStatus),
-            T("전체 적용 요약: %s", M.GetShortSummary()),
+            T("일반 기믹 요약: %s", M.GetShortSummary(true)),
             T("설정 의미: [OFF]=끄기 / [기본]=해당 스테이지만 / [추가]=모든 스테이지 발동·배치"),
-            T("적용 대상: 일반 스테이지 (솔로·멀티 호스트) / 스코어 어택·챌린지·리더보드 제외"),
+            T("적용 대상: 일반 스테이지 전용 (커스텀 게임과 완전히 독립 / 스코어 어택·리더보드 제외)"),
             T("멀티플레이: 바닐라 게스트 판정 + 유리/버섯 바닥 셰이더(MPC) 자동 동기화"),
         }
     else
@@ -6509,9 +7001,9 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
         end
         sumLines = {
             T("현재 선택 스테이지: %s (%s)", curStageTxt, curGimmickTxt),
-            T("전체 적용 요약: %s | 일반 스테이지: %s", M.GetShortSummary(), normalOn and "ON" or "OFF"),
+            T("커스텀 기믹 요약: %s", M.GetShortSummary(false)),
             T("설정 의미: [OFF]=끄기 / [기본]=해당 스테이지만 / [추가]=모든 스테이지 발동·배치"),
-            T("적용 대상: 커스텀 게임 + (ON 시) 일반 스테이지 (스코어 어택·리더보드 제외)"),
+            T("적용 대상: 커스텀 게임 전용 (일반 스테이지는 스테이지 선택 [스테이지 기믹] 탭에서 독립 설정)"),
             T("멀티플레이: 바닐라 게스트 판정 + 유리/버섯 바닥 셰이더(MPC) 자동 동기화"),
         }
     end
@@ -6520,7 +7012,7 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
     local det = {}
     det[#det + 1] = T("[개별 스테이지 기믹 설정 현황]")
     for _, def in ipairs(GIMMICK_DEFS) do
-        local isCur = (not refs.isNormalTab) and (def.lvl == selLvl)
+        local isCur = (not isNormal) and (def.lvl == selLvl)
         local mark = isCur and "▶ " or "  "
         local st = StateLabelShort(ClampInt(s[def.key], 0, def.maxVal, 1), def.maxVal)
         det[#det + 1] = string.format("%s[%s] %s (%s)", mark, st, T(def.label), T(def.param))
@@ -6528,16 +7020,24 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
     det[#det + 1] = ""
     det[#det + 1] = T("[범위 · 수량 설정]")
     det[#det + 1] = T(" · 기믹 범위 배율: ") .. M.GetRangeScaleLabel(s.rangeScaleIdx)
+    local gwList = {}
+    if ClampInt(s.globalBell, 0, 1, 0) >= 1 then gwList[#gwList + 1] = T("종소리(전역)") end
+    if ClampInt(s.globalGhost, 0, 1, 0) >= 1 then gwList[#gwList + 1] = T("유령(전역)") end
+    local gg = ClampInt(s.globalGlass, 0, 2, 0)
+    if gg == 2 then gwList[#gwList + 1] = T("유리지대(상시)") elseif gg == 1 then gwList[#gwList + 1] = T("유리지대(전역)") end
+    local gm = ClampInt(s.globalMashroom, 0, 2, 0)
+    if gm == 2 then gwList[#gwList + 1] = T("포자버섯(상시)") elseif gm == 1 then gwList[#gwList + 1] = T("포자버섯(전역)") end
+    det[#det + 1] = T(" · 맵 전역 적용: ") .. ((#gwList > 0) and table.concat(gwList, ", ") or T("없음 (범위 배율 사용)"))
     det[#det + 1] = T(" · 기계인형 출현/상한: %s / 최대 %d (상한 60)",
         (s.gardianCount > 0) and T("%d 마리", s.gardianCount) or T("원본"),
         (s.gardianMax > 0) and s.gardianMax or 6)
     det[#det + 1] = T(" · 그림자 파도 수량: ") .. ((s.shadowCount > 0) and T("%d 마리", s.shadowCount) or T("원본(일반10/최종25)"))
     det[#det + 1] = T(" · 지대형 동시 생성: %d (유리·포자·유령)", s.fieldSpawnCount)
-    det[#det + 1] = T(" · 폭발 버섯(호박) 배치: ") .. ((s.exploadMashCount > 0) and T("%d 개", s.exploadMashCount) or T("기본 (구역당 1개)"))
-    if not refs.isNormalTab then
+    det[#det + 1] = T(" · 폭발 버섯(호박) 배치: ") .. ((s.exploadMashCount > 0) and T("%d 개", s.exploadMashCount) or T("기본 (모든 구역 경계)"))
+    if not isNormal then
         det[#det + 1] = T(" · 커스텀 배회자 9종 다이얼 상한: 60마리 확장 적용 중")
     else
-        det[#det + 1] = T(" · 커스텀 게임 [스테이지 기믹] 탭과 동일한 설정을 공유합니다.")
+        det[#det + 1] = T(" · 커스텀 게임과 완전히 독립된 일반 스테이지 전용 기믹 설정입니다.")
     end
     SetWidgetText(refs.sgDetailText, table.concat(det, "\n"))
 end
@@ -6785,14 +7285,10 @@ local function EnforceCrossStageZones(gi)
         end)
     end
 
-    --    5b) Host Proximity Explosion Guarantee: BP_ExploadMashroom TriggerCollision is a thin UBoxComponent (42x107x69)
-    --        that only reacts to SC2_IsLocalPlayerPawn! Monitoring all live non-Snail players (Host + Guests) guarantees
-    --        100% reliable explosion + blast damage on both Host and Vanilla Guests from any approach direction!
+    --    5b) Host Proximity Explosion Guarantee (ZERO FindAllOf/GetActorLocation per tick — pure Lua check against cached static pods!)
     local isTimeStopped = false
     pcall(function() isTimeStopped = Ctx.SafeIsValid(gsNow) and (gsNow.IsStoppingTime == true) end)
-    local livePods = ((not isTimeStopped) and (tonumber(M.GetSettings().enExploadMash) ~= 0))
-        and CountLiveActors("BP_ExploadMashroom_C") or {}
-    if #livePods > 0 then
+    if (not isTimeStopped) and (tonumber(M.GetSettings().enExploadMash) ~= 0) and (next(State.exploadPodCache) ~= nil) then
         local playerLocs = {}
         local localPawnRef = GetLocalPawn(gi)
         local localPawnLoc = GetActorLocSafe(localPawnRef)
@@ -6804,9 +7300,18 @@ local function EnforceCrossStageZones(gi)
                     pcall(function() p = pc:K2_GetPawn() end)
                     if not Ctx.SafeIsValid(p) then pcall(function() p = pc.Pawn end) end
                     if IsActorAlive(p) then
-                        local fn = ""
-                        pcall(function() fn = p:GetFullName() end)
-                        if type(fn) == "string" and (not fn:find("Snail", 1, true)) then
+                        local pAddr = p:GetAddress()
+                        local isSnail = false
+                        if not State.nonCdoAddrs["P_" .. tostring(pAddr)] then
+                            local fn = ""
+                            pcall(function() fn = p:GetFullName() end)
+                            if type(fn) == "string" and fn:find("Snail", 1, true) then
+                                isSnail = true
+                            else
+                                State.nonCdoAddrs["P_" .. tostring(pAddr)] = true
+                            end
+                        end
+                        if not isSnail then
                             local deadW = false
                             pcall(function()
                                 local ps = p.PlayerState
@@ -6822,53 +7327,36 @@ local function EnforceCrossStageZones(gi)
             end
         end
         if #playerLocs > 0 then
-            local rangeR = M.GetRangeScale()
-            local visFallback = math.max(0.4, math.min(2.0, rangeR))
-            for _, em in ipairs(livePods) do
-                local addr = em:GetAddress()
-                if not State.exploadTriggered[addr] then
-                    local tc = nil
-                    pcall(function() tc = em.TriggerCollision end)
-                    if IsUObjectLive(tc) then
-                        local el = GetActorLocSafe(em)
-                        if el then
-                            local trigR = 0.0
-                            pcall(function()
-                                if tc.GetScaledBoxExtent then
-                                    local ext = tc:GetScaledBoxExtent()
-                                    if ext then
-                                        trigR = math.max(tonumber(ext.X) or 0.0, tonumber(ext.Y) or 0.0)
-                                    end
-                                elseif tc.GetScaledSphereRadius then
-                                    trigR = tonumber(tc:GetScaledSphereRadius()) or 0.0
-                                end
-                            end)
-                            if trigR < 40.0 then trigR = 115.0 * visFallback end
-                            trigR = math.max(95.0, math.min(280.0, trigR))
-                            local r2 = trigR * trigR
-                            local hit = false
-                            for _, pl in ipairs(playerLocs) do
-                                local dz = math.abs((pl.Z or 0.0) - (el.Z or 0.0))
-                                if dz <= 165.0 and DistSq2D(pl, el) <= r2 then
-                                    hit = true
-                                    break
-                                end
+            for addr, pod in pairs(State.exploadPodCache) do
+                if State.exploadTriggered[addr] then
+                    State.exploadPodCache[addr] = nil
+                else
+                    local hit = false
+                    local px, py, pz, r2 = pod.x, pod.y, pod.z, pod.r2
+                    for _, pl in ipairs(playerLocs) do
+                        local dz = math.abs((pl.Z or 0.0) - pz)
+                        if dz <= 165.0 then
+                            local dx = (pl.X or 0.0) - px
+                            local dy = (pl.Y or 0.0) - py
+                            if (dx * dx + dy * dy) <= r2 then
+                                hit = true
+                                break
                             end
-                            if hit then
-                                State.exploadTriggered[addr] = true
-                                -- Guarantee Host blast damage if Host stands inside DamageAreaCollision when proximity triggers
+                        end
+                    end
+                    if hit then
+                        State.exploadTriggered[addr] = true
+                        State.exploadPodCache[addr] = nil
+                        local em = pod.actor
+                        if IsActorAlive(em) then
+                            local tcOk = false
+                            pcall(function() tcOk = IsUObjectLive(em.TriggerCollision) end)
+                            if tcOk then
                                 if localPawnLoc then
-                                    local dmgR = 250.0 * rangeR
-                                    pcall(function()
-                                        if Ctx.SafeIsValid(em.DamageAreaCollision) and em.DamageAreaCollision.GetScaledSphereRadius then
-                                            local sr = tonumber(em.DamageAreaCollision:GetScaledSphereRadius()) or 0.0
-                                            if sr > 50.0 then dmgR = sr end
-                                        end
-                                    end)
-                                    local dxl = (localPawnLoc.X or 0) - (el.X or 0)
-                                    local dyl = (localPawnLoc.Y or 0) - (el.Y or 0)
-                                    local dzl = (localPawnLoc.Z or 0) - (el.Z or 0)
-                                    if (dxl * dxl + dyl * dyl + dzl * dzl) <= (dmgR * dmgR) then
+                                    local dxl = (localPawnLoc.X or 0) - px
+                                    local dyl = (localPawnLoc.Y or 0) - py
+                                    local dzl = (localPawnLoc.Z or 0) - pz
+                                    if (dxl * dxl + dyl * dyl + dzl * dzl) <= pod.dmgR2 then
                                         pcall(function() em.PlayerInDamageArea = true end)
                                     end
                                 end
@@ -6890,9 +7378,10 @@ function M.Init(ctx)
     Ctx = ctx
     if Ctx and Ctx.Config then
         Ctx.Config.customStageGimmick = M.NormalizeSettings(Ctx.Config.customStageGimmick, Ctx.Config.stageGimmickMode)
+        Ctx.Config.normalStageGimmick = M.NormalizeSettings(Ctx.Config.normalStageGimmick)
     end
 
-    -- Game-thread-only periodic sweep (800ms); dynamic actors are also handled on GameThread via Setup/ReceiveBeginPlay hooks
+    -- Game-thread-only safety fallback sweep (3.5s; dynamic actors are already handled instantaneously via Setup/BeginPlay hooks!)
     local function tick()
         local gi = Ctx and Ctx.GetGameInstance() or nil
         if not M.CanRun(gi) then return end
@@ -6901,8 +7390,8 @@ function M.Init(ctx)
     end
     if type(LoopInGameThreadWithDelay) == "function" then
         LoopInGameThreadWithDelay(120, function() pcall(FlushGuestRpcQueues) end)
-        LoopInGameThreadWithDelay(800, function() pcall(tick) end)
-        LoopInGameThreadWithDelay(300, function()
+        LoopInGameThreadWithDelay(3500, function() pcall(tick) end)
+        LoopInGameThreadWithDelay(350, function()
             pcall(function()
                 local gi = Ctx and Ctx.GetGameInstance() or nil
                 if M.CanRun(gi) then EnforceCrossStageZones(gi) end

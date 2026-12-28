@@ -12,7 +12,7 @@ local AdminMode = require("admin_mode")
 local StageGimmickMod = require("stage_gimmick")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.0.0"
+local MOD_VERSION = "2.0.1"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -372,8 +372,9 @@ local function DefaultConfig()
         maxLobbyPlayers = 4,   -- Exact max player limit (2..64; default 4 vanilla, editable in config.json, Custom Tab 7, and F1 panel!)
         maxLobbyPlayersIdx = 0,-- Legacy fallback (0=4, 1=8, 2=12, 3=16)
         stageGimmickMode = 0,  -- legacy summary index (detailed settings live in customStageGimmick)
-        normalStageGimmickEnabled = 0, -- 0=OFF (Custom Game only), 1=ON (Also active on Normal MainGame stages; NEVER Score Attack/Challenge/Marathon!)
+        normalStageGimmickEnabled = 0, -- 0=OFF (vanilla), 1=ON (Normal MainGame stages use independent normalStageGimmick; NEVER Score Attack/Challenge/Marathon!)
         customStageGimmick = StageGimmickMod.DefaultSettings(),
+        normalStageGimmick = StageGimmickMod.DefaultSettings(),
         showTooltips = 1,      -- 0=OFF, 1=ON (periodic non-intrusive tips; toggle in F1 Admin Mode or Custom Tab 7)
         modLanguage = 0,       -- 0=Auto (game culture), 1=ko, 2=en, 3=ja, 4=zh-CN, 5=zh-TW
         dynamicRoomTitleMode = 1, -- 0=OFF, 1=ON (auto-update EOS SC2_ROOMNAME with live player count)
@@ -535,6 +536,7 @@ I18n.Init(Config)
             Config.normalStageGimmickEnabled = (tonumber(cfg.normalStageGimmickEnabled) == 1) and 1 or 0
         end
         Config.customStageGimmick = StageGimmickMod.NormalizeSettings(cfg.customStageGimmick, cfg.stageGimmickMode)
+        Config.normalStageGimmick = StageGimmickMod.NormalizeSettings(cfg.normalStageGimmick)
         if cfg.showTooltips ~= nil then
             Config.showTooltips = (tonumber(cfg.showTooltips) == 0) and 0 or 1
         end
@@ -3117,6 +3119,36 @@ local function SyncDialToConfig(dialObj)
     end
 end
 
+-- Widget_LevelSelect_C's vanilla DaialSelect / DisideButton / ScrollVertical interface events are empty stubs!
+-- Step WLS dials cleanly in Lua (wrapping [DaialIntMin, DaialIntMax]) with 80ms dedup across keyboard + mouse arrows.
+local function StepWlsDial(dial, isRight)
+    if not SafeIsValid(dial) then return end
+    local addr = dial:GetAddress()
+    if not RT.WlsDialKeyByAddr[addr] then return end
+    local now = os.clock()
+    if RT.LastWlsDialStepAddr == addr and (now - (RT.LastWlsDialStepAt or 0)) < 0.08 then
+        return
+    end
+    RT.LastWlsDialStepAddr = addr
+    RT.LastWlsDialStepAt = now
+
+    local cur = tonumber(dial.IntVal) or 0
+    local lo  = tonumber(dial.DaialIntMin) or 0
+    local hi  = tonumber(dial.DaialIntMax) or 1
+    local nxt = isRight and (cur + 1) or (cur - 1)
+    if nxt > hi then nxt = lo elseif nxt < lo then nxt = hi end
+    dial.IntVal = nxt
+    pcall(function() dial:RefleshDaialText() end)
+    pcall(function()
+        local snd = dial.Sound_Hover
+        local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        if SafeIsValid(snd) and SafeIsValid(gsStatics) then
+            gsStatics:PlaySound2D(dial, snd, 1.0, 1.0, 0.0, nil, nil, true)
+        end
+    end)
+    SyncDialToConfig(dial)
+end
+
 -- =============================================================================
 -- Safe Lazy Hook Registration (UE4SS v4.0.0 Native vs Blueprint-Post aware!)
 -- NOTE: In UE4SS v4.0.0, RegisterHook on Blueprint (/Game/...) UFunctions ONLY
@@ -3284,6 +3316,11 @@ local function SwitchToNormalGimmickTab(wlsRefs)
         end
         if SafeIsValid(wls.WidgetSwitcher_Level_Extra) then
             wls.WidgetSwitcher_Level_Extra:SetActiveWidgetIndex(2)
+        end
+        local ui = wls.UIManager
+        if not SafeIsValid(ui) then ui = GetUIManager() end
+        if SafeIsValid(ui) then
+            pcall(function() ui.CurrentMenuWidget = wls end)
         end
         BindTabControlsToUI(wls, wlsRefs.stageGimmickControls)
         SyncWlsGimmickTabHighlight(wls, true)
@@ -3660,6 +3697,53 @@ local function TryRegisterAllHooks()
         end
         RT.LastWlsExtraIdx = 0
         RT.LastWlsLsIdx = 1
+    end)
+
+    -- Widget_LevelSelect_C vanilla DaialSelect / DisideButton / ScrollVertical are empty stubs; wire them for Tab [스테이지 기믹]!
+    RegisterHookOnce(wlsBase .. "DaialSelect", function(self, DialP, RightP)
+        local wls = self:get()
+        if not RT.ActiveWLS or not SafeIsValid(wls) or RT.ActiveWLS.wls ~= wls then return end
+        local dial = nil
+        pcall(function() dial = DialP:get() end)
+        if not SafeIsValid(dial) then return end
+        local isRight = false
+        pcall(function() isRight = (RightP:get() == true) end)
+        StepWlsDial(dial, isRight)
+    end)
+
+    RegisterHookOnce(wlsBase .. "DisideButton", function(self, BtnP)
+        local wls = self:get()
+        if not RT.ActiveWLS or not SafeIsValid(wls) or RT.ActiveWLS.wls ~= wls then return end
+        local btn = nil
+        pcall(function() btn = BtnP:get() end)
+        if SafeIsValid(btn) and RT.WlsBtnKeyByAddr[btn:GetAddress()] then
+            HandleMarathonButtonClick(btn)
+        end
+    end)
+
+    RegisterHookOnce(wlsBase .. "ScrollVertical", function(self, AxisParam)
+        local wls = self:get()
+        if not RT.ActiveWLS or not SafeIsValid(wls) or RT.ActiveWLS.wls ~= wls then return end
+        pcall(function()
+            local tabIdx = tonumber(wls.WidgetSwitcher_Level_Extra:GetActiveWidgetIndex()) or 0
+            if tabIdx == 2 then
+                local axis = tonumber(AxisParam:get()) or 0
+                local rightSb = RT.ActiveWLS.scrollStageGimmickInfo
+                local leftSb  = RT.ActiveWLS.scrollStageGimmickControls
+                local targetSb = nil
+                if SafeIsValid(rightSb) and rightSb:IsHovered() == true then
+                    targetSb = rightSb
+                elseif SafeIsValid(leftSb) then
+                    targetSb = leftSb
+                else
+                    targetSb = rightSb
+                end
+                if SafeIsValid(targetSb) then
+                    local cur = tonumber(targetSb:GetScrollOffset()) or 0
+                    targetSb:SetScrollOffset(math.max(0, cur - axis * 55.0))
+                end
+            end
+        end)
     end)
 
     RegisterHookOnce(wlsBase .. "ChangeTabRight", function(self)
@@ -4092,6 +4176,20 @@ local function TryRegisterAllHooks()
                     end
                 end
             end)
+        end
+    end)
+
+    -- Direct mouse `<` / `>` click backup for WLS dials (deduped with Widget_LevelSelect:DaialSelect via 80ms guard)
+    RegisterHookOnce("/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C:BndEvt__UMG_ButtonDaialBase_Button_Daial_Left-_K2Node_ComponentBoundEvent_18_OnButtonClickedEvent__DelegateSignature", function(self)
+        local dial = self:get()
+        if SafeIsValid(dial) and RT.WlsDialKeyByAddr[dial:GetAddress()] then
+            StepWlsDial(dial, false)
+        end
+    end)
+    RegisterHookOnce("/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C:BndEvt__UMG_ButtonDaialBase_Button_Daial_Right+_K2Node_ComponentBoundEvent_19_OnButtonClickedEvent__DelegateSignature", function(self)
+        local dial = self:get()
+        if SafeIsValid(dial) and RT.WlsDialKeyByAddr[dial:GetAddress()] then
+            StepWlsDial(dial, true)
         end
     end)
 

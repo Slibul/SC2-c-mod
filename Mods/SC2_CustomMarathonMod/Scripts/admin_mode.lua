@@ -107,16 +107,16 @@ local Tooltips = {
     },
 }
 
-function M.GetStageGimmickMode()
+function M.GetStageGimmickMode(gi)
     if Ctx and Ctx.StageGimmick and Ctx.StageGimmick.IsModified then
-        return Ctx.StageGimmick.IsModified() and 1 or 0
+        return Ctx.StageGimmick.IsModified(gi) and 1 or 0
     end
     return 0
 end
 
-function M.GetStageGimmickModeLabel()
+function M.GetStageGimmickModeLabel(gi)
     if Ctx and Ctx.StageGimmick and Ctx.StageGimmick.GetShortSummary then
-        return Ctx.StageGimmick.GetShortSummary()
+        return Ctx.StageGimmick.GetShortSummary(gi)
     end
     return T("전체 ON")
 end
@@ -504,7 +504,10 @@ local function GetButtonLabel(key)
         local lbl = (Ctx.MultiExpand and Ctx.MultiExpand.GetLateJoinSpawnModeLabel and Ctx.MultiExpand.GetLateJoinSpawnModeLabel()) or T("생존 스폰 (기본)")
         return T("[방관리] 중도 난입 모드: ") .. lbl
     elseif key == "mStageGimmick" then
-        return T("[커스텀] 스테이지 고유 기믹: ") .. M.GetStageGimmickModeLabel()
+        local gi = Ctx.GetGameInstance()
+        local isNorm = Ctx.StageGimmick and Ctx.StageGimmick.IsNormalTarget and Ctx.StageGimmick.IsNormalTarget(gi)
+        local pfx = isNorm and T("[일반] 스테이지 고유 기믹: ") or T("[커스텀] 스테이지 고유 기믹: ")
+        return pfx .. M.GetStageGimmickModeLabel(gi)
     elseif key == "mTooltips" then
         return T("[정보] 주기적 툴팁 알림: ") .. (M.IsTooltipsEnabled() and "ON" or "OFF")
     elseif key == "hudToggle" then
@@ -674,7 +677,12 @@ local function ExecuteAdminAction(key)
         end
     elseif key == "mStageGimmick" then
         local msg = M.CycleStageGimmickMode(gi)
-        Ctx.Notify(T("커스텀 스테이지 기믹 — ") .. tostring(msg) .. T(" (상세: 커스텀 [스테이지 기믹] 탭)"), 0)
+        local isNorm = Ctx.StageGimmick and Ctx.StageGimmick.IsNormalTarget and Ctx.StageGimmick.IsNormalTarget(gi)
+        if isNorm then
+            Ctx.Notify(T("일반 스테이지 기믹 — ") .. tostring(msg) .. T(" (상세: 스테이지 선택 [스테이지 기믹] 탭)"), 0)
+        else
+            Ctx.Notify(T("커스텀 스테이지 기믹 — ") .. tostring(msg) .. T(" (상세: 커스텀 [스테이지 기믹] 탭)"), 0)
+        end
     elseif key == "mTooltips" then
         local on = M.ToggleTooltips()
         Ctx.Notify(T("주기적 툴팁 알림: ") .. (on and "ON" or "OFF"), 0)
@@ -1248,6 +1256,11 @@ local function RefreshLiveHud()
         HudHiddenByUi = false
     end
     local titleStr, bodyStr, hasWaiting = BuildLiveHudText()
+    -- Skip redundant UMG Slate SetText/layout invalidation when HUD text has not changed!
+    if Hud.lastTitle == titleStr and Hud.lastBody == bodyStr and Hud.lastWait == hasWaiting then
+        return
+    end
+    Hud.lastTitle, Hud.lastBody, Hud.lastWait = titleStr, bodyStr, hasWaiting
     pcall(function()
         Hud.titleTxt:SetText(FText(titleStr))
         Hud.bodyTxt:SetText(FText(bodyStr))
@@ -1387,25 +1400,28 @@ function M.Init(ctx)
         end
     end)
 
-    -- 400ms guard enforcement & live telemetry refresh (Game Thread only!)
-    LoopOnGameThread(400, function()
+    -- 600ms guard enforcement & throttled HUD/panel refresh (zero 20x/s FindFirstOf menu scans!)
+    local lastHudRefreshAt = 0
+    local lastPanelRefreshAt = 0
+    LoopOnGameThread(600, function()
         local gi = Ctx.GetGameInstance()
         if not Ctx.SafeIsValid(gi) then return end
-        -- Read-only F2 Waiting Room & Calta HUD updates even for Multi Guests & Score Attack!
-        if HudEnabled then
+        local now = os.clock()
+        -- Read-only F2 Waiting Room & Calta HUD updates at 1.2s cadence (only mutates UMG on diff!)
+        if HudEnabled and (now - lastHudRefreshAt) >= 1.2 then
+            lastHudRefreshAt = now
             pcall(RefreshLiveHud)
         end
-        -- Periodic non-intrusive helpful tooltips (off in Title, Score Attack, or while menus are open)
+        -- Periodic non-intrusive helpful tooltips: check timer FIRST before touching ScoreAttack/FindFirstOf!
         if M.IsTooltipsEnabled() then
             local curLvl = tonumber(gi.CurrentLevel) or 0
-            local now = os.clock()
             if curLvl ~= Tooltips.lastLevel then
                 Tooltips.lastLevel = curLvl
                 Tooltips.nextTipAt = now + ((curLvl == Ctx.LEVEL_BASE1 or curLvl == Ctx.LEVEL_BASE2) and 25.0 or 45.0)
-            elseif curLvl ~= Ctx.LEVEL_TITLE and (not IsScoreAttackActive(gi)) and (not IsHudObscuredByMenu()) then
+            elseif curLvl ~= Ctx.LEVEL_TITLE then
                 if Tooltips.nextTipAt == 0 then
                     Tooltips.nextTipAt = now + 25.0
-                elseif now >= Tooltips.nextTipAt then
+                elseif now >= Tooltips.nextTipAt and (not IsScoreAttackActive(gi)) and (not IsHudObscuredByMenu()) then
                     Tooltips.tipIdx = (Tooltips.tipIdx % #Tooltips.LIST) + 1
                     local isBase = (curLvl == Ctx.LEVEL_BASE1 or curLvl == Ctx.LEVEL_BASE2)
                     Tooltips.nextTipAt = now + (isBase and 180.0 or 240.0)
@@ -1413,7 +1429,8 @@ function M.Init(ctx)
                 end
             end
         end
-        if PanelOpen then
+        if PanelOpen and (now - lastPanelRefreshAt) >= 0.8 then
+            lastPanelRefreshAt = now
             local allowed = M.CheckAdminEligibility(gi)
             if not allowed then
                 M.ClosePanel()
