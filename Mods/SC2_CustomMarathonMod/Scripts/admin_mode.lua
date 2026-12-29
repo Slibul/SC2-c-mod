@@ -76,10 +76,11 @@ local MAP_MODE_OPTS = {
 
 -- Runtime admin UI selection state (zero cheat flags!)
 local State = {
-    mapIdx = 4,        -- default: 1장 이계의 학사 (ALL_MAPS)
-    mapDiff = 1,       -- 0=초급, 1=중급, 2=상급, 3=시련
-    mapModeIdx = 1,    -- 1=일반(0), 2=커스텀(2)
-    kickTargetIdx = 1, -- index into MultiExpand.GetKickableGuests()
+    mapIdx = 4,          -- default: 1장 이계의 학사 (ALL_MAPS)
+    mapDiff = 1,         -- 0=초급, 1=중급, 2=상급, 3=시련
+    mapModeIdx = 1,      -- 1=일반(0), 2=커스텀(2)
+    kickTargetIdx = 1,   -- index into MultiExpand.GetKickableGuests()
+    resyncTargetIdx = 0, -- 0=전체, 1..N=index into MultiExpand.GetKickableGuests()
 }
 
 -- Overlay widget refs
@@ -401,17 +402,24 @@ local function BuildTelemetryText()
         local waitCnt = tonumber(snap.waitingCount) or 0
         local srvCnt = tonumber(snap.serverPlayerCount) or (1 + #(snap.remotes or {}))
         local lobbyTag = snap.lateJoinLocked and T("잠금됨(난입차단)")
+            or (snap.lobbyFullClosed and T("만석(자동숨김·난입차단)")
             or ((snap.lobbyState == "open" or snap.isWaiting) and T("개방 중")
-            or (snap.inLobby and T("진행중(비공개)") or T("미생성")))
+            or (snap.inLobby and T("진행중(비공개)") or T("미생성"))))
         local cgTag = snap.customExportFixed and T("네이티브(2/2)") or T("Lua폴백(%d/2)", snap.customExportSites or 0)
         lines[#lines + 1] = T("[멀티/대기실] Native=v%d | 커스텀동기화=%s | 로비=%s (%s)",
             snap.nativeVer, cgTag, lobbyTag, tostring(snap.lobbyState))
         lines[#lines + 1] = T("대기실 대기자: %d명  |  인게임 접속: %d명  |  EOS 로비: %d/%d명",
             waitCnt, srvCnt, snap.eosMemberCount, snap.maxLobbyPlayers)
         lines[#lines + 1] = T("난입 잠금: %s  |  중도 난입: %s  |  재입장 차단: %d명 (%s)",
-            snap.lateJoinLocked and T("ON (잠금)") or T("OFF (개방)"),
+            snap.lateJoinLocked and T("ON (잠금)") or (snap.lobbyFullClosed and T("ON (만석 자동차단)") or T("OFF (개방)")),
             tostring(snap.lateJoinSpawnModeLabel or T("생존 스폰 (기본)")),
             snap.blacklistCount or 0, tostring(snap.blacklistNames or T("없음")))
+        local vmOn = snap.allowVersionMismatch == true
+        local vmCnt = tonumber(snap.versionMismatchCount) or 0
+        if vmOn or vmCnt > 0 then
+            lines[#lines + 1] = T("★ 다른 버전 입장: %s  |  불일치 감지: %d회 (동기화·튕김 주의!)",
+                vmOn and T("ON (위험)") or T("OFF (안전)"), vmCnt)
+        end
         if Ctx.MultiExpand.GetActiveResultWaitSummary then
             local rw = Ctx.MultiExpand.GetActiveResultWaitSummary()
             local autoLbl = (rw.autoSkipSec and rw.autoSkipSec > 0) and T("%d초", rw.autoSkipSec) or "OFF"
@@ -430,6 +438,23 @@ local function BuildTelemetryText()
             lines[#lines + 1] = T("★ 대기실에 %d명 입장 대기 중! (자동 합류 / F3 즉시 합류)", waitCnt)
         end
         lines[#lines + 1] = T("방제: ") .. tostring(snap.roomTitle)
+        if Ctx.MultiExpand and Ctx.MultiExpand.GetPublicLobbySummary then
+            local pub = Ctx.MultiExpand.GetPublicLobbySummary()
+            if pub and pub.hasData then
+                local mins = math.floor((pub.ageSec or 0) / 60)
+                local ageStr = (mins <= 0) and T("방금") or T("%d분 전", mins)
+                if pub.isAllModes then
+                    lines[#lines + 1] = T("전체 멀티(%s): %d방 · %d명 (공개대기 %d방·%d명 | 플레이중 %d방·%d명 | 비공개 %d방·%d명)",
+                        ageStr, pub.totalRooms or 0, pub.totalPlayers or 0,
+                        pub.pubWaitRooms or 0, pub.pubWaitPlayers or 0,
+                        pub.pubPlayRooms or 0, pub.pubPlayPlayers or 0,
+                        pub.privateRooms or 0, pub.privatePlayers or 0)
+                else
+                    lines[#lines + 1] = T("공개 로비(%s): %d개 방 · 총 %d명 (입장가능 %d개)",
+                        ageStr, pub.roomCount or 0, pub.totalPlayers or 0, pub.openRooms or 0)
+                end
+            end
+        end
         local trOn = (Ctx.Config == nil) or (Ctx.Config.autoTranslateChat ~= 0)
         local rtOn = (Ctx.Config == nil) or (Ctx.Config.autoTranslateRoomTitle ~= 0)
         local hasMultiTr = Ctx.MultiExpand.HasNativeMultiTranslator and Ctx.MultiExpand.HasNativeMultiTranslator() or false
@@ -506,6 +531,9 @@ local function GetButtonLabel(key)
     elseif key == "mLateJoinMode" then
         local lbl = (Ctx.MultiExpand and Ctx.MultiExpand.GetLateJoinSpawnModeLabel and Ctx.MultiExpand.GetLateJoinSpawnModeLabel()) or T("생존 스폰 (기본)")
         return T("[방관리] 중도 난입 모드: ") .. lbl
+    elseif key == "mVerMismatch" then
+        local vmOn = Ctx.MultiExpand and Ctx.MultiExpand.IsVersionMismatchAllowed and Ctx.MultiExpand.IsVersionMismatchAllowed() or false
+        return T("[방관리] 다른 버전 게스트 입장 (경고): ") .. (vmOn and T("ON (위험)") or T("OFF (안전)"))
     elseif key == "mStageGimmick" then
         local gi = Ctx.GetGameInstance()
         local isNorm = Ctx.StageGimmick and Ctx.StageGimmick.IsNormalTarget and Ctx.StageGimmick.IsNormalTarget(gi)
@@ -515,6 +543,9 @@ local function GetButtonLabel(key)
         return T("[정보] 주기적 툴팁 알림: ") .. (M.IsTooltipsEnabled() and "ON" or "OFF")
     elseif key == "hudToggle" then
         return T("[정보] 실시간 대기실·카루타 HUD (F2): ") .. (HudEnabled and "ON" or "OFF")
+    elseif key == "mAllLobbyScan" then
+        local busy = Ctx.MultiExpand and Ctx.MultiExpand.GetPublicLobbySummary and Ctx.MultiExpand.GetPublicLobbySummary().nativeQueryActive
+        return busy and T("[정보] 전체 멀티 방·인원 조회 중...") or T("[정보] 전체 멀티 방·인원 지금 조회 (대기+플레이중)")
     elseif key == "chatAutoTr" then
         local on = (Ctx.Config == nil) or (Ctx.Config.autoTranslateChat ~= 0)
         return T("[채팅] 외국어 자동번역: %s", on and "ON" or "OFF")
@@ -576,8 +607,28 @@ local function GetButtonLabel(key)
         return T("[방관리] 재입장 차단 목록 초기화 (%d명)", cnt)
     elseif key == "mReopen" then
         return T("[멀티] 난입 로비 재개방 / 대기자 합류 (F3)")
+    elseif key == "mResyncSel" then
+        local guests = Ctx.MultiExpand and Ctx.MultiExpand.GetKickableGuests and Ctx.MultiExpand.GetKickableGuests() or {}
+        if #guests == 0 then
+            State.resyncTargetIdx = 0
+            return T("[멀티] 맵 리프레시 대상: 접속 게스트 없음")
+        end
+        if State.resyncTargetIdx > #guests or State.resyncTargetIdx < 0 then
+            State.resyncTargetIdx = 0
+        end
+        if State.resyncTargetIdx == 0 then
+            return T("[멀티] 맵 리프레시 대상: 전체 (%d명)", #guests)
+        end
+        return T("[멀티] 맵 리프레시 대상 (%d/%d): %s", State.resyncTargetIdx, #guests, guests[State.resyncTargetIdx].name)
     elseif key == "mResync" then
-        return T("[멀티] 게스트 맵·시드 재동기화 (F4)")
+        local guests = Ctx.MultiExpand and Ctx.MultiExpand.GetKickableGuests and Ctx.MultiExpand.GetKickableGuests() or {}
+        if State.resyncTargetIdx > #guests or State.resyncTargetIdx < 0 then
+            State.resyncTargetIdx = 0
+        end
+        if State.resyncTargetIdx >= 1 and guests[State.resyncTargetIdx] then
+            return T("[멀티] 선택 게스트 맵 리프레시: %s", guests[State.resyncTargetIdx].name)
+        end
+        return T("[멀티] 게스트 맵·시드 재동기화 (전체 / F4)")
     elseif key == "mGather" then
         return T("[멀티] 전원 안전 소집 · 끼임 탈출 (F5)")
     elseif key == "mTitle" then
@@ -622,8 +673,10 @@ local function RefreshPanelUI()
                 or (item.key == "mGuestPerf" and Ctx.MultiExpand and Ctx.MultiExpand.GetGuestPerfMode and Ctx.MultiExpand.GetGuestPerfMode() > 0)
                 or (item.key == "mLowSpec" and Ctx.MultiExpand and Ctx.MultiExpand.GetLowSpecPerfMode and Ctx.MultiExpand.GetLowSpecPerfMode() > 0)
                 or (item.key == "mResultAuto" and Ctx.MultiExpand and Ctx.MultiExpand.GetResultWaitAutoSkipSec and Ctx.MultiExpand.GetResultWaitAutoSkipSec() > 0)
-            local isResultAlert = (item.key == "mSkipResult") and Ctx.MultiExpand and Ctx.MultiExpand.GetActiveResultWaitSummary
-                and Ctx.MultiExpand.GetActiveResultWaitSummary().active
+            local isResultAlert = ((item.key == "mSkipResult") and Ctx.MultiExpand and Ctx.MultiExpand.GetActiveResultWaitSummary
+                and Ctx.MultiExpand.GetActiveResultWaitSummary().active)
+                or ((item.key == "mVerMismatch") and Ctx.MultiExpand and Ctx.MultiExpand.IsVersionMismatchAllowed
+                and Ctx.MultiExpand.IsVersionMismatchAllowed())
             local bg = isResultAlert
                 and { R = 0.62, G = 0.34, B = 0.08, A = 0.96 }
                 or isOn
@@ -678,6 +731,10 @@ local function ExecuteAdminAction(key)
             local lbl = Ctx.MultiExpand.GetLateJoinSpawnModeLabel and Ctx.MultiExpand.GetLateJoinSpawnModeLabel(m) or tostring(m)
             Ctx.Notify(T("중도 난입 모드: ") .. lbl, 0)
         end
+    elseif key == "mVerMismatch" then
+        if Ctx.MultiExpand and Ctx.MultiExpand.ToggleAllowVersionMismatch then
+            Ctx.MultiExpand.ToggleAllowVersionMismatch()
+        end
     elseif key == "mStageGimmick" then
         local msg = M.CycleStageGimmickMode(gi)
         local isNorm = Ctx.StageGimmick and Ctx.StageGimmick.IsNormalTarget and Ctx.StageGimmick.IsNormalTarget(gi)
@@ -691,6 +748,13 @@ local function ExecuteAdminAction(key)
         Ctx.Notify(T("주기적 툴팁 알림: ") .. (on and "ON" or "OFF"), 0)
     elseif key == "hudToggle" then
         M.ToggleLiveStatusHud()
+    elseif key == "mAllLobbyScan" then
+        local ok = Ctx.MultiExpand and Ctx.MultiExpand.RequestAllLobbiesRefresh and Ctx.MultiExpand.RequestAllLobbiesRefresh()
+        if ok then
+            Ctx.Notify(T("전체 멀티 방·인원 조회 시작 (대기 + 플레이중 + 비공개)..."), 0)
+        else
+            Ctx.Notify(T("EOS 로그인 후 또는 게임 재시작(SC2_LobbyNative v113) 후 전체 방 조회가 가능합니다."), 0)
+        end
     elseif key == "chatAutoTr" then
         if Ctx.Config then
             Ctx.Config.autoTranslateChat = (Ctx.Config.autoTranslateChat == 0) and 1 or 0
@@ -780,9 +844,24 @@ local function ExecuteAdminAction(key)
         if Ctx.MultiExpand and Ctx.MultiExpand.HostManualReopenOrPulseLobby then
             Ctx.MultiExpand.HostManualReopenOrPulseLobby()
         end
+    elseif key == "mResyncSel" then
+        local guests = Ctx.MultiExpand and Ctx.MultiExpand.GetKickableGuests and Ctx.MultiExpand.GetKickableGuests() or {}
+        if #guests == 0 then
+            State.resyncTargetIdx = 0
+        else
+            State.resyncTargetIdx = (State.resyncTargetIdx + 1) % (#guests + 1)
+        end
     elseif key == "mResync" then
         if Ctx.MultiExpand and Ctx.MultiExpand.HostForceResyncVoidGuests then
-            Ctx.MultiExpand.HostForceResyncVoidGuests()
+            local guests = Ctx.MultiExpand.GetKickableGuests and Ctx.MultiExpand.GetKickableGuests() or {}
+            if State.resyncTargetIdx > #guests or State.resyncTargetIdx < 0 then
+                State.resyncTargetIdx = 0
+            end
+            if State.resyncTargetIdx >= 1 and guests[State.resyncTargetIdx] then
+                Ctx.MultiExpand.HostForceResyncVoidGuests(guests[State.resyncTargetIdx].pc)
+            else
+                Ctx.MultiExpand.HostForceResyncVoidGuests()
+            end
         end
     elseif key == "mGather" then
         if Ctx.MultiExpand and Ctx.MultiExpand.HostGatherAndUnstuckAll then
@@ -941,15 +1020,17 @@ local function BuildAdminOverlay(pc)
         "roomTitleTr",
         "chatAutoTr",
         "hudToggle",
+        "mAllLobbyScan",
         "mTooltips",
         "mStageGimmick",
         "mLateJoinMode",
+        "mVerMismatch",
         "mapPrev", "mapNext", "mapDiff", "mapMode", "mapLoad",
         "mMaxDown", "mMaxUp",
         "mGuestPerf", "mLowSpec",
     }
     if isMulti then
-        local multiKeys = { "mResultAuto", "mLockJoin", "mKickSel", "mKickDo", "mBanDo", "mBanClear", "mReopen", "mResync", "mGather", "mTitle", "mUnlock" }
+        local multiKeys = { "mResultAuto", "mLockJoin", "mKickSel", "mKickDo", "mBanDo", "mBanClear", "mReopen", "mResyncSel", "mResync", "mGather", "mTitle", "mUnlock" }
         for _, mk in ipairs(multiKeys) do buttonKeys[#buttonKeys + 1] = mk end
     end
     buttonKeys[#buttonKeys + 1] = "dumpLog"
@@ -1007,13 +1088,27 @@ end
 -- 6b. Lightweight Non-Blocking Read-Only Live HUD (F2) — Waiting Room + Caltas!
 -- Works for BOTH Host and Guests in Base & Stage (100% read-only, HitTestInvisible).
 -- =============================================================================
-local function IsHudObscuredByMenu()
+local function IsHudObscuredByMenu(curLvl)
     if PanelOpen then return true end
-    local menus = {
-        "SC2LobbyWidget", "Widget_LevelSelect_C", "Widget_CustomGame_C",
-        "Widget_CaltaSetting_C", "Widget_CaltaSetting_Optional_C",
-        "Widget_GoalResult_C", "Widget_Marason_Result_C", "Widget_Marason_Result_Dead_C",
-    }
+    local lvl = tonumber(curLvl) or 0
+    local menus
+    if lvl >= 4 then
+        -- Inside playable stages, Base/Lobby widgets do not exist; check stage-only overlays (skipping Result widgets unless Goal active)
+        local isGoal = false
+        local gs = Ctx.GetGameState()
+        if Ctx.SafeIsValid(gs) then
+            pcall(function() isGoal = (gs.IsGoal == true) end)
+        end
+        menus = isGoal
+            and { "Widget_GoalResult_C", "Widget_Marason_Result_C", "Widget_Marason_Result_Dead_C", "Widget_CaltaSetting_Optional_C" }
+            or  { "Widget_CaltaSetting_Optional_C" }
+    else
+        menus = {
+            "SC2LobbyWidget", "Widget_LevelSelect_C", "Widget_CustomGame_C",
+            "Widget_CaltaSetting_C", "Widget_CaltaSetting_Optional_C",
+            "Widget_GoalResult_C", "Widget_Marason_Result_C", "Widget_Marason_Result_Dead_C",
+        }
+    end
     for _, clsName in ipairs(menus) do
         local w = FindFirstOf(clsName)
         if Ctx.SafeIsValid(w) then
@@ -1065,19 +1160,24 @@ local function BuildLiveHudText()
 
     if snap.isMulti or snap.inLobby then
         local lobbyTag = snap.lateJoinLocked and T("난입 잠금")
+            or (snap.lobbyFullClosed and T("만석·자동숨김")
             or ((snap.lobbyState == "open" or snap.isWaiting) and T("목록 개방 중")
-            or (snap.inLobby and T("진행중(비공개)") or T("로비 없음")))
+            or (snap.inLobby and T("진행중(비공개)") or T("로비 없음"))))
         if snap.roomTitle and snap.roomTitle ~= "-" then
             lines[#lines + 1] = T("방제: %s  [%s]", tostring(snap.roomTitle), lobbyTag)
         else
             lines[#lines + 1] = T("로비 상태: %s", lobbyTag)
         end
-        local lockTag = snap.lateJoinLocked and T("잠금") or T("개방")
+        local lockTag = snap.lateJoinLocked and T("잠금") or (snap.lobbyFullClosed and T("만석차단") or T("개방"))
         local ljModeTag = (Ctx.MultiExpand and Ctx.MultiExpand.GetLateJoinSpawnMode and Ctx.MultiExpand.GetLateJoinSpawnMode() > 0)
             and (T("  |  중도난입: ") .. tostring(Ctx.MultiExpand.GetLateJoinSpawnModeLabel()))
             or ""
         lines[#lines + 1] = T("대기실: %d명  |  인게임: %d명  |  EOS: %d/%d명  |  난입: %s%s",
             waitCnt, srvCnt, eosCnt, maxP, lockTag, ljModeTag)
+        if snap.allowVersionMismatch or ((tonumber(snap.versionMismatchCount) or 0) > 0) then
+            lines[#lines + 1] = T(">> [경고] 다른 버전 입장 허용 중 (불일치 %d회 · 동기화 오류 주의)",
+                tonumber(snap.versionMismatchCount) or 0)
+        end
         if waitCnt > 0 and not snap.lateJoinLocked then
             lines[#lines + 1] = T(">> 신규 대기자 %d명 합류 대기 중 (F3 즉시 합류)", waitCnt)
         end
@@ -1089,6 +1189,24 @@ local function BuildLiveHudText()
         end
     else
         lines[#lines + 1] = T("싱글플레이 (생존 · 카루타 · 인벤토리)")
+    end
+
+    if Ctx.MultiExpand and Ctx.MultiExpand.GetPublicLobbySummary then
+        local pub = Ctx.MultiExpand.GetPublicLobbySummary()
+        if pub and pub.hasData then
+            local mins = math.floor((pub.ageSec or 0) / 60)
+            local ageStr = (mins <= 0) and T("방금") or T("%d분 전", mins)
+            if pub.isAllModes then
+                lines[#lines + 1] = T("전체 멀티(%s): %d방 · %d명 (공개대기 %d방·%d명 | 플레이중 %d방·%d명 | 비공개 %d방·%d명)",
+                    ageStr, pub.totalRooms or 0, pub.totalPlayers or 0,
+                    pub.pubWaitRooms or 0, pub.pubWaitPlayers or 0,
+                    pub.pubPlayRooms or 0, pub.pubPlayPlayers or 0,
+                    pub.privateRooms or 0, pub.privatePlayers or 0)
+            else
+                lines[#lines + 1] = T("공개 로비(%s): %d개 방 · 총 %d명 (입장가능 %d개)",
+                    ageStr, pub.roomCount or 0, pub.totalPlayers or 0, pub.openRooms or 0)
+            end
+        end
     end
 
     local players = snap.players or {}
@@ -1249,7 +1367,7 @@ local function RefreshLiveHud()
     end
     local gi = Ctx.GetGameInstance()
     local curLvl = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
-    if curLvl == Ctx.LEVEL_TITLE or IsHudObscuredByMenu() then
+    if curLvl == Ctx.LEVEL_TITLE or IsHudObscuredByMenu(curLvl) then
         if Hud and Ctx.SafeIsValid(Hud.rootWidget) and not HudHiddenByUi then
             pcall(function() Hud.rootWidget:SetVisibility(2) end) -- Collapsed while menus are open
             HudHiddenByUi = true
@@ -1277,6 +1395,140 @@ local function RefreshLiveHud()
             Hud.titleTxt:SetColorAndOpacity({ SpecifiedColor = { R = 0.96, G = 0.86, B = 0.46, A = 1.0 }, ColorUseRule = 0 })
             Hud.border:SetBrushColor({ R = 0.03, G = 0.04, B = 0.07, A = 0.78 })
         end
+    end)
+end
+
+local LobbyBanner = nil
+
+local function DestroyLobbyBannerWidget()
+    if LobbyBanner and Ctx.SafeIsValid(LobbyBanner.rootWidget) then
+        pcall(function() LobbyBanner.rootWidget:RemoveFromParent() end)
+    end
+    LobbyBanner = nil
+end
+
+local function EnsureLobbyBannerBuilt()
+    if LobbyBanner and Ctx.SafeIsValid(LobbyBanner.rootWidget) and Ctx.SafeIsValid(LobbyBanner.txt) then
+        return true
+    end
+    DestroyLobbyBannerWidget()
+    local pc = GetLocalPC()
+    if not Ctx.SafeIsValid(pc) then return false end
+    local wbl = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    local uwCls = StaticFindObject("/Script/UMG.UserWidget")
+    if not Ctx.SafeIsValid(wbl) or not Ctx.SafeIsValid(uwCls) then return false end
+    local uw = nil
+    pcall(function() uw = wbl:Create(pc, uwCls, pc) end)
+    if not Ctx.SafeIsValid(uw) then return false end
+
+    local wt = nil
+    pcall(function() wt = uw.WidgetTree end)
+    if not Ctx.SafeIsValid(wt) then
+        wt = ConstructObj("/Script/UMG.WidgetTree", uw)
+        if Ctx.SafeIsValid(wt) then pcall(function() uw.WidgetTree = wt end) end
+    end
+    if not Ctx.SafeIsValid(wt) then return false end
+
+    local rootCanvas = ConstructObj("/Script/UMG.CanvasPanel", wt)
+    local border = ConstructObj("/Script/UMG.Border", wt)
+    local txt = ConstructObj("/Script/UMG.TextBlock", wt)
+    if not Ctx.SafeIsValid(rootCanvas) or not Ctx.SafeIsValid(border) or not Ctx.SafeIsValid(txt) then
+        return false
+    end
+
+    local refTb = FindLoadedKoreanFontTextBlock()
+    pcall(function()
+        wt.RootWidget = rootCanvas
+        rootCanvas:SetVisibility(3) -- HitTestInvisible
+        border:SetBrushColor({ R = 0.04, G = 0.05, B = 0.09, A = 0.84 })
+        border:SetPadding({ Left = 16.0, Top = 7.0, Right = 16.0, Bottom = 7.0 })
+        border:SetVisibility(3)
+        if Ctx.SafeIsValid(refTb) then
+            txt:SetFont(refTb.Font)
+            pcall(function()
+                txt.Font.Size = 15.0
+                txt:SetFont(txt.Font)
+            end)
+        end
+        txt:SetColorAndOpacity({ SpecifiedColor = { R = 0.98, G = 0.88, B = 0.44, A = 1.0 }, ColorUseRule = 0 })
+        txt:SetJustification(1) -- Center
+        txt:SetVisibility(3)
+        txt:SetText(FText(T("공개 방 인원 집계 중...")))
+        border:AddChild(txt)
+    end)
+
+    local slot = rootCanvas:AddChildToCanvas(border)
+    if Ctx.SafeIsValid(slot) then
+        pcall(function()
+            slot:SetAnchors({ Minimum = { X = 0.5, Y = 0.0 }, Maximum = { X = 0.5, Y = 0.0 } })
+            slot:SetAlignment({ X = 0.5, Y = 0.0 })
+            slot:SetOffsets({ Left = 0.0, Top = 16.0, Right = 0.0, Bottom = 0.0 })
+            slot:SetAutoSize(true)
+        end)
+    end
+
+    pcall(function()
+        uw:SetVisibility(3) -- HitTestInvisible
+        uw:AddToViewport(35)
+    end)
+
+    LobbyBanner = {
+        rootWidget = uw,
+        border = border,
+        txt = txt,
+        lastStr = "",
+        hidden = false,
+    }
+    return true
+end
+
+local function RefreshPublicLobbyBanner(curLvl)
+    if (tonumber(curLvl) or 0) >= 4 then
+        if LobbyBanner and Ctx.SafeIsValid(LobbyBanner.rootWidget) and (not LobbyBanner.hidden) then
+            pcall(function() LobbyBanner.rootWidget:SetVisibility(2) end)
+            LobbyBanner.hidden = true
+        end
+        return
+    end
+    if not (Ctx and Ctx.MultiExpand and Ctx.MultiExpand.GetPublicLobbySummary) then return end
+    local pub = Ctx.MultiExpand.GetPublicLobbySummary()
+    if not pub or (not pub.isPublicListVisible) then
+        if LobbyBanner and Ctx.SafeIsValid(LobbyBanner.rootWidget) and (not LobbyBanner.hidden) then
+            pcall(function() LobbyBanner.rootWidget:SetVisibility(2) end) -- Collapsed
+            LobbyBanner.hidden = true
+        end
+        return
+    end
+    if not EnsureLobbyBannerBuilt() then return end
+    if LobbyBanner.hidden then
+        pcall(function() LobbyBanner.rootWidget:SetVisibility(3) end) -- HitTestInvisible
+        LobbyBanner.hidden = false
+    end
+    local msg
+    if pub.searching and (not pub.isAllModes) then
+        msg = T("전체 멀티 방·인원 집계 중...")
+    elseif pub.hasData and pub.isAllModes then
+        if (pub.totalRooms or 0) > 0 then
+            msg = T("전체 멀티 %d방 · %d명 (공개대기 %d방·%d명 | 플레이중 %d방·%d명 | 비공개 %d방·%d명)",
+                pub.totalRooms or 0, pub.totalPlayers or 0,
+                pub.pubWaitRooms or 0, pub.pubWaitPlayers or 0,
+                pub.pubPlayRooms or 0, pub.pubPlayPlayers or 0,
+                pub.privateRooms or 0, pub.privatePlayers or 0)
+        else
+            msg = T("현재 열린 멀티 방 없음 (0명)")
+        end
+    elseif pub.hasData and (pub.roomCount or 0) > 0 then
+        msg = T("공개 방 %d개 · 총 %d명 참여 중 (입장 가능 %d개 · 빈 자리 %d석)",
+            pub.roomCount or 0, pub.totalPlayers or 0, pub.openRooms or 0, pub.openSlots or 0)
+    elseif pub.hasData then
+        msg = T("현재 열린 공개 방 없음 (0명)")
+    else
+        msg = T("공개 방 인원 집계 중...")
+    end
+    if LobbyBanner.lastStr == msg then return end
+    LobbyBanner.lastStr = msg
+    pcall(function()
+        LobbyBanner.txt:SetText(FText(msg))
     end)
 end
 
@@ -1363,6 +1615,7 @@ function M.OnLevelChange(gi, lvl, gm)
     if PanelOpen then M.ClosePanel() end
     -- Destroy old viewport HUD cleanly so it rebuilds automatically in the new level if HudEnabled
     DestroyLiveHudWidget()
+    DestroyLobbyBannerWidget()
     HudHiddenByUi = false
     Tooltips.lastLevel = tonumber(lvl) or -1
     Tooltips.nextTipAt = os.clock() + ((lvl == Ctx.LEVEL_BASE1 or lvl == Ctx.LEVEL_BASE2) and 25.0 or 45.0)
@@ -1413,6 +1666,8 @@ function M.Init(ctx)
         local gi = Ctx.GetGameInstance()
         if not Ctx.SafeIsValid(gi) then return end
         local now = os.clock()
+        -- Public Room List live total-player banner (auto-shows ONLY while Public Room List page is open!)
+        pcall(RefreshPublicLobbyBanner, tonumber(gi.CurrentLevel) or 0)
         -- Read-only F2 Waiting Room & Calta HUD updates at 1.2s cadence (only mutates UMG on diff!)
         if HudEnabled and (now - lastHudRefreshAt) >= 1.2 then
             lastHudRefreshAt = now
@@ -1427,7 +1682,7 @@ function M.Init(ctx)
             elseif curLvl ~= Ctx.LEVEL_TITLE then
                 if Tooltips.nextTipAt == 0 then
                     Tooltips.nextTipAt = now + 25.0
-                elseif now >= Tooltips.nextTipAt and (not IsScoreAttackActive(gi)) and (not IsHudObscuredByMenu()) then
+                elseif now >= Tooltips.nextTipAt and (not IsScoreAttackActive(gi)) and (not IsHudObscuredByMenu(curLvl)) then
                     Tooltips.tipIdx = (Tooltips.tipIdx % #Tooltips.LIST) + 1
                     local isBase = (curLvl == Ctx.LEVEL_BASE1 or curLvl == Ctx.LEVEL_BASE2)
                     Tooltips.nextTipAt = now + (isBase and 180.0 or 240.0)

@@ -60,7 +60,7 @@ if (Test-Path (Join-Path $Win64Dir "UE4SS.dll")) {
     $ActiveModsDir = $NestedModsDir
     $InactiveModsDir = $FlatModsDir
 } else {
-    throw "UE4SS v4.0.0 not found under: $Win64Dir (Run SC2_CustomMarathonMod_v2.0.2_Setup.exe to auto-install UE4SS v4.0.0)"
+    throw "UE4SS v4.0.0 not found under: $Win64Dir (Run SC2_CustomMarathonMod_v2.1.0_Setup.exe to auto-install UE4SS v4.0.0)"
 }
 
 $LuaSrc = Join-Path $ProjectRoot "Mods\SC2_CustomMarathonMod"
@@ -170,4 +170,4 @@ if (Test-Path $ModsTxt) {
     Set-Content -Path $ModsTxt -Value $lines -Encoding UTF8
 }
 
-Write-Host "`nSC2 Custom Marathon Mod v2.0.2 + SC2_LobbyNative (UE 5.8) installed." -ForegroundColor Cyan
+Write-Host "`nSC2 Custom Marathon Mod v2.1.0 + SC2_LobbyNative (UE 5.8) installed." -ForegroundColor Cyan

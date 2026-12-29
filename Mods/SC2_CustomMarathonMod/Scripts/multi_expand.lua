@@ -123,6 +123,7 @@ local GuestLateJoinUnlockUntil = 0
 local GuestMoveLockSince = nil
 local IsPawnHiding -- forward declaration (defined in Section 3b)
 local PollChatTranslations -- forward declaration (defined in Section 4c)
+local PublicLobbyStats -- forward declaration (defined in Section 5a; polled by RunHostMonitorTick!)
 local GetPlayerUniqueIdKey -- forward declaration (defined in Section 4d)
 local IsPlayerBlacklisted -- forward declaration (defined in Section 4d)
 local LateJoinLocked = false
@@ -225,6 +226,7 @@ end
 
 local RESULT_WIDGET_CLASSES = {
     "Widget_GoalResult_C",
+    "Widget_Magatama_Result_C",
     "Widget_Marason_Result_C",
     "Widget_Marason_Result_Dead_C",
     "Widget_GameOverRestartMenu_C",
@@ -410,7 +412,7 @@ local CtrlCache = {
 
 local function GetAllControllers(forceRefresh)
     local now = os.clock()
-    if (not forceRefresh) and (now - CtrlCache.time) < 0.55 then
+    if (not forceRefresh) and (now - CtrlCache.time) < 1.25 then
         local locOk = (CtrlCache.localPC == nil) or IsActorAlive(CtrlCache.localPC)
         if locOk then
             local validRem = {}
@@ -601,6 +603,7 @@ end
 local function OptimizeStageActorReplication(force)
     if Ctx.Config.multiExpandMode ~= 1 then return end
     if not Ctx.IsRoomHost() then return end
+
     local perfMode = GetGuestPerfMode()
     if perfMode == 0 then return end
 
@@ -687,10 +690,21 @@ local function OptimizeStageActorReplication(force)
                             changed = true
                         end
                         if e.bAlwaysRelevant ~= true then
-                            local curSq = tonumber(e.NetCullDistanceSquared) or 0
-                            if curSq == 0 or curSq > enemyCullSq + 1000.0 then
-                                e:SetNetCullDistanceSquared(enemyCullSq)
-                                changed = true
+                            -- Exempt BP_Enemy_Mizuchi from aggressive NetCullDistanceSquared reduction:
+                            -- culling & respawning Mizuchi on Guests resets its OnRep_SC2_MizuchiLook state (locking NeerTrigger OFF)
+                            -- and can leave NULL at PlayerState.NeerEnemyList[0], tripping vanilla CheckNeerEnemy's stuck-heartbeat bug!
+                            local isMizuchi = false
+                            local eFn = ""
+                            pcall(function() eFn = e:GetFullName() end)
+                            if type(eFn) == "string" and eFn:find("BP_Enemy_Mizuchi", 1, true) then
+                                isMizuchi = true
+                            end
+                            if not isMizuchi then
+                                local curSq = tonumber(e.NetCullDistanceSquared) or 0
+                                if curSq == 0 or curSq > enemyCullSq + 1000.0 then
+                                    e:SetNetCullDistanceSquared(enemyCullSq)
+                                    changed = true
+                                end
                             end
                         end
                         CtrlCache.tunedRep[addr] = repSig
@@ -1234,15 +1248,43 @@ function LJ.ResetMagState()
     LJ.lastValidMagCount = 0
     LJ.magCapSynced = nil
     LJ.magLastBroadcastAt = 0
+    LJ.lastTimerSyncAt = 0
+    LJ.magGameOverRelayedSync = nil
+    LJ.magQuitRelayedSync = nil
 end
 
 function LJ.GetRequiredMagatamaCap(gi)
     if not Ctx or not Ctx.SafeIsValid(gi) then return nil end
     local gm = tonumber(gi.CurrentGameMode) or 0
     if gm == 1 then return nil end -- Magatama Challenge is uncapped
+    local lvl = tonumber(gi.CurrentLevel) or 0
+    if lvl == 9 or lvl == 13 or lvl == 14 or lvl == 17 then return nil end -- Boss stages & Secret Room have no altar cap
     local diff = 1
     pcall(function() diff = tonumber(gi.CurrentDificulty) or 1 end)
     return (diff == 0) and 3 or 5
+end
+
+-- Periodically aligns Vanilla Guests' local MagatamaCarengeTimer_Counter with Host during Magatama Challenge (GameMode==1)
+function LJ.SyncMagatamaChallengeTimerIfNeeded(gi, gs, now)
+    if not Ctx.IsRoomHost() or not ActiveStageSync then return end
+    if not Ctx.SafeIsValid(gi) or not Ctx.SafeIsValid(gs) then return end
+    if (tonumber(gi.CurrentGameMode) or 0) ~= 1 then return end
+    if (now - (LJ.lastTimerSyncAt or 0)) < 2.5 then return end
+    local curTimer = 0.0
+    pcall(function() curTimer = tonumber(gs.MagatamaCarengeTimer_Counter) or 0.0 end)
+    if curTimer <= 0.1 then return end
+    LJ.lastTimerSyncAt = now
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    if not Ctx.SafeIsValid(netLib) then return end
+    local tStr = string.format("%.2f", curTimer)
+    local _, remotes = GetAllControllers()
+    for _, pc in ipairs(remotes) do
+        if M.IsGuestReadyForStageRpcs(pc) then
+            pcall(function()
+                pc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { gs }, { "MagatamaCarengeTimer_Counter", tStr })
+            end)
+        end
+    end
 end
 
 function LJ.GetTakenMagTime(addr, loc)
@@ -1364,6 +1406,17 @@ function LJ.SyncMagatamaStateToGuest(pc, gs, gi, verifyOnly)
         pcall(function()
             pc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { gs }, { "MagatamaAmounts", tostring(hostMag) })
         end)
+        -- During Magatama Challenge (GameMode==1), also align late-joiner countdown timer immediately!
+        if (tonumber(gi.CurrentGameMode) or 0) == 1 then
+            local curTimer = 0.0
+            pcall(function() curTimer = tonumber(gs.MagatamaCarengeTimer_Counter) or 0.0 end)
+            if curTimer > 0.1 then
+                pcall(function()
+                    pc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { gs }, { "MagatamaCarengeTimer_Counter", string.format("%.2f", curTimer) })
+                    pc:ClientSC2Call(gs, FName("Start/StopMagatamaCountdown"), {}, { "true" })
+                end)
+            end
+        end
     end
     if not verifyOnly then
         Ctx.Log("MultiExpand: Synced Magatama state to late-joiner %s (count=%d, hiddenTaken=%d)",
@@ -1563,6 +1616,7 @@ end
 local function FixStageStartOverflowPlayers(startActor)
     if Ctx.Config.multiExpandMode ~= 1 then return end
     if not Ctx.IsRoomHost() then return end
+
 
     local startLoc, startRot
     if Ctx.SafeIsValid(startActor) then
@@ -2065,16 +2119,20 @@ end
 -- =============================================================================
 -- 3b. Playability Recovery (Ensure Pawn Spawned + Unlock Vanilla/Modded Controls)
 -- =============================================================================
-local HidePointCache = { time = -100, list = {} }
+local HidePointCache = { time = -100, list = {}, syncRef = nil }
 
--- True when pawn is inside a BP_HidePoint (BP_Player.HidingBP / BP_HidePoint.IsHiding + HidingPlayer)
+-- True when pawn is inside a BP_HidePoint (BP_Player.PlayerMobility==5 / HidingBP / BP_HidePoint.IsHiding + HidingPlayer)
 -- Hiding legitimately locks move input, moves the pawn into furniture & changes collision -> NEVER touch it!
 IsPawnHiding = function(pawn)
-    if not Ctx.SafeIsValid(pawn) then return false end
+    if not IsActorAlive(pawn) then return false end
     local hiding = false
     pcall(function()
+        if tonumber(pawn.PlayerMobility) == 5 then
+            hiding = true
+            return
+        end
         local hb = pawn.HidingBP
-        if hb and Ctx.SafeIsValid(hb) then
+        if hb and IsActorAlive(hb) then
             hiding = true
             pcall(function()
                 if hb.IsHiding == false then hiding = false end
@@ -2083,30 +2141,42 @@ IsPawnHiding = function(pawn)
     end)
     if hiding then return true end
     -- Skip expensive GUObjectArray BP_HidePoint_C scans while in Base (no lockers needed in Base)
-    if not ActiveStageSync then return false end
+    if not ActiveStageSync then
+        if #HidePointCache.list > 0 then
+            HidePointCache.list = {}
+            HidePointCache.time = -100
+            HidePointCache.syncRef = nil
+        end
+        return false
+    end
     local now = os.clock()
-    if now - HidePointCache.time > 2.5 then
+    if HidePointCache.syncRef ~= ActiveStageSync or (now - HidePointCache.time) > 2.5 then
         HidePointCache.time = now
+        HidePointCache.syncRef = ActiveStageSync
         HidePointCache.list = {}
         pcall(function()
             local all = FindAllOf("BP_HidePoint_C")
             if type(all) == "table" then
                 for _, hp in ipairs(all) do
-                    local isH = false
-                    pcall(function() isH = hp.IsHiding == true end)
-                    if isH then HidePointCache.list[#HidePointCache.list + 1] = hp end
+                    if IsActorAlive(hp) then
+                        local isH = false
+                        pcall(function() isH = hp.IsHiding == true end)
+                        if isH then HidePointCache.list[#HidePointCache.list + 1] = hp end
+                    end
                 end
             end
         end)
     end
     local addr = pawn:GetAddress()
     for _, hp in ipairs(HidePointCache.list) do
-        local hit = false
-        pcall(function()
-            local hpPl = hp.HidingPlayer
-            if hpPl and Ctx.SafeIsValid(hpPl) and hpPl:GetAddress() == addr then hit = true end
-        end)
-        if hit then return true end
+        if IsActorAlive(hp) then
+            local hit = false
+            pcall(function()
+                local hpPl = hp.HidingPlayer
+                if hpPl and IsActorAlive(hpPl) and hpPl:GetAddress() == addr then hit = true end
+            end)
+            if hit then return true end
+        end
     end
     return false
 end
@@ -2217,6 +2287,7 @@ local function IsAnyBlockingMenuOpen()
     local blocking = {
         "SC2LobbyWidget", "Widget_LevelSelect_C", "Widget_CustomGame_C",
         "Widget_PauseMenu_Stage_C", "Widget_GoalResult_C",
+        "Widget_Magatama_Result_C",
         "Widget_Marason_Result_C", "Widget_Marason_Result_Dead_C",
         "Widget_GameOverRestartMenu_C",
     }
@@ -2353,9 +2424,40 @@ end
 -- 4. Host Mid-Game Lobby Reopen Engine (100% Pure-Lua, Vanilla Guest Compatible!)
 -- =============================================================================
 local function GetSessionSub()
-    local sub = FindFirstOf("SC2SessionSubsystem")
-    if Ctx.SafeIsValid(sub) then return sub end
-    return nil
+    local cached = CtrlCache.sessionSub
+    if Ctx.SafeIsValid(cached) then
+        -- Double-check cached instance is never a Default__ CDO (CDO returns inSession=false forever, breaking late-join!)
+        if CtrlCache.nonCdo[cached:GetAddress()] then
+            return cached
+        end
+    end
+    local function pickLive(obj)
+        if not Ctx.SafeIsValid(obj) then return nil end
+        local addr = obj:GetAddress()
+        if CtrlCache.cdo[addr] then return nil end
+        if not CtrlCache.nonCdo[addr] then
+            local fn = ""
+            pcall(function() fn = obj:GetFullName() end)
+            if type(fn) == "string" and fn:find("Default__", 1, true) then
+                CtrlCache.cdo[addr] = true
+                return nil
+            end
+            CtrlCache.nonCdo[addr] = true
+        end
+        return obj
+    end
+    local sub = pickLive(FindFirstOf("SC2SessionSubsystem"))
+    if not sub then
+        local all = FindAllOf("SC2SessionSubsystem")
+        if type(all) == "table" then
+            for _, cand in ipairs(all) do
+                sub = pickLive(cand)
+                if sub then break end
+            end
+        end
+    end
+    CtrlCache.sessionSub = sub
+    return sub
 end
 
 local function IsLobbyWidgetOpen()
@@ -2432,6 +2534,111 @@ end
 
 local NativeCustomExportFixed = false
 local NativeCustomExportSites = 0
+local VerCompat = {
+    active = false,
+    totalCount = 0,
+    lastLocalVer = 0,
+    lastRemoteVer = 0,
+    lastWarnAt = 0,
+    lastPulseTime = 0,
+    repulseCount = 0,
+    lobbyFullClosed = false,
+}
+
+function M.ApplyAllowVersionMismatch(enable)
+    local want = (enable == true)
+    if M.HasNativeHelper() and type(SC2Native_SetAllowVersionMismatch) == "function" then
+        local ok, res = pcall(SC2Native_SetAllowVersionMismatch, want)
+        if ok and res == true then
+            VerCompat.active = want
+            if Ctx and Ctx.LogAlways then
+                Ctx.LogAlways("MultiExpand: AllowVersionMismatch = %s (native v%d)", tostring(want), M.GetNativeVersion())
+            elseif Ctx and Ctx.Log then
+                Ctx.Log("MultiExpand: Applied native AllowVersionMismatch = %s", tostring(want))
+            end
+            return true
+        end
+    end
+    VerCompat.active = false
+    return false
+end
+
+function M.IsVersionMismatchAllowed()
+    return Ctx and Ctx.Config and tonumber(Ctx.Config.allowVersionMismatch) == 1 or false
+end
+
+function M.GetVersionMismatchState()
+    return {
+        enabled = M.IsVersionMismatchAllowed(),
+        nativeActive = VerCompat.active == true,
+        nativeSupported = (type(SC2Native_SetAllowVersionMismatch) == "function") and (M.GetNativeVersion() >= 111),
+        totalCount = VerCompat.totalCount or 0,
+        lastLocalVer = VerCompat.lastLocalVer or 0,
+        lastRemoteVer = VerCompat.lastRemoteVer or 0,
+    }
+end
+
+function M.ToggleAllowVersionMismatch()
+    if not Ctx or not Ctx.Config then return false, false end
+    local nextVal = (tonumber(Ctx.Config.allowVersionMismatch) == 1) and 0 or 1
+    Ctx.Config.allowVersionMismatch = nextVal
+    if type(Ctx.SaveConfig) == "function" then pcall(Ctx.SaveConfig) end
+    local applied = M.ApplyAllowVersionMismatch(nextVal == 1)
+    if nextVal == 1 then
+        if applied then
+            Ctx.Notify(Ctx.T("다른 버전 게스트 입장: ON [경고: 소규모 패치만 호환되며, 대규모 패치 간에는 동기화 오류·튕김이 발생할 수 있습니다]"), 0)
+        else
+            Ctx.Notify(Ctx.T("다른 버전 게스트 입장 설정 저장: ON (Native v111 활성화 위해 게임 재시작 필요)"), 0)
+        end
+    else
+        Ctx.Notify(Ctx.T("다른 버전 게스트 입장: OFF (바닐라 동일 버전 검사 복원)"), 0)
+    end
+    return nextVal == 1, applied
+end
+
+function VerCompat.BroadcastGuestWarning(locV, remV)
+    local localPC, remotes = GetAllControllers()
+    if #remotes == 0 then return end
+    local hostPs = Ctx.SafeIsValid(localPC) and localPC.PlayerState or nil
+    local warnMsg = string.format(
+        "[WARNING] Host & Guest game versions differ (0x%X / 0x%X)! Desync or crash may occur. / 호스트와 게임 버전이 다릅니다! 동기화 오류나 튕김이 발생할 수 있습니다.",
+        tonumber(locV) or 0, tonumber(remV) or 0)
+    for _, pc in ipairs(remotes) do
+        if IsRemoteControllerAlive(pc) then
+            if Ctx.SafeIsValid(hostPs) then
+                pcall(function()
+                    pc:ClientSC2Call(pc, FName("SC2_TextChat"), { hostPs }, { "", "", "", warnMsg, "2", "false", "false" })
+                end)
+            end
+            pcall(function() pc:ClientMessage(warnMsg, FName(""), 12.0) end)
+        end
+    end
+end
+
+function VerCompat.Poll(now)
+    if type(SC2Native_PopVersionMismatch) ~= "function" then return end
+    local ok, pending, locV, remV, total = pcall(SC2Native_PopVersionMismatch)
+    if (not ok) or (tonumber(pending) or 0) <= 0 then return end
+    locV = tonumber(locV) or 0
+    remV = tonumber(remV) or 0
+    VerCompat.totalCount = tonumber(total) or (VerCompat.totalCount + 1)
+    VerCompat.lastLocalVer = locV
+    VerCompat.lastRemoteVer = remV
+    if (now - VerCompat.lastWarnAt) < 1.5 then return end
+    VerCompat.lastWarnAt = now
+    if Ctx and Ctx.LogAlways then
+        Ctx.LogAlways("MultiExpand: [VERSION MISMATCH WARNING] Allowed different-version Guest handshake! (Host=0x%08X, Guest=0x%08X, total=%d)",
+            locV, remV, VerCompat.totalCount)
+    else
+        Ctx.Log("MultiExpand: [VERSION MISMATCH WARNING] Allowed different-version Guest handshake! (Host=0x%08X, Guest=0x%08X, total=%d)",
+            locV, remV, VerCompat.totalCount)
+    end
+    Ctx.Notify(Ctx.T("[경고] 게임 버전이 다른 게스트가 입장했습니다! 동기화 오류·강제 퇴장·튕김이 발생할 수 있습니다. (Host=0x%X / Guest=0x%X)",
+        locV, remV), 0)
+    -- Relay warning into in-game chat once the mismatched Guest's PlayerController finishes connecting
+    DelayOnGameThread(2800, function() pcall(VerCompat.BroadcastGuestWarning, locV, remV) end)
+    DelayOnGameThread(6500, function() pcall(VerCompat.BroadcastGuestWarning, locV, remV) end)
+end
 
 function M.ApplyPreventHostAutoLeave(prevent)
     if M.HasNativeHelper() and type(SC2Native_SetPreventHostAutoLeave) == "function" then
@@ -2833,11 +3040,19 @@ function M.ApplyMaxLobbyPlayers(maxPlayers, liveUpdateLobby)
     local n = math.floor((tonumber(maxPlayers) or M.GetConfiguredMaxLobbyPlayers()) + 0.5)
     if n < 2 then n = 2 elseif n > 64 then n = 64 end
 
-    -- Always update GameSession.MaxPlayers (both up and down) so ListenServer enforces the exact limit!
+    -- Always update ALL GameSession instances (live GameMode.GameSession + CDO) so AGameSession::ApproveLogin never hits "Server full."!
     pcall(function()
-        local gs = FindFirstOf("GameSession")
-        if Ctx and Ctx.SafeIsValid(gs) then
-            gs.MaxPlayers = n
+        local allGs = FindAllOf("GameSession")
+        if type(allGs) == "table" then
+            for _, gs in ipairs(allGs) do
+                if Ctx and Ctx.SafeIsValid(gs) then
+                    gs.MaxPlayers = n
+                end
+            end
+        end
+        local gm = FindFirstOf("GameModeBase")
+        if Ctx and Ctx.SafeIsValid(gm) and Ctx.SafeIsValid(gm.GameSession) then
+            gm.GameSession.MaxPlayers = n
         end
     end)
 
@@ -2981,6 +3196,9 @@ local function ResetLobbyReopenState(clearHostConfirm)
         LastPublishedRoomTitle = nil
         LastLoggedLobbySig = nil
         LobbyRecycledCount = 0
+        VerCompat.lastPulseTime = 0
+        VerCompat.repulseCount = 0
+        VerCompat.lobbyFullClosed = false
         if ChatTr and ChatTr.ResetHostRoomTr then ChatTr.ResetHostRoomTr() end
     end
 end
@@ -3006,11 +3224,34 @@ local function BeginLobbyReopenNow(gi, sub, now)
             local maxP = M.GetConfiguredMaxLobbyPlayers()
             M.ApplyMaxLobbyPlayers(maxP)
             local _, curMemCnt = CountNewWaitingGuests(sub)
+            local _, liveRemRe = GetAllControllers(true)
+            local liveSrvRe = 1 + #liveRemRe
+            if liveSrvRe >= maxP or curMemCnt >= maxP then
+                -- Room reached max capacity: NEVER destroy/recycle to overflow maxP — hide & block late-join until a slot frees up!
+                local fullTitle = BuildDynamicRoomTitle(sub)
+                pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 1, fullTitle)
+                LastPublishedRoomTitle = fullTitle
+                LastRoomTitleUpdateTime = now
+                LobbyReopenState = "idle"
+                MemberDetectedTime = nil
+                ManualReopenRequested = false
+                if not VerCompat.lobbyFullClosed then
+                    VerCompat.lobbyFullClosed = true
+                    local dispCur = math.max(liveSrvRe, curMemCnt)
+                    Ctx.Notify(Ctx.T("방 인원 만석 (%d/%d명) — 난입 자동 차단 및 목록 숨김", dispCur, maxP), 0)
+                    if Ctx and Ctx.LogAlways then
+                        Ctx.LogAlways("MultiExpand: Room full (srv=%d, eos=%d, max=%d) -> auto-hid lobby (SC2_STARTED=1) & blocked late-join!",
+                            liveSrvRe, curMemCnt, maxP)
+                    end
+                end
+                return false
+            end
             if curMemCnt < maxP then
                 local desiredTitle = BuildDynamicRoomTitle(sub)
                 local ok, res = pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 0, desiredTitle)
                 if ok and res == true then
                     MarkCurrentMembersAsPulsed(sub)
+                    VerCompat.lobbyFullClosed = false
                     LobbyReopenState = "open"
                     LobbyStateTime = now
                     MemberDetectedTime = nil
@@ -3018,25 +3259,23 @@ local function BeginLobbyReopenNow(gi, sub, now)
                     LastPublishedRoomTitle = desiredTitle
                     LastRoomTitleUpdateTime = now
                     Ctx.Notify(Ctx.T("난입 로비 개방 완료! '%s' (기존 인원 유지, 목록 노출 중)", desiredTitle), 0)
-                    Ctx.Log("MultiExpand: Native SC2_STARTED=0 reopen succeeded (title='%s', %d/%d members, no SC2_CLOSED!)",
-                        desiredTitle, math.max(1, curMemCnt), maxP)
+                    if Ctx and Ctx.LogAlways then
+                        Ctx.LogAlways("MultiExpand: Reopen SC2_STARTED=0 OK (title='%s', mem=%d/%d, open=%d)",
+                            desiredTitle, math.max(1, curMemCnt), maxP, st.openPublic)
+                    else
+                        Ctx.Log("MultiExpand: Native SC2_STARTED=0 reopen succeeded (title='%s', %d/%d members, no SC2_CLOSED!)",
+                            desiredTitle, math.max(1, curMemCnt), maxP)
+                    end
                     return true
                 else
-                    Ctx.Log("MultiExpand: SC2Native_SetLobbyStarted(0) returned false (ok=%s, res=%s, state=%d)",
-                        tostring(ok), tostring(res), st.sessionState)
+                    if Ctx and Ctx.LogAlways then
+                        Ctx.LogAlways("MultiExpand WARN: SC2Native_SetLobbyStarted(0) failed (ok=%s, res=%s, state=%d, host=%s)",
+                            tostring(ok), tostring(res), st.sessionState, tostring(st.isHost))
+                    else
+                        Ctx.Log("MultiExpand: SC2Native_SetLobbyStarted(0) returned false (ok=%s, res=%s, state=%d)",
+                            tostring(ok), tostring(res), st.sessionState)
+                    end
                 end
-            elseif type(SC2Native_DestroyLobbySilent) == "function" then
-                -- Lobby hit max capacity (e.g. 16/16):
-                -- 1) First publish SC2_STARTED=1 so the full old lobby IMMEDIATELY disappears from SC2_FindPublicLobbies
-                --    (already-joined guests ignore SC2_STARTED=1 because their bWaitingInRoom==0!)
-                -- 2) Wait 0.6s in "hiding_before_destroy", then call SC2Native_DestroyLobbySilent (EOS destroys lobby when DisableHostMigration=true)
-                --    so ZERO ghost/duplicate lobby can remain in the room list!
-                pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 1)
-                M.ApplyDisableHostMigration(true)
-                LobbyReopenState = "hiding_before_destroy"
-                LobbyStateTime = now
-                Ctx.Log("MultiExpand: Lobby full (%d/%d) -> hiding old lobby (SC2_STARTED=1) before silent destroy!", curMemCnt, maxP)
-                return true
             end
         end
 
@@ -3124,7 +3363,16 @@ local function TickHostLobbyReopen(gi, now)
     if not HostMatchConfirmed then return end
 
     if LobbyReopenState == "idle" then
-        -- If EOS lobby is ALREADY open & visible in room list (SC2_IsWaitingInRoom == true), monitor or hide if locked!
+        local maxPIdle = M.GetConfiguredMaxLobbyPlayers()
+        local _, liveRemIdle = GetAllControllers(true)
+        local liveSrvIdle = 1 + #liveRemIdle
+        local waitIdle, eosMemIdle = 0, 0
+        if subInLobby then
+            waitIdle, eosMemIdle = CountNewWaitingGuests(sub)
+        end
+        local roomFullIdle = (liveSrvIdle >= maxPIdle) or (subInLobby and eosMemIdle >= maxPIdle)
+
+        -- If EOS lobby is ALREADY open & visible in room list (SC2_IsWaitingInRoom == true), monitor or hide if locked/full!
         local alreadyWaiting = subInLobby and subIsHost and st.bWaiting and ((not st.native) or (st.sessionState >= 2 and st.sessionState < 7))
         if alreadyWaiting then
             if LateJoinLocked then
@@ -3133,6 +3381,24 @@ local function TickHostLobbyReopen(gi, now)
                 end
                 return
             end
+            if (liveSrvIdle >= maxPIdle) or (eosMemIdle >= maxPIdle and waitIdle == 0) then
+                if M.HasNativeHelper() and type(SC2Native_SetLobbyStarted) == "function" then
+                    local fullTitle = BuildDynamicRoomTitle(sub)
+                    pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 1, fullTitle)
+                    LastPublishedRoomTitle = fullTitle
+                    LastRoomTitleUpdateTime = now
+                end
+                if not VerCompat.lobbyFullClosed then
+                    VerCompat.lobbyFullClosed = true
+                    Ctx.Notify(Ctx.T("방 인원 만석 (%d/%d명) — 난입 자동 차단 및 목록 숨김", math.max(liveSrvIdle, eosMemIdle), maxPIdle), 0)
+                    if Ctx and Ctx.LogAlways then
+                        Ctx.LogAlways("MultiExpand: Already-open lobby full (srv=%d, eos=%d, max=%d) -> auto-hid (SC2_STARTED=1)",
+                            liveSrvIdle, eosMemIdle, maxPIdle)
+                    end
+                end
+                return
+            end
+            VerCompat.lobbyFullClosed = false
             MarkCurrentMembersAsPulsed(sub)
             LobbyReopenState = "open"
             LobbyStateTime = now
@@ -3144,6 +3410,30 @@ local function TickHostLobbyReopen(gi, now)
 
         if LateJoinLocked then return end
         local wantAuto = (Ctx.Config.multiExpandMode == 1) and (Ctx.Config.lateJoinLobbyMode == 1)
+
+        if roomFullIdle then
+            if not VerCompat.lobbyFullClosed then
+                VerCompat.lobbyFullClosed = true
+                Ctx.Notify(Ctx.T("방 인원 만석 (%d/%d명) — 난입 자동 차단 및 목록 숨김", math.max(liveSrvIdle, eosMemIdle), maxPIdle), 0)
+                if Ctx and Ctx.LogAlways then
+                    Ctx.LogAlways("MultiExpand: Room full in idle (srv=%d, eos=%d, max=%d) -> keeping lobby hidden (SC2_STARTED=1)",
+                        liveSrvIdle, eosMemIdle, maxPIdle)
+                end
+            end
+            ManualReopenRequested = false
+            return
+        elseif VerCompat.lobbyFullClosed then
+            VerCompat.lobbyFullClosed = false
+            LastReopenAttemptTime = 0
+            if wantAuto then
+                Ctx.Notify(Ctx.T("방 빈자리 발생 (%d/%d명) — 난입 로비 자동 재개방", math.max(liveSrvIdle, eosMemIdle), maxPIdle), 0)
+                if Ctx and Ctx.LogAlways then
+                    Ctx.LogAlways("MultiExpand: Slot freed (srv=%d, eos=%d, max=%d) -> auto-reopening lobby!",
+                        liveSrvIdle, eosMemIdle, maxPIdle)
+                end
+            end
+        end
+
         if not wantAuto and not ManualReopenRequested then return end
 
         local waitAfterStart = ManualReopenRequested and 1.2 or (M.HasNativeHelper() and 5.5 or 8.5)
@@ -3276,22 +3566,75 @@ local function TickHostLobbyReopen(gi, now)
             MemberDetectedTime = nil
             return
         end
-        -- Dynamically update Host's EOS SC2_ROOMNAME whenever live player count changes!
-        SyncLobbyRoomTitle(sub, now, false)
+        -- Check waiting Guests FIRST before SyncLobbyRoomTitle so a title-only EOS UpdateLobby NEVER races against SC2_STARTED=1!
         local waitingCnt, totalMemCnt = CountNewWaitingGuests(sub)
+        local _, liveRemotesOpen = GetAllControllers(true)
+        local liveServerCnt = 1 + #liveRemotesOpen
+        local maxPOpen = M.GetConfiguredMaxLobbyPlayers()
+        local autoAccept = (Ctx.Config.lateJoinLobbyMode == 1)
+        if totalMemCnt <= liveServerCnt then
+            VerCompat.repulseCount = 0
+        end
+
+        -- Auto-hide & block late-join immediately when room hits full capacity (and no waiting guest needs pulling)!
+        if waitingCnt == 0 and (liveServerCnt >= maxPOpen or totalMemCnt >= maxPOpen) then
+            local fullTitle = BuildDynamicRoomTitle(sub)
+            if M.HasNativeHelper() and type(SC2Native_SetLobbyStarted) == "function" then
+                pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 1, fullTitle)
+                LastPublishedRoomTitle = fullTitle
+                LastRoomTitleUpdateTime = now
+            end
+            LobbyReopenState = "idle"
+            MemberDetectedTime = nil
+            VerCompat.lobbyFullClosed = true
+            Ctx.Notify(Ctx.T("방 인원 만석 (%d/%d명) — 난입 자동 차단 및 목록 숨김", math.max(liveServerCnt, totalMemCnt), maxPOpen), 0)
+            if Ctx and Ctx.LogAlways then
+                Ctx.LogAlways("MultiExpand: Open lobby hit full capacity (srv=%d, eos=%d, max=%d) -> auto-hid (SC2_STARTED=1)",
+                    liveServerCnt, totalMemCnt, maxPOpen)
+            end
+            return
+        end
+
+        -- Stuck-Waiting-Guest Auto-Rescue: if an EOS member missed the initial SC2_STARTED=1 transition (or EOS dropped an overlapping update)
+        -- and STILL hasn't connected to the ListenServer after 12s, re-pulse SC2_STARTED=1 automatically (up to 3 retries)!
+        local forceRepulse = false
+        if waitingCnt == 0 and autoAccept and LobbyRecycledCount == 0
+            and totalMemCnt > liveServerCnt
+            and (VerCompat.repulseCount or 0) < 3
+            and (now - math.max(VerCompat.lastPulseTime or 0, LobbyStateTime)) >= 12.0 then
+            forceRepulse = true
+            waitingCnt = totalMemCnt - liveServerCnt
+            VerCompat.repulseCount = (VerCompat.repulseCount or 0) + 1
+            if Ctx and Ctx.LogAlways then
+                Ctx.LogAlways("MultiExpand: Stuck waiting guest rescue #%d (eosMem=%d > server=%d) -> re-pulsing SC2_STARTED=1!",
+                    VerCompat.repulseCount, totalMemCnt, liveServerCnt)
+            end
+        end
+
+        if waitingCnt == 0 and (not MemberDetectedTime) then
+            -- Dynamically update Host's EOS SC2_ROOMNAME ONLY when no waiting guest pulse is pending!
+            SyncLobbyRoomTitle(sub, now, false)
+        end
+
         if waitingCnt >= 1 then
-            local autoAccept = (Ctx.Config.lateJoinLobbyMode == 1)
-            if not MemberDetectedTime then
+            if (not forceRepulse) and (not MemberDetectedTime) then
                 MemberDetectedTime = now
                 if autoAccept then
                     Ctx.Notify(Ctx.T("신규 난입 대기자 %d명 입장! 2.5초 후 자동 합류 (F3: 즉시 합류)", waitingCnt), 0)
                 else
                     Ctx.Notify(Ctx.T("신규 난입 대기자 %d명 입장! F3을 눌러 서버로 합류시키세요.", waitingCnt), 0)
                 end
-                Ctx.Log("MultiExpand: Detected %d new waiting late-joiner(s) in open lobby (total=%d, auto=%s)!",
-                    waitingCnt, totalMemCnt, tostring(autoAccept))
-            elseif autoAccept and (now - MemberDetectedTime) >= 2.5 then
-                -- Prefer native SC2Native_SetLobbyStarted(1): sends exact EOS SC2_STARTED=1 to waiting guests
+                if Ctx and Ctx.LogAlways then
+                    Ctx.LogAlways("MultiExpand: Detected %d waiting late-joiner(s) in open lobby (eosMem=%d, server=%d, auto=%s)",
+                        waitingCnt, totalMemCnt, liveServerCnt, tostring(autoAccept))
+                else
+                    Ctx.Log("MultiExpand: Detected %d new waiting late-joiner(s) in open lobby (total=%d, auto=%s)!",
+                        waitingCnt, totalMemCnt, tostring(autoAccept))
+                end
+            elseif forceRepulse or (autoAccept and (now - MemberDetectedTime) >= 2.0) then
+                -- Keep GameSession.MaxPlayers synced right before pulling Guests into ListenServer!
+                M.ApplyMaxLobbyPlayers(M.GetConfiguredMaxLobbyPlayers(), false)
+                -- Prefer native SC2Native_SetLobbyStarted(1): sends exact EOS SC2_STARTED=1 (and sets bRoomGameStarted=+0x289=1 in v112!)
                 -- WITHOUT triggering any lingering Host SC2LobbyWidget:OnRoomGameStarted callback!
                 local pulsed = false
                 local pulseErr = nil
@@ -3319,10 +3662,22 @@ local function TickHostLobbyReopen(gi, now)
                 if pulsed then
                     MarkCurrentMembersAsPulsed(sub)
                     LastStartRoomGameTime = now
+                    VerCompat.lastPulseTime = now
                     LobbyReopenState = "idle"
                     MemberDetectedTime = nil
-                    Ctx.Notify(Ctx.T("난입 대기자 %d명 서버 합류 전송! (약 5.5초 후 자동 재개방)", waitingCnt), 0)
-                    Ctx.Log("MultiExpand: Sent SC2_STARTED=1 pulse for %d new late-joiner(s)!", waitingCnt)
+                    local projectedCnt = math.max(totalMemCnt, liveServerCnt + waitingCnt)
+                    if projectedCnt >= maxPOpen then
+                        VerCompat.lobbyFullClosed = true
+                        Ctx.Notify(Ctx.T("난입 대기자 %d명 서버 합류 전송! (방 만석 %d/%d명 — 목록 자동 숨김)", waitingCnt, projectedCnt, maxPOpen), 0)
+                    else
+                        Ctx.Notify(Ctx.T("난입 대기자 %d명 서버 합류 전송! (약 5.5초 후 자동 재개방)", waitingCnt), 0)
+                    end
+                    if Ctx and Ctx.LogAlways then
+                        Ctx.LogAlways("MultiExpand: Sent SC2_STARTED=1 pulse for %d late-joiner(s) (eosMem=%d, server=%d, max=%d, rescue=%s)",
+                            waitingCnt, totalMemCnt, liveServerCnt, maxPOpen, tostring(forceRepulse))
+                    else
+                        Ctx.Log("MultiExpand: Sent SC2_STARTED=1 pulse for %d new late-joiner(s)!", waitingCnt)
+                    end
                 else
                     Ctx.Log("MultiExpand: ERROR pulsing SC2_STARTED=1: %s", tostring(pulseErr))
                     MemberDetectedTime = now + 2.0
@@ -3414,6 +3769,14 @@ local function StartMultiplayerLobbySolo(lw)
     end)
 
     if ok then
+        -- CRITICAL (Native v112): Mark SC2SessionSubsystem::bRoomGameStarted (+0x289) = 1 so C++ SC2_IsMultiplayer()
+        -- returns TRUE immediately for SC2MapSeedSubsystem, SC2RunStateSubsystem, SC2_BroadcastLoadLevelStream & PostLogin!
+        local startedFlagOk = false
+        if M.HasNativeHelper() and type(SC2Native_SetRoomGameStarted) == "function" then
+            local okS, resS = pcall(SC2Native_SetRoomGameStarted, sub:GetAddress(), true)
+            startedFlagOk = (okS and resS == true)
+        end
+        M.ApplyMaxLobbyPlayers(M.GetConfiguredMaxLobbyPlayers(), false)
         MarkCurrentMembersAsPulsed(sub)
         HostMatchConfirmed = true
         LobbyReopenState = "open"
@@ -3421,7 +3784,12 @@ local function StartMultiplayerLobbySolo(lw)
         MemberDetectedTime = nil
         local rName = SavedHostLobbyArgs and SavedHostLobbyArgs.roomName or Ctx.T("방")
         Ctx.Notify(Ctx.T("혼자서 멀티 시작! '%s' 방이 목록에 개방 유지 중 (난입 자동 합류 / F3)", rName), 0)
-        Ctx.Log("MultiExpand: Solo Multiplayer started with OPEN EOS lobby '%s' (SC2_STARTED=0, visible in room list, lvl=%d)", rName, curLvl)
+        if Ctx and Ctx.LogAlways then
+            Ctx.LogAlways("MultiExpand: Solo Multiplayer started with OPEN EOS lobby '%s' (SC2_STARTED=0, bRoomGameStarted=%s, lvl=%d)",
+                rName, tostring(startedFlagOk), curLvl)
+        else
+            Ctx.Log("MultiExpand: Solo Multiplayer started with OPEN EOS lobby '%s' (SC2_STARTED=0, visible in room list, lvl=%d)", rName, curLvl)
+        end
         return true
     else
         Ctx.Log("MultiExpand: ERROR StartMultiplayerLobbySolo: %s", tostring(err))
@@ -3462,7 +3830,11 @@ function M.HostManualReopenOrPulseLobby()
 
     if LobbyReopenState == "open" then
         local waitingCnt, totalMemCnt = CountNewWaitingGuests(sub)
-        if waitingCnt >= 1 then
+        local _, liveRemF3 = GetAllControllers(true)
+        local unconnectedCnt = math.max(0, totalMemCnt - (1 + #liveRemF3))
+        local pullCnt = math.max(waitingCnt, unconnectedCnt)
+        if pullCnt >= 1 then
+            M.ApplyMaxLobbyPlayers(M.GetConfiguredMaxLobbyPlayers(), false)
             local pulsed = false
             if M.HasNativeHelper() and type(SC2Native_SetLobbyStarted) == "function" then
                 local pulseTitle = BuildDynamicRoomTitle(sub)
@@ -3483,16 +3855,36 @@ function M.HostManualReopenOrPulseLobby()
             end
             MarkCurrentMembersAsPulsed(sub)
             LastStartRoomGameTime = os.clock()
+            VerCompat.lastPulseTime = LastStartRoomGameTime
             LobbyReopenState = "idle"
             MemberDetectedTime = nil
-            Ctx.Notify(Ctx.T("신규 대기자 %d명 즉시 합류 전송!", waitingCnt), 0)
+            Ctx.Notify(Ctx.T("신규 대기자 %d명 즉시 합류 전송!", pullCnt), 0)
         else
             local rName = SavedHostLobbyArgs and SavedHostLobbyArgs.roomName or Ctx.T("방")
             local maxP = M.GetConfiguredMaxLobbyPlayers()
-            Ctx.Notify(Ctx.T("'%s' 방이 이미 목록에 개방 노출 중 (%d/%d명 — 신규 대기자 대기 중)",
-                rName, math.max(1, totalMemCnt), maxP), 0)
+            local curDisp = math.max(1, totalMemCnt, 1 + #liveRemF3)
+            if curDisp >= maxP then
+                if M.HasNativeHelper() and type(SC2Native_SetLobbyStarted) == "function" then
+                    pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 1, BuildDynamicRoomTitle(sub))
+                end
+                LobbyReopenState = "idle"
+                VerCompat.lobbyFullClosed = true
+                Ctx.Notify(Ctx.T("방 인원이 가득 찼습니다 (%d/%d명) — 난입 자동 차단 중 (인원 증가 시 재개방)", curDisp, maxP), 0)
+            else
+                Ctx.Notify(Ctx.T("'%s' 방이 이미 목록에 개방 노출 중 (%d/%d명 — 신규 대기자 대기 중)",
+                    rName, curDisp, maxP), 0)
+            end
         end
     elseif LobbyReopenState == "idle" then
+        local maxPIdleF3 = M.GetConfiguredMaxLobbyPlayers()
+        local _, liveRemIdleF3 = GetAllControllers(true)
+        local _, eosMemIdleF3 = CountNewWaitingGuests(sub)
+        local curDispF3 = math.max(1 + #liveRemIdleF3, eosMemIdleF3)
+        if curDispF3 >= maxPIdleF3 then
+            VerCompat.lobbyFullClosed = true
+            Ctx.Notify(Ctx.T("방 인원이 가득 찼습니다 (%d/%d명) — 난입 자동 차단 중 (인원 증가 시 재개방)", curDispF3, maxPIdleF3), 0)
+            return
+        end
         ManualReopenRequested = true
         if M.HasNativeHelper() then
             BeginLobbyReopenNow(gi, sub, os.clock())
@@ -3517,6 +3909,13 @@ end
 -- =============================================================================
 function M.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loadBlack, deadRestart)
     if not Ctx.SafeIsValid(gi) then return end
+    -- Always purge cached UObject pointers before sublevel streaming unloads actors (prevents dangling ClassPrivate AV!)
+    HidePointCache.time = -100
+    HidePointCache.list = {}
+    HidePointCache.syncRef = nil
+    CtrlCache.time = -100
+    CtrlCache.localPC = nil
+    CtrlCache.remotes = {}
     if not Ctx.IsMultiplayer(gi) and not Ctx.IsRoomHost() then
         ActiveStageSync = nil
         LateJoinTracked = {}
@@ -3525,6 +3924,10 @@ function M.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loa
         return
     end
     if not Ctx.IsRoomHost() then return end
+
+    if lvl ~= Ctx.LEVEL_TITLE then
+        M.ApplyMaxLobbyPlayers(M.GetConfiguredMaxLobbyPlayers(), false)
+    end
 
     if lvl == Ctx.LEVEL_BASE1 or lvl == Ctx.LEVEL_BASE2 or lvl == Ctx.LEVEL_TITLE then
         local wasInStage = (ActiveStageSync ~= nil)
@@ -3731,6 +4134,8 @@ end
 
 function M.OnHostStartLevel(gs, gi)
     if not Ctx.IsRoomHost() then return end
+    M.ApplyMaxLobbyPlayers(M.GetConfiguredMaxLobbyPlayers(), false)
+
     if ActiveStageSync then
         ActiveStageSync.stageStarted = true
         ActiveStageSync.stageStartTime = os.clock()
@@ -3756,8 +4161,9 @@ local function EnsureNativeHelperApplied()
         local noMig = M.ApplyDisableHostMigration(true)
         local noAutoLeave = M.ApplyPreventHostAutoLeave(Ctx.Config.multiExpandMode == 1)
         local cgFix, cgSites = M.ApplyFixCustomExport(true)
-        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2])",
-            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites)
+        local verMis = M.ApplyAllowVersionMismatch(Ctx.Config.allowVersionMismatch == 1)
+        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2], allowVerMismatch=%s)",
+            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites, tostring(verMis))
     end
 end
 
@@ -3928,12 +4334,888 @@ function LJ.ApplySnailOrSpectator(pc, entry, safeAnchor, safeRot, startLoc, star
     return true
 end
 
+-- =============================================================================
+-- 5b. Mizuchi (Water Snake / 물뱀) Heartbeat, PostProcess & Multiplayer Fix
+--   Root causes proven via SC2 5.8.3 binary & Blueprint bytecode analysis:
+--   1) Vanilla C++ SC2_MizuchiOnLookReplicated saves `r15 = &LastLookMap[WeakActor]`,
+--      then calls `LastLookMap.Add(WeakActor, newLook)` which OVERWRITES `*r15 = newLook`
+--      in-place BEFORE comparing `if (*r15 == newLook) return;`! Result: after first spawn,
+--      Guests NEVER run FadePostProcess(true/false), Hide/Appear sounds, or NS_MizuchiSplash
+--      -> permanent missing heartbeat (NeerTrigger stays NoCollision/shifted Z) or ghost heartbeat!
+--   2) Vanilla BP_Enemy_Mizuchi:ApearCheckTrigger EndOverlap unconditionally clears
+--      ApearTriggerPlayer = NULL without checking if another survivor is still inside!
+--   3) Vanilla PlayerState_ShadowCorridor2:CheckNeerEnemy checks `Array_Find(NeerEnemyList, NULL) != 0`;
+--      if slot [0] becomes NULL (culled/destroyed enemy), Array_RemoveItem is skipped -> stuck heartbeat!
+--   4) Host/Solo Timeline_MoveNeerTrigger / SC2_MizuchiSetMaterialized races can leave
+--      NeerTrigger disabled or Z-shifted while materialized (Look == 0).
+--   Fix works across ALL 4 modes (Modded Host+Vanilla Guest, Modded+Modded, Vanilla Host+Modded Guest, Solo)!
+-- =============================================================================
+local MizuchiFix = {
+    HIDE_SFX_PATH   = "/Game/Sounds/SE/Enemy/Mizuchi/MetaSoundSource_Mizuchi_Hide.MetaSoundSource_Mizuchi_Hide",
+    APPEAR_SFX_PATH = "/Game/Sounds/SE/Enemy/Mizuchi/MetaSoundSource_Mizuchi_Appear.MetaSoundSource_Mizuchi_Appear",
+    SPLASH_VFX_PATH = "/Game/Effects/NS_MizuchiSplash.NS_MizuchiSplash",
+    hostState       = {},   -- [mizAddr] = { lastLook, changedAt, everHid, syncedGuests = { [pcAddr] = look } }
+    localState      = {},   -- [mizAddr] = { lastLook, lookSince, lastHealAt }
+    clientPrevLook  = {},   -- [mizAddr] = lastSeenLook
+    clientRelayedAt = {},   -- { hide = t, appear = t, splash = t }
+    lastTickAt      = 0,
+    lastNeerCleanAt = 0,
+    lastEpochLvl    = -1,
+    hadMizuchi      = false,
+    bpHooksBound    = false,
+    smHookBound     = false,
+    inNeerFix       = false,
+    stageEnteredAt  = 0,
+    stageDiagDone   = false,
+    lastCleanLogAt  = 0,
+}
+
+function MizuchiFix.Reset()
+    MizuchiFix.hostState       = {}
+    MizuchiFix.localState      = {}
+    MizuchiFix.clientPrevLook  = {}
+    MizuchiFix.clientRelayedAt = {}
+    MizuchiFix.hadMizuchi      = false
+    MizuchiFix.stageDiagDone   = false
+end
+
+function MizuchiFix.GetAsset(path, kind)
+    local obj = nil
+    pcall(function() obj = StaticFindObject(path) end)
+    if (not Ctx.SafeIsValid(obj)) and type(LoadAsset) == "function" then
+        pcall(function() obj = LoadAsset(path) end)
+    end
+    if not Ctx.SafeIsValid(obj) then return nil end
+    local fn = ""
+    pcall(function() fn = obj:GetFullName() end)
+    if type(fn) ~= "string" then return nil end
+    if kind == "Sound" then
+        if not (fn:sub(1, 5) == "Sound" or fn:sub(1, 9) == "MetaSound") then return nil end
+    elseif kind == "Niagara" then
+        if not fn:find("NiagaraSystem", 1, true) then return nil end
+    end
+    return obj
+end
+
+function MizuchiFix.GetSplashLoc(miz, actorLoc)
+    if not actorLoc then return nil end
+    local halfH = 88.0
+    pcall(function()
+        if Ctx.SafeIsValid(miz.CapsuleComponent) and miz.CapsuleComponent.GetScaledCapsuleHalfHeight then
+            local h = tonumber(miz.CapsuleComponent:GetScaledCapsuleHalfHeight()) or 0
+            if h > 10.0 and h < 400.0 then halfH = h end
+        end
+    end)
+    return { X = actorLoc.X, Y = actorLoc.Y, Z = actorLoc.Z - halfH }
+end
+
+function MizuchiFix.IsLiveMizuchi(m)
+    if not IsActorAlive(m) then return false end
+    local fn = ""
+    pcall(function() fn = m:GetFullName() end)
+    if type(fn) ~= "string" or fn:find("Default__", 1, true) then return false end
+    if not fn:find("BP_Enemy_Mizuchi", 1, true) then return false end
+    return true
+end
+
+function MizuchiFix.OnClientSC2Call(fnNameP, objArgsP)
+    if Ctx.IsRoomHost() then return end
+    local fnStr = ""
+    pcall(function() fnStr = ToLuaStr(fnNameP and fnNameP:get() or fnNameP) end)
+    if fnStr ~= "SC2_PlaySoundAtLocation" and fnStr ~= "SpawnSystemAtLocation" then return end
+    pcall(function()
+        local arr = objArgsP and objArgsP:get() or nil
+        if not arr or not arr.ForEach then return end
+        local now = os.clock()
+        arr:ForEach(function(_, elemP)
+            local o = nil
+            pcall(function() o = elemP:get() end)
+            if Ctx.SafeIsValid(o) then
+                local ofn = ""
+                pcall(function() ofn = o:GetFullName() end)
+                if type(ofn) == "string" then
+                    if ofn:find("MetaSoundSource_Mizuchi_Hide", 1, true) then
+                        MizuchiFix.clientRelayedAt.hide = now
+                    elseif ofn:find("MetaSoundSource_Mizuchi_Appear", 1, true) then
+                        MizuchiFix.clientRelayedAt.appear = now
+                    elseif ofn:find("NS_MizuchiSplash", 1, true) then
+                        MizuchiFix.clientRelayedAt.splash = now
+                    end
+                end
+            end
+        end)
+    end)
+end
+
+function MizuchiFix.PlayLocalTransitionFx(miz, isAppear)
+    if not MizuchiFix.IsLiveMizuchi(miz) then return end
+    local loc = GetActorLoc(miz)
+    if not loc then return end
+    local now = os.clock()
+    local sfxKey = isAppear and "appear" or "hide"
+    local sfxPath = isAppear and MizuchiFix.APPEAR_SFX_PATH or MizuchiFix.HIDE_SFX_PATH
+    if (now - (MizuchiFix.clientRelayedAt[sfxKey] or -99.0)) >= 1.5 then
+        local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        local sfx = MizuchiFix.GetAsset(sfxPath, "Sound")
+        if Ctx.SafeIsValid(gsStatics) and Ctx.SafeIsValid(sfx) then
+            pcall(function()
+                gsStatics:SpawnSoundAtLocation(miz, sfx, loc, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }, 1.0, 1.0, 0.0, nil, nil, true)
+            end)
+        end
+    end
+    if (now - (MizuchiFix.clientRelayedAt.splash or -99.0)) >= 1.5 then
+        local nfl = StaticFindObject("/Script/Niagara.Default__NiagaraFunctionLibrary")
+        local ns = MizuchiFix.GetAsset(MizuchiFix.SPLASH_VFX_PATH, "Niagara")
+        local spLoc = MizuchiFix.GetSplashLoc(miz, loc)
+        if Ctx.SafeIsValid(nfl) and Ctx.SafeIsValid(ns) and spLoc then
+            pcall(function()
+                nfl:SpawnSystemAtLocation(miz, ns, spLoc, { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }, { X = 1.0, Y = 1.0, Z = 1.0 }, true, true, 0, true)
+            end)
+        end
+    end
+end
+
+function MizuchiFix.RelayTransitionToGuest(rpc, miz, look, sendFx, loc, splashLoc, gs, hideSfx, appearSfx, splashNs, nfl)
+    if not IsRemoteControllerAlive(rpc) then return false end
+    if M.IsGuestReadyForStageRpcs and (not M.IsGuestReadyForStageRpcs(rpc)) then return false end
+    local okAny = false
+    if look == 1 or look == 2 then
+        local ok = pcall(function()
+            rpc:ClientSC2Call(miz, FName("FadePostProcess"), {}, { "false" })
+        end)
+        if ok then okAny = true end
+        if sendFx and look == 1 and loc then
+            local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X, loc.Y, loc.Z)
+            if Ctx.SafeIsValid(hideSfx) then
+                pcall(function() rpc:ClientSC2Call(nil, FName("SC2_PlaySoundAtLocation"), { hideSfx }, { locStr }) end)
+            end
+            if Ctx.SafeIsValid(nfl) and Ctx.SafeIsValid(splashNs) and Ctx.SafeIsValid(gs) and splashLoc then
+                local spStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", splashLoc.X, splashLoc.Y, splashLoc.Z)
+                pcall(function()
+                    rpc:ClientSC2Call(nfl, FName("SpawnSystemAtLocation"), { gs, splashNs }, {
+                        spStr, "(Pitch=0.0,Yaw=0.0,Roll=0.0)", "(X=1.00,Y=1.00,Z=1.00)", "true", "true", "None", "true"
+                    })
+                end)
+            end
+        end
+    elseif look == 3 then
+        okAny = true
+        if sendFx and loc then
+            local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X, loc.Y, loc.Z)
+            if Ctx.SafeIsValid(appearSfx) then
+                pcall(function() rpc:ClientSC2Call(nil, FName("SC2_PlaySoundAtLocation"), { appearSfx }, { locStr }) end)
+            end
+            if Ctx.SafeIsValid(nfl) and Ctx.SafeIsValid(splashNs) and Ctx.SafeIsValid(gs) and splashLoc then
+                local spStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", splashLoc.X, splashLoc.Y, splashLoc.Z)
+                pcall(function()
+                    rpc:ClientSC2Call(nfl, FName("SpawnSystemAtLocation"), { gs, splashNs }, {
+                        spStr, "(Pitch=0.0,Yaw=0.0,Roll=0.0)", "(X=1.00,Y=1.00,Z=1.00)", "true", "true", "None", "true"
+                    })
+                end)
+            end
+        end
+    elseif look == 0 then
+        local ok = pcall(function()
+            rpc:ClientSC2Call(miz, FName("FadePostProcess"), {}, { "true" })
+        end)
+        if ok then okAny = true end
+    end
+    return okAny
+end
+
+function MizuchiFix.SyncOneHost(miz, now, gi, gs, remotes)
+    if not MizuchiFix.IsLiveMizuchi(miz) then return end
+    if type(remotes) ~= "table" or #remotes == 0 then return end
+    local addr = miz:GetAddress()
+    local look = tonumber(miz.SC2_MizuchiLook) or 0
+    local st = MizuchiFix.hostState[addr]
+    if not st then
+        st = {
+            lastLook = look,
+            changedAt = now,
+            everHid = (look == 1 or look == 2),
+            syncedGuests = {},
+        }
+        MizuchiFix.hostState[addr] = st
+        -- On brand-new spawn in Body (0) state, Guests already have NeerTrigger enabled at Z=0 -> mark synced without extra RPCs
+        if look == 0 then
+            for _, rpc in ipairs(remotes) do
+                if IsRemoteControllerAlive(rpc) and ((not M.IsGuestReadyForStageRpcs) or M.IsGuestReadyForStageRpcs(rpc)) then
+                    st.syncedGuests[rpc:GetAddress()] = 0
+                end
+            end
+            return
+        end
+    end
+
+    local prevLook = st.lastLook
+    local transitioned = (prevLook ~= look)
+    if transitioned then
+        st.lastLook = look
+        st.changedAt = now
+        if look == 1 or look == 2 then st.everHid = true end
+    end
+
+    local loc, splashLoc, hideSfx, appearSfx, splashNs, nfl = nil, nil, nil, nil, nil, nil
+    local needFxAssets = (transitioned and ((look == 1 and prevLook == 0) or (look == 3 and (prevLook == 1 or prevLook == 2))))
+    if needFxAssets then
+        loc = GetActorLoc(miz)
+        splashLoc = MizuchiFix.GetSplashLoc(miz, loc)
+        if look == 1 then hideSfx = MizuchiFix.GetAsset(MizuchiFix.HIDE_SFX_PATH, "Sound") end
+        if look == 3 then appearSfx = MizuchiFix.GetAsset(MizuchiFix.APPEAR_SFX_PATH, "Sound") end
+        splashNs = MizuchiFix.GetAsset(MizuchiFix.SPLASH_VFX_PATH, "Niagara")
+        nfl = StaticFindObject("/Script/Niagara.Default__NiagaraFunctionLibrary")
+    end
+
+    local relayedCnt = 0
+    for _, rpc in ipairs(remotes) do
+        if IsRemoteControllerAlive(rpc) and ((not M.IsGuestReadyForStageRpcs) or M.IsGuestReadyForStageRpcs(rpc)) then
+            local rAddr = rpc:GetAddress()
+            local prevSynced = st.syncedGuests[rAddr]
+            local shouldRelay = false
+            local sendFx = false
+            if look == 1 then
+                if prevSynced ~= 1 then
+                    shouldRelay = true
+                    sendFx = (transitioned and prevLook == 0)
+                end
+            elseif look == 2 then
+                if prevSynced ~= 1 and prevSynced ~= 2 then
+                    shouldRelay = true
+                else
+                    st.syncedGuests[rAddr] = 2
+                end
+            elseif look == 3 then
+                if prevSynced ~= 3 then
+                    if transitioned and (prevLook == 1 or prevLook == 2) then
+                        shouldRelay = true
+                        sendFx = true
+                    else
+                        st.syncedGuests[rAddr] = 3
+                    end
+                end
+            elseif look == 0 then
+                if prevSynced == 1 or prevSynced == 2 or prevSynced == 3 then
+                    shouldRelay = true
+                elseif prevSynced == nil then
+                    if st.everHid then
+                        shouldRelay = true
+                    else
+                        st.syncedGuests[rAddr] = 0
+                    end
+                end
+            end
+            if shouldRelay then
+                if MizuchiFix.RelayTransitionToGuest(rpc, miz, look, sendFx, loc, splashLoc, gs, hideSfx, appearSfx, splashNs, nfl) then
+                    st.syncedGuests[rAddr] = look
+                    relayedCnt = relayedCnt + 1
+                end
+            end
+        end
+    end
+
+    if transitioned and relayedCnt > 0 then
+        Ctx.Log("MultiExpand: Mizuchi look %d -> %d synced to %d remote guest(s)", prevLook, look, relayedCnt)
+    end
+end
+
+function MizuchiFix.FixApearTriggerPlayer(miz, leavingActor)
+    if not Ctx.IsRoomHost() then return end
+    if not MizuchiFix.IsLiveMizuchi(miz) then return end
+    local isHiding = false
+    local stopping = false
+    pcall(function()
+        isHiding = (miz["Is Hiding"] == true)
+        stopping = (miz.IsStoppingTime == true)
+    end)
+    if (not isHiding) or stopping then return end
+    local curTarget = nil
+    pcall(function() curTarget = miz.ApearTriggerPlayer end)
+    if Ctx.SafeIsValid(curTarget) and curTarget ~= leavingActor then return end
+
+    local trig = nil
+    pcall(function() trig = miz.ApearCheckTrigger end)
+    if not Ctx.SafeIsValid(trig) then return end
+    local trigCol = 0
+    pcall(function() trigCol = tonumber(trig:GetCollisionEnabled()) or 0 end)
+    if trigCol == 0 then return end
+
+    local trigLoc = nil
+    local rad = 300.0
+    pcall(function()
+        local l = trig:K2_GetComponentLocation()
+        if l then trigLoc = { X = tonumber(l.X) or 0, Y = tonumber(l.Y) or 0, Z = tonumber(l.Z) or 0 } end
+        if trig.GetScaledSphereRadius then
+            local sr = tonumber(trig:GetScaledSphereRadius()) or 0
+            if sr > 30.0 then rad = sr end
+        end
+    end)
+    if not trigLoc then trigLoc = GetActorLoc(miz) end
+    if not trigLoc then return end
+    local maxDistSq = (rad + 40.0) * (rad + 40.0)
+
+    local bestPlayer, bestDistSq = nil, maxDistSq
+    pcall(function()
+        local players = FindAllOf("BP_Player_C")
+        if type(players) ~= "table" then return end
+        for _, p in ipairs(players) do
+            if IsActorAlive(p) and p ~= leavingActor and (not LJ.IsPawnSnail(p)) then
+                local mob = 0
+                local deadWait = false
+                pcall(function()
+                    mob = tonumber(p.PlayerMobility) or 0
+                    if Ctx.SafeIsValid(p.PlayerState) then
+                        deadWait = (p.PlayerState.IsDead_waitingRevive == true)
+                    end
+                end)
+                -- Exclude hiding-in-locker (PlayerMobility == 5) and downed players
+                if mob ~= 5 and (not deadWait) then
+                    local pl = GetActorLoc(p)
+                    if pl then
+                        local dx, dy, dz = pl.X - trigLoc.X, pl.Y - trigLoc.Y, pl.Z - trigLoc.Z
+                        local d2 = dx * dx + dy * dy + dz * dz
+                        if d2 <= bestDistSq then
+                            bestDistSq = d2
+                            bestPlayer = p
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    if Ctx.SafeIsValid(bestPlayer) then
+        pcall(function() miz.ApearTriggerPlayer = bestPlayer end)
+    end
+end
+
+function MizuchiFix.HealLocalMizuchi(miz, now)
+    if not MizuchiFix.IsLiveMizuchi(miz) then return end
+    local addr = miz:GetAddress()
+    local look = tonumber(miz.SC2_MizuchiLook) or 0
+    local isHiding = false
+    local hideFade = false
+    pcall(function()
+        isHiding = (miz["Is Hiding"] == true)
+        hideFade = (miz.HideFadeTime == true)
+    end)
+    local lst = MizuchiFix.localState[addr]
+    if not lst then
+        lst = { lastLook = look, lookSince = now, lastHealAt = 0 }
+        MizuchiFix.localState[addr] = lst
+    elseif lst.lastLook ~= look then
+        lst.lastLook = look
+        lst.lookSince = now
+    end
+
+    local nt, pp = nil, nil
+    pcall(function()
+        nt = miz.NeerTrigger
+        pp = miz.PostProcess
+    end)
+    if not Ctx.SafeIsValid(nt) then return end
+
+    local age = now - lst.lookSince
+    if look == 0 and (not isHiding) and (not hideFade) and age >= 1.5 then
+        local col, relZ, ppVis = 1, 0.0, true
+        pcall(function()
+            col = tonumber(nt:GetCollisionEnabled()) or 0
+            local rl = nt.RelativeLocation
+            if rl then relZ = tonumber(rl.Z) or 0.0 end
+            if Ctx.SafeIsValid(pp) and pp.IsVisible then ppVis = (pp:IsVisible() == true) end
+        end)
+        -- Timeline_MoveNeerTrigger shifts NeerTrigger thousands of cm underground; use >250cm threshold
+        -- so normal capsule Z offsets never falsely spam FadePostProcess/UpdateOverlaps every 1.2s!
+        local ntStuck = (col == 0 or math.abs(relZ) > 250.0)
+        if ntStuck and (now - lst.lastHealAt) >= 1.5 then
+            lst.lastHealAt = now
+            pcall(function() miz:FadePostProcess(true) end)
+            if age >= 2.8 then
+                pcall(function()
+                    nt:SetCollisionEnabled(1)
+                    nt:K2_SetRelativeLocation({ X = 0.0, Y = 0.0, Z = 0.0 }, false, {}, true)
+                    if Ctx.SafeIsValid(pp) then pp:SetVisibility(true, false) end
+                    if miz.UpdateOverlaps then miz:UpdateOverlaps(true) end
+                end)
+                Ctx.Log("MultiExpand: Healed stuck Mizuchi NeerTrigger/PostProcess (col=%d, relZ=%.1f, ppVis=%s)",
+                    col, relZ, tostring(ppVis))
+            end
+        elseif (not ppVis) and Ctx.SafeIsValid(pp) and (now - lst.lastHealAt) >= 2.0 then
+            lst.lastHealAt = now
+            pcall(function() pp:SetVisibility(true, false) end)
+        end
+    elseif look == 2 and age >= 2.0 then
+        local col = 0
+        pcall(function() col = tonumber(nt:GetCollisionEnabled()) or 0 end)
+        if col ~= 0 and (now - lst.lastHealAt) >= 1.5 then
+            lst.lastHealAt = now
+            pcall(function() miz:FadePostProcess(false) end)
+        end
+    end
+end
+
+function MizuchiFix.StopOrphanHeartbeatAudio()
+    local stopped = 0
+    pcall(function()
+        local comps = FindAllOf("AudioComponent")
+        if type(comps) ~= "table" then return end
+        for _, ac in ipairs(comps) do
+            if Ctx.SafeIsValid(ac) then
+                local playing = false
+                pcall(function() playing = (ac:IsPlaying() == true) end)
+                if playing then
+                    local snd = nil
+                    pcall(function() snd = ac.Sound end)
+                    if Ctx.SafeIsValid(snd) then
+                        local sfn = ""
+                        pcall(function() sfn = snd:GetFullName() end)
+                        if type(sfn) == "string" and sfn:find("MetaSoundSource_EnemyNeer", 1, true) then
+                            pcall(function() ac:Stop() end)
+                            pcall(function() if ac.Deactivate then ac:Deactivate() end end)
+                            stopped = stopped + 1
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    return stopped
+end
+
+function MizuchiFix.CleanLocalNeerEnemyList(gi, now, force, reason)
+    if (not force) and (now - MizuchiFix.lastNeerCleanAt) < 0.9 then return end
+    MizuchiFix.lastNeerCleanAt = now
+    local localPC = select(1, GetAllControllers())
+    if not Ctx.SafeIsValid(localPC) then return end
+    local ps = nil
+    pcall(function() ps = localPC.PlayerState end)
+    if not Ctx.SafeIsValid(ps) then return end
+    local gs = Ctx.GetGameState()
+    local sm = Ctx.SafeIsValid(gs) and gs.SoundManagerRef or nil
+    local bgmNeer = Ctx.SafeIsValid(sm) and sm.BGM_EnemyNeer or nil
+    local bgmPlaying = false
+    if Ctx.SafeIsValid(bgmNeer) then
+        bgmPlaying = true
+        pcall(function()
+            if bgmNeer.IsPlaying then bgmPlaying = (bgmNeer:IsPlaying() == true) end
+        end)
+    end
+
+    local curLvl = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
+    local localPawn = GetPCPawn(localPC)
+    local ploc = GetActorLoc(localPawn)
+    local isNeer = false
+    pcall(function() isNeer = (ps.IsNeerEnemy == true) end)
+
+    -- Outside playable stages (Base/Title), heartbeat must NEVER keep playing!
+    if curLvl < 4 then
+        local totalBase = 0
+        pcall(function()
+            local arr = ps.NeerEnemyList
+            if arr and arr.ForEach then arr:ForEach(function() totalBase = totalBase + 1 end) end
+        end)
+        if totalBase > 0 or isNeer or bgmPlaying then
+            MizuchiFix.inNeerFix = true
+            pcall(function() ps:CheckNeerEnemy(nil, nil, true) end)
+            if Ctx.SafeIsValid(sm) then
+                pcall(function() sm:SwitchSound_NeerEnemy(false, true, false) end)
+            end
+            if Ctx.SafeIsValid(bgmNeer) then pcall(function() bgmNeer:Stop() end) end
+            local orph = MizuchiFix.StopOrphanHeartbeatAudio()
+            MizuchiFix.inNeerFix = false
+            if Ctx.LogAlways then
+                Ctx.LogAlways("MultiExpand: Cleared lingering heartbeat outside stage (lvl=%d, cnt=%d, isNeer=%s, bgm=%s, orphans=%d)",
+                    curLvl, totalBase, tostring(isNeer), tostring(bgmPlaying), orph)
+            end
+        end
+        return
+    end
+
+    local totalCnt, invalidCnt = 0, 0
+    local validList = {}
+    local seenAddr = {}
+    local droppedInfo = {}
+    local firstValidDiag = nil
+    pcall(function()
+        local arr = ps.NeerEnemyList
+        if not arr or not arr.ForEach then return end
+        arr:ForEach(function(_, elemP)
+            totalCnt = totalCnt + 1
+            local e = nil
+            pcall(function() e = elemP:get() end)
+            local ok = false
+            local dropWhy = "null"
+            if Ctx.SafeIsValid(e) then
+                local eAddr = e:GetAddress()
+                local dying = false
+                pcall(function() dying = (e.bActorIsBeingDestroyed == true) end)
+                if dying then
+                    dropWhy = "dying"
+                elseif seenAddr[eAddr] then
+                    dropWhy = "dup"
+                else
+                    ok = true
+                    local eFn = ""
+                    pcall(function() eFn = e:GetFullName() end)
+                    local eShort = (type(eFn) == "string") and (eFn:match("([^.]+)$") or eFn) or "?"
+                    local isMiz = (type(eFn) == "string" and eFn:find("BP_Enemy_Mizuchi", 1, true) ~= nil)
+                    if isMiz then
+                        local mLook, isHide = 0, false
+                        pcall(function()
+                            mLook = tonumber(e.SC2_MizuchiLook) or 0
+                            isHide = (e["Is Hiding"] == true)
+                        end)
+                        if mLook == 2 or isHide then
+                            ok = false
+                            dropWhy = string.format("%s(hide look=%d)", eShort, mLook)
+                        end
+                    end
+                    local nt = nil
+                    if ok then pcall(function() nt = e.NeerTrigger end) end
+                    if ok and Ctx.SafeIsValid(nt) then
+                        local ntCol, relZ, rad = 1, 0.0, 2000.0
+                        local ntLoc = nil
+                        local isOver = false
+                        pcall(function()
+                            ntCol = tonumber(nt:GetCollisionEnabled()) or 0
+                            local rl = nt.RelativeLocation
+                            if rl then relZ = tonumber(rl.Z) or 0.0 end
+                            if nt.GetScaledSphereRadius then
+                                local sr = tonumber(nt:GetScaledSphereRadius()) or 0.0
+                                if sr > 50.0 then rad = sr end
+                            end
+                            local nl = nt:K2_GetComponentLocation()
+                            if nl then ntLoc = { X = tonumber(nl.X) or 0, Y = tonumber(nl.Y) or 0, Z = tonumber(nl.Z) or 0 } end
+                            if Ctx.SafeIsValid(localPawn) and nt.IsOverlappingActor then
+                                isOver = (nt:IsOverlappingActor(localPawn) == true)
+                            end
+                        end)
+                        if ntCol == 0 then
+                            ok = false
+                            dropWhy = string.format("%s(ntCol=0)", eShort)
+                        elseif isMiz and relZ < -350.0 then
+                            ok = false
+                            dropWhy = string.format("%s(relZ=%.0f)", eShort, relZ)
+                        elseif ploc and ntLoc then
+                            local dx, dy, dz = ploc.X - ntLoc.X, ploc.Y - ntLoc.Y, ploc.Z - ntLoc.Z
+                            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                            -- Fixes Host cross-pollution (BP_EnemyBase@5250 Guest overlap), stage-start teleport missed EndOverlap, & hidden Mizuchi!
+                            if (not isOver) and dist > (rad + 220.0) then
+                                ok = false
+                                dropWhy = string.format("%s(far %.0f>%.0f)", eShort, dist, rad)
+                            elseif not firstValidDiag then
+                                firstValidDiag = string.format("%s@%.0f,%.0f,%.0f dist=%.0f rad=%.0f over=%s",
+                                    eShort, ntLoc.X, ntLoc.Y, ntLoc.Z, dist, rad, tostring(isOver))
+                            end
+                        end
+                    elseif ok and ploc then
+                        local eloc = GetActorLoc(e)
+                        if eloc then
+                            local dx, dy, dz = ploc.X - eloc.X, ploc.Y - eloc.Y, ploc.Z - eloc.Z
+                            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                            if dist > 2600.0 then
+                                ok = false
+                                dropWhy = string.format("%s(far %.0f)", eShort, dist)
+                            elseif not firstValidDiag then
+                                firstValidDiag = string.format("%s@%.0f,%.0f,%.0f dist=%.0f",
+                                    eShort, eloc.X, eloc.Y, eloc.Z, dist)
+                            end
+                        end
+                    end
+                    if ok then seenAddr[eAddr] = true end
+                end
+            end
+            if ok then
+                validList[#validList + 1] = e
+            else
+                invalidCnt = invalidCnt + 1
+                if #droppedInfo < 4 then droppedInfo[#droppedInfo + 1] = dropWhy end
+            end
+        end)
+    end)
+
+    local needStopHeartbeat = (#validList == 0) and (invalidCnt > 0 or isNeer or bgmPlaying)
+    local needRebuild = (#validList > 0) and (invalidCnt > 0)
+    if needStopHeartbeat or needRebuild then
+        MizuchiFix.inNeerFix = true
+        local orph = 0
+        pcall(function()
+            ps:CheckNeerEnemy(nil, nil, true)
+            if #validList > 0 then
+                for _, ve in ipairs(validList) do
+                    ps:CheckNeerEnemy(ve, nil, false)
+                end
+            else
+                if Ctx.SafeIsValid(sm) then
+                    -- StopNotFade=true calls AudioComponent:Stop() immediately so MetaSoundSource_EnemyNeer never orphans!
+                    sm:SwitchSound_NeerEnemy(false, true, false)
+                end
+                if Ctx.SafeIsValid(bgmNeer) then
+                    pcall(function() bgmNeer:Stop() end)
+                end
+                orph = MizuchiFix.StopOrphanHeartbeatAudio()
+            end
+        end)
+        MizuchiFix.inNeerFix = false
+        if (now - (MizuchiFix.lastCleanLogAt or 0)) >= 3.0 then
+            MizuchiFix.lastCleanLogAt = now
+            if Ctx.LogAlways then
+                Ctx.LogAlways("MultiExpand: Heartbeat guard [%s] cleaned=%d valid=%d wasNeer=%s bgm=%s orphans=%d dropped=[%s]",
+                    tostring(reason or "tick"), invalidCnt, #validList, tostring(isNeer), tostring(bgmPlaying),
+                    orph, table.concat(droppedInfo, ", "))
+            end
+        end
+    elseif (not MizuchiFix.stageDiagDone) and ((now - (MizuchiFix.stageEnteredAt or 0)) >= 2.2)
+        and (#validList > 0 or isNeer or bgmPlaying) then
+        MizuchiFix.stageDiagDone = true
+        if Ctx.LogAlways then
+            Ctx.LogAlways("MultiExpand: Stage-start heartbeat diag (lvl=%d, host=%s, valid=%d, isNeer=%s, bgm=%s, ploc=%s, first=%s)",
+                curLvl, tostring(Ctx.IsRoomHost()), #validList, tostring(isNeer), tostring(bgmPlaying),
+                ploc and string.format("%.0f,%.0f,%.0f", ploc.X, ploc.Y, ploc.Z) or "nil",
+                tostring(firstValidDiag or "none"))
+        end
+    end
+end
+
+function MizuchiFix.EnsureSoundManagerHook()
+    if not Ctx or MizuchiFix.smHookBound then return end
+    local ok = Ctx.RegisterHookOnce("/Game/BluePrints/Manager/BP_SoundManager.BP_SoundManager_C:SwitchSound_NeerEnemy",
+        function(selfP, StartP, StopNotFadeP, SwitchFromTimeStopP)
+            if MizuchiFix.inNeerFix then return end
+            local startOn = false
+            pcall(function() startOn = (StartP and StartP:get() == true) end)
+            if startOn then
+                -- Post-verify 50ms after heartbeat starts: if no live enemy is actually in NeerTrigger range, cancel immediately!
+                DelayOnGameThread(50, function()
+                    local gi = Ctx.GetGameInstance()
+                    if Ctx.SafeIsValid(gi) then
+                        MizuchiFix.CleanLocalNeerEnemyList(gi, os.clock(), true, "SwitchSound_NeerEnemy(true)")
+                    end
+                end)
+            else
+                -- Post-verify 1250ms after FadeOut(1.0s): ensure no orphaned MetaSoundSource_EnemyNeer keeps looping!
+                DelayOnGameThread(1250, function()
+                    local gi = Ctx.GetGameInstance()
+                    if Ctx.SafeIsValid(gi) then
+                        MizuchiFix.CleanLocalNeerEnemyList(gi, os.clock(), true, "SwitchSound_NeerEnemy(false)")
+                    end
+                end)
+            end
+        end
+    )
+    if ok then
+        MizuchiFix.smHookBound = true
+    end
+end
+
+function MizuchiFix.Tick(now)
+    local gi = Ctx.GetGameInstance()
+    if not Ctx.SafeIsValid(gi) then return end
+    local curLvl = tonumber(gi.CurrentLevel) or 0
+    if not MizuchiFix.smHookBound then
+        MizuchiFix.EnsureSoundManagerHook()
+    end
+    if curLvl < 4 then
+        if MizuchiFix.lastEpochLvl >= 4 then
+            MizuchiFix.Reset()
+            MizuchiFix.lastEpochLvl = curLvl
+            MizuchiFix.CleanLocalNeerEnemyList(gi, now, true, "LeaveStage")
+        end
+        return
+    end
+    if curLvl ~= MizuchiFix.lastEpochLvl then
+        MizuchiFix.Reset()
+        MizuchiFix.lastEpochLvl = curLvl
+        MizuchiFix.stageEnteredAt = now
+        DelayOnGameThread(600, function()
+            local gi2 = Ctx.GetGameInstance()
+            if Ctx.SafeIsValid(gi2) then
+                MizuchiFix.CleanLocalNeerEnemyList(gi2, os.clock(), true, "StageStart+0.6s")
+            end
+        end)
+    end
+
+    -- Clean stale/far/guest-polluted/orphaned heartbeat state (fixes vanilla Host start & infinite heartbeat loop!)
+    MizuchiFix.CleanLocalNeerEnemyList(gi, now, false, "tick")
+
+    local minInterval = MizuchiFix.hadMizuchi and 0.55 or 1.3
+    if (now - MizuchiFix.lastTickAt) < minInterval then return end
+    MizuchiFix.lastTickAt = now
+
+    local list = nil
+    pcall(function() list = FindAllOf("BP_Enemy_Mizuchi_C") end)
+    if type(list) ~= "table" or #list == 0 then
+        MizuchiFix.hadMizuchi = false
+        return
+    end
+
+    local isMulti = Ctx.IsMultiplayer(gi)
+    local isHost = Ctx.IsRoomHost()
+    local gs = Ctx.GetGameState()
+    local remotes = {}
+    if isMulti and isHost then
+        remotes = select(2, GetAllControllers()) or {}
+    end
+
+    local aliveMap = {}
+    local liveCount = 0
+    for _, miz in ipairs(list) do
+        if MizuchiFix.IsLiveMizuchi(miz) then
+            liveCount = liveCount + 1
+            local addr = miz:GetAddress()
+            aliveMap[addr] = true
+            -- Ensure Blueprint hooks bind as soon as BP_Enemy_Mizuchi_C is loaded in memory
+            if not MizuchiFix.bpHooksBound then
+                MizuchiFix.EnsureBpHooks()
+            end
+            -- Seed clientPrevLook on first sight so even if OnRep fired before BP hook bound, next transition triggers!
+            if (not isHost) and MizuchiFix.clientPrevLook[addr] == nil then
+                MizuchiFix.clientPrevLook[addr] = tonumber(miz.SC2_MizuchiLook) or 0
+            end
+            -- 1) Local NeerTrigger / PostProcess stuck-state self-healing (Host, Solo, & Modded Clients)
+            MizuchiFix.HealLocalMizuchi(miz, now)
+            -- 2) Host-side Vanilla-Guest look/heartbeat/sound/VFX relay + ApearTriggerPlayer multi-player fix
+            if isHost then
+                if isMulti and #remotes > 0 then
+                    MizuchiFix.SyncOneHost(miz, now, gi, gs, remotes)
+                end
+                MizuchiFix.FixApearTriggerPlayer(miz, nil)
+            end
+        end
+    end
+    MizuchiFix.hadMizuchi = (liveCount > 0)
+
+    -- Prune dead/destroyed Mizuchis from tracking maps
+    for addr, _ in pairs(MizuchiFix.hostState) do
+        if not aliveMap[addr] then MizuchiFix.hostState[addr] = nil end
+    end
+    for addr, _ in pairs(MizuchiFix.localState) do
+        if not aliveMap[addr] then MizuchiFix.localState[addr] = nil end
+    end
+    for addr, _ in pairs(MizuchiFix.clientPrevLook) do
+        if not aliveMap[addr] then MizuchiFix.clientPrevLook[addr] = nil end
+    end
+end
+
+function MizuchiFix.EnsureBpHooks()
+    if not Ctx or MizuchiFix.bpHooksBound then return end
+    -- Host: Preserve ApearTriggerPlayer when 1 of multiple players steps out of ApearCheckTrigger!
+    local ok1 = Ctx.RegisterHookOnce("/Game/BluePrints/Enemy/MainEnemy/BP_Enemy_Mizuchi.BP_Enemy_Mizuchi_C:BndEvt__BP_Enemy_Mizuchi_ApearCheckTrigger_K2Node_ComponentBoundEvent_1_ComponentEndOverlapSignature__DelegateSignature",
+        function(selfP, OverlappedCompP, OtherActorP)
+            if not Ctx.IsRoomHost() then return end
+            local miz, other = nil, nil
+            pcall(function()
+                miz = selfP and selfP:get() or nil
+                other = OtherActorP and OtherActorP:get() or nil
+            end)
+            if not MizuchiFix.IsLiveMizuchi(miz) then return end
+            DelayOnGameThread(20, function()
+                MizuchiFix.FixApearTriggerPlayer(miz, other)
+            end)
+        end
+    )
+
+    -- Client: Fix vanilla C++ SC2_MizuchiOnLookReplicated use-after-overwrite bug even when joining a VANILLA Host!
+    local ok2 = Ctx.RegisterHookOnce("/Game/BluePrints/Enemy/MainEnemy/BP_Enemy_Mizuchi.BP_Enemy_Mizuchi_C:OnRep_SC2_MizuchiLook",
+        function(selfP)
+            if Ctx.IsRoomHost() then return end
+            local miz = nil
+            pcall(function() miz = selfP and selfP:get() or nil end)
+            if not MizuchiFix.IsLiveMizuchi(miz) then return end
+            local addr = miz:GetAddress()
+            local curLook = tonumber(miz.SC2_MizuchiLook) or 0
+            local prevLook = MizuchiFix.clientPrevLook[addr]
+            MizuchiFix.clientPrevLook[addr] = curLook
+            -- First spawn (prevLook == nil) is already handled by vanilla SC2_MizuchiOnLookReplicated (`r15 == NULL` branch)
+            if prevLook == nil or prevLook == curLook then return end
+            DelayOnGameThread(60, function()
+                if not MizuchiFix.IsLiveMizuchi(miz) then return end
+                local nowLook = tonumber(miz.SC2_MizuchiLook) or curLook
+                if nowLook == 1 then
+                    pcall(function() miz:FadePostProcess(false) end)
+                    MizuchiFix.PlayLocalTransitionFx(miz, false)
+                elseif nowLook == 2 then
+                    pcall(function() miz:FadePostProcess(false) end)
+                elseif nowLook == 3 then
+                    MizuchiFix.PlayLocalTransitionFx(miz, true)
+                elseif nowLook == 0 then
+                    pcall(function() miz:FadePostProcess(true) end)
+                end
+            end)
+        end
+    )
+    if ok1 and ok2 then
+        MizuchiFix.bpHooksBound = true
+    end
+end
+
+function MizuchiFix.RegisterHooks()
+    if not Ctx then return end
+    local function scheduleHostSync(mizP, extraDelayMs)
+        if not Ctx.IsRoomHost() then return end
+        local miz = nil
+        pcall(function() miz = mizP and mizP:get() or nil end)
+        if not MizuchiFix.IsLiveMizuchi(miz) then return end
+        local function doSync()
+            if not Ctx.IsRoomHost() or (not MizuchiFix.IsLiveMizuchi(miz)) then return end
+            local gi = Ctx.GetGameInstance()
+            if not Ctx.SafeIsValid(gi) or (not Ctx.IsMultiplayer(gi)) then return end
+            local remotes = select(2, GetAllControllers()) or {}
+            if #remotes > 0 then
+                MizuchiFix.SyncOneHost(miz, os.clock(), gi, Ctx.GetGameState(), remotes)
+            end
+        end
+        DelayOnGameThread(40, doSync)
+        if type(extraDelayMs) == "number" and extraDelayMs > 100 then
+            DelayOnGameThread(extraDelayMs, doSync)
+        end
+    end
+
+    -- Host: Instant sync hooks on Mizuchi state transitions (0ms latency for Hide/Rise start + exact Rise completion!)
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2MizuchiLibrary:SC2_MizuchiBeginHide",
+        function() end,
+        function(self, MizP)
+            scheduleHostSync(MizP, 1120)
+        end
+    )
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2MizuchiLibrary:SC2_MizuchiBeginRise",
+        function() end,
+        function(self, MizP, SecP)
+            local sec = 3.0
+            pcall(function() sec = tonumber(SecP and SecP:get() or 3.0) or 3.0 end)
+            if sec < 0.1 or sec > 20.0 then sec = 3.0 end
+            scheduleHostSync(MizP, math.floor(sec * 1000.0) + 140)
+        end
+    )
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2MizuchiLibrary:SC2_MizuchiSetMaterialized",
+        function() end,
+        function(self, MizP)
+            scheduleHostSync(MizP, nil)
+        end
+    )
+
+    -- Bind Blueprint hooks if already loaded (otherwise MizuchiFix.Tick retries as soon as loaded)
+    MizuchiFix.EnsureBpHooks()
+    MizuchiFix.EnsureSoundManagerHook()
+end
+
 local function RunHostMonitorTick()
     EnsureNativeHelperApplied()
     local now = os.clock()
     -- Poll incoming chat & room-title auto-translations for BOTH Host AND Guests (even if multiExpandMode == 0!)
     if PollChatTranslations then
         pcall(PollChatTranslations, now)
+    end
+    -- Poll cross-version Guest handshake warnings (works in Lobby UI, Base, and Stages!)
+    if VerCompat and VerCompat.Poll then
+        pcall(VerCompat.Poll, now)
+    end
+    -- Run Mizuchi (물뱀) heartbeat / PostProcess / multiplayer sync fix (Solo, Host, & Guests!)
+    if MizuchiFix and MizuchiFix.Tick then
+        pcall(MizuchiFix.Tick, now)
+    end
+    -- Poll independent read-only All-Lobbies EOS query (Public Waiting + Playing + Private counts!)
+    if PublicLobbyStats and PublicLobbyStats.PollNativeAllQuery then
+        pcall(PublicLobbyStats.PollNativeAllQuery, now)
     end
     -- Update Host's EOS room title (EN/JA translation & live player count) even while waiting in pre-game Lobby UI!
     TickPreGameLobbyTitleSync(now)
@@ -3946,12 +5228,21 @@ local function RunHostMonitorTick()
     TickHostLobbyReopen(gi, now)
 
     -- Keep player-vs-player capsule no-block, UE5 network/replication tuning & local low-spec shadow culling applied!
-    if now - LastNoBlockSweep >= 4.0 then
+    -- Always tune NetBandwidth once per lobby/stage (even before 1st guest connects!) and pace steady-state sweeps to 10s
+    if now - LastNoBlockSweep >= 10.0 then
         LastNoBlockSweep = now
-        ApplyPlayerPairNoBlock(false)
-        OptimizeMultiplayerNetBandwidth(false)
-        OptimizeStageActorReplication(false)
-        ApplyLocalLowSpecPerfMode(false)
+        local _, curRemForSweep = GetAllControllers()
+        if #curRemForSweep > 0 then
+            ApplyPlayerPairNoBlock(false)
+            OptimizeMultiplayerNetBandwidth(false)
+            OptimizeStageActorReplication(false)
+            ApplyLocalLowSpecPerfMode(false)
+        else
+            OptimizeMultiplayerNetBandwidth(false)
+            if GetLowSpecPerfMode() > 0 then
+                ApplyLocalLowSpecPerfMode(false)
+            end
+        end
         local curLvlNow = tonumber(gi.CurrentLevel) or 0
         -- Active Base Countdown Watchdog (Host & modded Guests): never let a stray exit timer tick down in Base!
         if (curLvlNow == Ctx.LEVEL_BASE1 or curLvlNow == Ctx.LEVEL_BASE2)
@@ -3990,7 +5281,9 @@ local function RunHostMonitorTick()
                 end
             end
             if Ctx.IsRoomHost() and ActiveStageSync then
-                LJ.EnforceMagatamaCapAndBroadcast(gi, Ctx.GetGameState(), "watchdog")
+                local gsWatch = Ctx.GetGameState()
+                LJ.EnforceMagatamaCapAndBroadcast(gi, gsWatch, "watchdog")
+                LJ.SyncMagatamaChallengeTimerIfNeeded(gi, gsWatch, now)
             end
         end
         -- Client-side self-check for modded Guests ONLY right after a late-join/PostLogin load (bit 0x10 RPC):
@@ -4020,6 +5313,7 @@ local function RunHostMonitorTick()
     end
 
     if not Ctx.IsRoomHost() then return end
+
 
     -- Check stuck Result / Story Wait barrier (AFK or troll player refusing to confirm Widget_GoalResult!)
     if next(ActiveStoryWaits) ~= nil then
@@ -4591,24 +5885,43 @@ function CaltaUI.ReadPlayerState(ps)
     local labels = {}
     if not Ctx.SafeIsValid(ps) then return list, labels end
     pcall(function()
-        local arr = ps.CaltaEquipped
-        if not arr then return end
-        local rawIds = {}
-        if type(arr) == "table" then
-            for _, v in ipairs(arr) do
-                local id = tonumber(v)
-                if id and id > 0 then rawIds[#rawIds + 1] = id end
+        local function readSlots(arr)
+            local slots = {}
+            local maxIdx = 0
+            if not arr then return slots, 0 end
+            if type(arr) == "table" then
+                for i, v in ipairs(arr) do
+                    slots[i] = tonumber(v) or 0
+                    if i > maxIdx then maxIdx = i end
+                end
+            else
+                local k = 0
+                arr:ForEach(function(_, elem)
+                    k = k + 1
+                    slots[k] = tonumber(elem:get()) or 0
+                    maxIdx = k
+                end)
             end
-        else
-            arr:ForEach(function(_, elem)
-                local id = tonumber(elem:get())
-                if id and id > 0 then rawIds[#rawIds + 1] = id end
-            end)
+            return slots, maxIdx
         end
-        for _, id in ipairs(rawIds) do
-            local lbl, isCheat, isAction = CaltaUI.FormatName(id)
-            list[#list + 1] = { id = id, name = lbl, isCheat = isCheat, isAction = isAction }
-            labels[#labels + 1] = lbl
+
+        local eqSlots, eqMax = readSlots(ps.CaltaEquipped)
+        local lkSlots, lkMax = readSlots(ps.LockedCaltas)
+        local nSlots = math.max(eqMax, lkMax)
+        for i = 1, nSlots do
+            local eqId = eqSlots[i] or 0
+            local lkId = lkSlots[i] or 0
+            if eqId > 0 then
+                local lbl, isCheat, isAction = CaltaUI.FormatName(eqId)
+                list[#list + 1] = { id = eqId, name = lbl, isCheat = isCheat, isAction = isAction, isLocked = false }
+                labels[#labels + 1] = lbl
+            end
+            if lkId > 0 and lkId ~= eqId then
+                local lbl, isCheat, isAction = CaltaUI.FormatName(lkId)
+                local lockedLbl = lbl .. " " .. Ctx.T("[봉인]")
+                list[#list + 1] = { id = lkId, name = lockedLbl, isCheat = isCheat, isAction = isAction, isLocked = true }
+                labels[#labels + 1] = lockedLbl
+            end
         end
     end)
     return list, labels
@@ -5094,22 +6407,60 @@ function M.GetMultiplayerPlayerCaltas()
         end
     end)
 
-    -- Build map from PlayerState address -> Pawn + locate Host (or Local) anchor for distance calculation
+    -- Build map from PlayerState address -> Pawn in O(1) via ps.PawnPrivate + cached controllers (avoids FindAllOf every 1.2s!)
     local pawnByPsAddr = {}
-    pcall(function()
-        local allPawns = FindAllOf("BP_Player_C")
-        if type(allPawns) == "table" then
-            for _, p in ipairs(allPawns) do
-                if IsActorAlive(p) then
-                    local pps = nil
-                    pcall(function() pps = p.PlayerState end)
-                    if IsActorAlive(pps) then
-                        pawnByPsAddr[pps:GetAddress()] = p
-                    end
-                end
+    local missingPawn = false
+    for _, ps in ipairs(psList) do
+        if IsActorAlive(ps) then
+            local p = nil
+            pcall(function() p = ps.PawnPrivate end)
+            if IsActorAlive(p) then
+                pawnByPsAddr[ps:GetAddress()] = p
+            else
+                missingPawn = true
             end
         end
-    end)
+    end
+    if missingPawn then
+        local locPC, remPCs = GetAllControllers()
+        local function mapFromPC(pc)
+            if not IsActorAlive(pc) then return end
+            local p = GetPCPawn(pc)
+            local pps = nil
+            pcall(function() pps = pc.PlayerState end)
+            if IsActorAlive(p) and IsActorAlive(pps) then
+                pawnByPsAddr[pps:GetAddress()] = p
+            end
+        end
+        mapFromPC(locPC)
+        for _, rpc in ipairs(remPCs) do mapFromPC(rpc) end
+        -- Only fall back to FindAllOf("BP_Player_C") on Guests when a remote PS still has no replicated PawnPrivate
+        if not isLocalHost then
+            local stillMissing = false
+            for _, ps in ipairs(psList) do
+                if IsActorAlive(ps) and not pawnByPsAddr[ps:GetAddress()] then
+                    stillMissing = true
+                    break
+                end
+            end
+            if stillMissing then
+                pcall(function()
+                    local allPawns = FindAllOf("BP_Player_C")
+                    if type(allPawns) == "table" then
+                        for _, p in ipairs(allPawns) do
+                            if IsActorAlive(p) then
+                                local pps = nil
+                                pcall(function() pps = p.PlayerState end)
+                                if IsActorAlive(pps) then
+                                    pawnByPsAddr[pps:GetAddress()] = p
+                                end
+                            end
+                        end
+                    end
+                end)
+            end
+        end
+    end
 
     local refLoc = nil
     local _, hostLoc = GetHostPawnAndTransform()
@@ -6262,8 +7613,11 @@ function M.GetWaitingRoomSnapshot()
         aliveCount = aliveCnt,
         deadCount = deadCnt,
         lateJoinLocked = LateJoinLocked == true,
+        lobbyFullClosed = VerCompat.lobbyFullClosed == true,
         lateJoinSpawnMode = LJ.GetSpawnMode(),
         lateJoinSpawnModeLabel = LJ.GetSpawnModeLabel(),
+        allowVersionMismatch = M.IsVersionMismatchAllowed(),
+        versionMismatchCount = VerCompat.totalCount or 0,
         blacklistCount = banCnt,
         blacklistNames = banNames,
         nativeVer = M.GetNativeVersion(),
@@ -6282,6 +7636,453 @@ function M.GetWaitingRoomSnapshot()
         eosMemberIds = st.memberIdsStr,
         eosMembers = eosNames,
         players = players,
+    }
+end
+
+PublicLobbyStats = {
+    searchKind              = "public",  -- "public" | "password"
+    searching               = false,
+    searchingSince          = 0,
+    userSearchCooldownUntil = 0,         -- blocks background All-Lobbies EOS query right after user clicks Search/Refresh
+    collisionGuardUntil     = 0,         -- armed when user clicks Refresh while All-Lobbies EOS query is already in flight
+    lastCollisionRetryAt    = 0,
+    hasData                 = false,
+    isAllModes              = false,     -- true when populated by SC2_LobbyNative v113+ All-Lobbies query
+    nativeQueryActive       = false,
+    nativeQueryNotify       = false,
+    lastNativeQueryAt       = 0,
+    roomCount         = 0,         -- public waiting rooms (legacy/fallback)
+    totalPlayers      = 0,         -- total players across queried scope
+    totalMaxSlots     = 0,
+    openRooms         = 0,
+    openSlots         = 0,
+    fullRooms         = 0,
+    -- Full EOS breakdown (SC2_LobbyNative v113+)
+    totalRooms        = 0,
+    pubWaitRooms      = 0,
+    pubWaitPlayers    = 0,
+    pubPlayRooms      = 0,
+    pubPlayPlayers    = 0,
+    privWaitRooms     = 0,
+    privWaitPlayers   = 0,
+    privPlayRooms     = 0,
+    privPlayPlayers   = 0,
+    playingRooms      = 0,
+    playingPlayers    = 0,
+    privateRooms      = 0,
+    privatePlayers    = 0,
+    updatedAt         = 0,
+}
+
+function PublicLobbyStats.FindPublicRoomScrollBox()
+    local foundScroll, isSearchingUi, isListVis = nil, false, false
+    pcall(function()
+        local list = FindAllOf("Widget_OnlineMatching_C")
+        if type(list) ~= "table" then return end
+        for _, mw in ipairs(list) do
+            if Ctx.SafeIsValid(mw) then
+                local fn = ""
+                pcall(function() fn = mw:GetFullName() end)
+                if type(fn) == "string" and (not fn:find("Default__", 1, true)) and mw:IsInViewport() == true then
+                    -- Verify WidgetSwitcher_86 is ACTUALLY on CanvasPanel_FindRoom (index 2)!
+                    -- ScrollBox_FindRoom_List:IsVisible() stays true even on StartMenu / CreateRoom / Password pages!
+                    local sw = mw.WidgetSwitcher_86
+                    local findPanel = mw.CanvasPanel_FindRoom
+                    local isFindPage = false
+                    if Ctx.SafeIsValid(sw) then
+                        pcall(function()
+                            if Ctx.SafeIsValid(findPanel) and sw.GetActiveWidget then
+                                local act = sw:GetActiveWidget()
+                                if Ctx.SafeIsValid(act) and act:GetAddress() == findPanel:GetAddress() then
+                                    isFindPage = true
+                                end
+                            elseif sw.GetActiveWidgetIndex then
+                                isFindPage = (tonumber(sw:GetActiveWidgetIndex()) == 2)
+                            end
+                        end)
+                    end
+                    if isFindPage then
+                        local sb = mw.ScrollBox_FindRoom_List
+                        local th = mw.CircularThrobber_RoomSurching
+                        local thVis = false
+                        if Ctx.SafeIsValid(th) then
+                            pcall(function()
+                                if th.GetVisibility then
+                                    local v = tonumber(th:GetVisibility())
+                                    thVis = (v == 0 or v == 3 or v == 4) -- Visible / HitTestInvisible / SelfHitTestInvisible
+                                else
+                                    thVis = (th:IsVisible() == true)
+                                end
+                            end)
+                        end
+                        foundScroll = sb
+                        isSearchingUi = thVis
+                        isListVis = true
+                        return
+                    end
+                end
+            end
+        end
+    end)
+    return foundScroll, isSearchingUi, isListVis
+end
+
+function PublicLobbyStats.StartNativeAllQuery(forceNotify)
+    if type(SC2Native_StartAllLobbiesQuery) ~= "function" then return false end
+    if M.GetNativeVersion() < 113 then return false end
+    local now = os.clock()
+    -- Never collide with an active/recent vanilla EOS room-list search (FOnlineSessionEOS shares one CurrentSessionSearch!)
+    if (not forceNotify) and now < (PublicLobbyStats.userSearchCooldownUntil or 0) then return false end
+    if PublicLobbyStats.searchKind == "password" and (not forceNotify) then return false end
+    local sub = GetSessionSub()
+    if not Ctx.SafeIsValid(sub) then return false end
+    local loggedIn = false
+    pcall(function() loggedIn = (sub:SC2_IsLoggedInEOS() == true) end)
+    if not loggedIn then return false end
+    local _, thVis, isListVis = PublicLobbyStats.FindPublicRoomScrollBox()
+    if isListVis and thVis then return false end
+
+    local ok, res = pcall(SC2Native_StartAllLobbiesQuery, sub:GetAddress())
+    if ok and (res == 1 or res == 2) then
+        PublicLobbyStats.nativeQueryActive = true
+        if forceNotify then PublicLobbyStats.nativeQueryNotify = true end
+        PublicLobbyStats.lastNativeQueryAt = now
+        return true
+    end
+    return false
+end
+
+function PublicLobbyStats.PollNativeAllQuery(now)
+    -- Safety timeout so searching can never stick permanently if HandleLobbiesFound was missed
+    if PublicLobbyStats.searching and PublicLobbyStats.searchingSince > 0 and (now - PublicLobbyStats.searchingSince) >= 7.0 then
+        local _, thVis = PublicLobbyStats.FindPublicRoomScrollBox()
+        if not thVis then
+            PublicLobbyStats.searching = false
+        end
+    end
+    if not PublicLobbyStats.nativeQueryActive then return end
+    if type(SC2Native_PollAllLobbiesQuery) ~= "function" then
+        PublicLobbyStats.nativeQueryActive = false
+        PublicLobbyStats.searching = false
+        return
+    end
+    local ok, st, pwR, pwP, poR, poS, ppR, ppP, prwR, prwP, prpR, prpP = pcall(SC2Native_PollAllLobbiesQuery)
+    if not ok then
+        PublicLobbyStats.nativeQueryActive = false
+        PublicLobbyStats.searching = false
+        return
+    end
+    if st == 1 then return end -- still pending
+    PublicLobbyStats.nativeQueryActive = false
+    PublicLobbyStats.searching = false
+    local wantNotify = PublicLobbyStats.nativeQueryNotify
+    PublicLobbyStats.nativeQueryNotify = false
+    if st ~= 2 then
+        if wantNotify and PublicLobbyStats.hasData then
+            local r = PublicLobbyStats.roomCount or 0
+            local p = PublicLobbyStats.pubWaitPlayers or 0
+            local o = PublicLobbyStats.openRooms or 0
+            if r > 0 then
+                Ctx.Notify(Ctx.T("공개 방 %d개 · 총 %d명 참여 중 (입장 가능 %d개)", r, p, o), 0)
+            else
+                Ctx.Notify(Ctx.T("현재 열린 공개 방 없음 (0명)"), 0)
+            end
+        end
+        return
+    end
+
+    pwR  = tonumber(pwR)  or 0
+    pwP  = tonumber(pwP)  or 0
+    poR  = tonumber(poR)  or 0
+    poS  = tonumber(poS)  or 0
+    ppR  = tonumber(ppR)  or 0
+    ppP  = tonumber(ppP)  or 0
+    prwR = tonumber(prwR) or 0
+    prwP = tonumber(prwP) or 0
+    prpR = tonumber(prpR) or 0
+    prpP = tonumber(prpP) or 0
+
+    local privR = prwR + prpR
+    local privP = prwP + prpP
+    local playR = ppR + prpR
+    local playP = ppP + prpP
+    local totR  = pwR + ppR + privR
+    local totP  = pwP + ppP + privP
+
+    PublicLobbyStats.searching       = false
+    PublicLobbyStats.hasData         = true
+    PublicLobbyStats.isAllModes      = true
+    PublicLobbyStats.roomCount       = pwR
+    PublicLobbyStats.openRooms       = poR
+    PublicLobbyStats.openSlots       = poS
+    PublicLobbyStats.fullRooms       = math.max(0, pwR - poR)
+    PublicLobbyStats.pubWaitRooms    = pwR
+    PublicLobbyStats.pubWaitPlayers  = pwP
+    PublicLobbyStats.pubPlayRooms    = ppR
+    PublicLobbyStats.pubPlayPlayers  = ppP
+    PublicLobbyStats.privWaitRooms   = prwR
+    PublicLobbyStats.privWaitPlayers = prwP
+    PublicLobbyStats.privPlayRooms   = prpR
+    PublicLobbyStats.privPlayPlayers = prpP
+    PublicLobbyStats.playingRooms    = playR
+    PublicLobbyStats.playingPlayers  = playP
+    PublicLobbyStats.privateRooms    = privR
+    PublicLobbyStats.privatePlayers  = privP
+    PublicLobbyStats.totalRooms      = totR
+    PublicLobbyStats.totalPlayers    = totP
+    PublicLobbyStats.updatedAt       = now
+
+    Ctx.Log("MultiExpand: All EOS lobbies -> total=%d rooms/%d players (pubWait=%d/%d, pubPlay=%d/%d, priv=%d/%d)",
+        totR, totP, pwR, pwP, ppR, ppP, privR, privP)
+    if wantNotify then
+        if totR > 0 then
+            Ctx.Notify(Ctx.T("전체 멀티 %d방 · %d명 (공개대기 %d방·%d명 | 플레이중 %d방·%d명 | 비공개 %d방·%d명)",
+                totR, totP, pwR, pwP, ppR, ppP, privR, privP), 0)
+        else
+            Ctx.Notify(Ctx.T("현재 열린 멀티 방 없음 (0명)"), 0)
+        end
+    end
+end
+
+function PublicLobbyStats.ApplyCounts(rooms, players, maxSlots, openR, openS, fullR, notify)
+    local hasNativeAll = (type(SC2Native_StartAllLobbiesQuery) == "function") and (M.GetNativeVersion() >= 113)
+    PublicLobbyStats.searching     = false
+    PublicLobbyStats.hasData       = true
+    PublicLobbyStats.roomCount     = rooms
+    PublicLobbyStats.openRooms     = openR
+    PublicLobbyStats.openSlots     = openS
+    PublicLobbyStats.fullRooms     = fullR
+    PublicLobbyStats.pubWaitRooms  = rooms
+    PublicLobbyStats.pubWaitPlayers = players
+    if not PublicLobbyStats.isAllModes then
+        PublicLobbyStats.totalRooms    = rooms
+        PublicLobbyStats.totalPlayers  = players
+        PublicLobbyStats.totalMaxSlots = maxSlots
+    end
+    PublicLobbyStats.updatedAt     = os.clock()
+    Ctx.Log("MultiExpand: Public EOS lobby scan -> rooms=%d, players=%d/%d (open=%d, full=%d)",
+        rooms, players, maxSlots, openR, fullR)
+
+    if hasNativeAll then
+        local nowA = os.clock()
+        local freshAll = PublicLobbyStats.isAllModes and ((nowA - (PublicLobbyStats.lastNativeQueryAt or 0)) < 20.0)
+        if freshAll then
+            if notify then
+                if (PublicLobbyStats.totalRooms or 0) > 0 then
+                    Ctx.Notify(Ctx.T("전체 멀티 %d방 · %d명 (공개대기 %d방·%d명 | 플레이중 %d방·%d명 | 비공개 %d방·%d명)",
+                        PublicLobbyStats.totalRooms, PublicLobbyStats.totalPlayers,
+                        PublicLobbyStats.pubWaitRooms, PublicLobbyStats.pubWaitPlayers,
+                        PublicLobbyStats.playingRooms, PublicLobbyStats.playingPlayers,
+                        PublicLobbyStats.privateRooms, PublicLobbyStats.privatePlayers), 0)
+                else
+                    Ctx.Notify(Ctx.T("현재 열린 멀티 방 없음 (0명)"), 0)
+                end
+            end
+        else
+            -- Wait 1800ms after vanilla search finishes (aborts if user clicks Refresh/Password meanwhile) so EOS CurrentSessionSearch never collides!
+            local reqAt = nowA
+            DelayOnGameThread(1800, function()
+                if (PublicLobbyStats.searchingSince or 0) > reqAt then return end
+                if PublicLobbyStats.searchKind == "password" then return end
+                local ok = PublicLobbyStats.StartNativeAllQuery(notify)
+                if (not ok) and notify then
+                    if rooms > 0 then
+                        Ctx.Notify(Ctx.T("공개 방 %d개 · 총 %d명 참여 중 (입장 가능 %d개)", rooms, players, openR), 0)
+                    else
+                        Ctx.Notify(Ctx.T("현재 열린 공개 방 없음 (0명)"), 0)
+                    end
+                end
+            end)
+        end
+    elseif notify then
+        if rooms > 0 then
+            Ctx.Notify(Ctx.T("공개 방 %d개 · 총 %d명 참여 중 (입장 가능 %d개)", rooms, players, openR), 0)
+        else
+            Ctx.Notify(Ctx.T("현재 열린 공개 방 없음 (0명)"), 0)
+        end
+    end
+end
+
+function PublicLobbyStats.ScanScrollBoxRows(sb, notify)
+    if not Ctx.SafeIsValid(sb) then return false end
+    local rooms, players, maxSlots, openR, openS, fullR = 0, 0, 0, 0, 0, 0
+    local ok = pcall(function()
+        local cnt = sb.GetChildrenCount and (tonumber(sb:GetChildrenCount()) or 0) or 0
+        for i = 0, cnt - 1 do
+            local child = sb:GetChildAt(i)
+            if Ctx.SafeIsValid(child) and Ctx.SafeIsValid(child.TextBlock_RoomPopuration) then
+                local popTxt = ToLuaStr(child.TextBlock_RoomPopuration:GetText())
+                local nStr, mStr = popTxt:match("(%d+)%s*/%s*(%d+)")
+                if nStr and mStr then
+                    local n = math.max(0, tonumber(nStr) or 0)
+                    local m = math.max(n, tonumber(mStr) or 4)
+                    rooms = rooms + 1
+                    players = players + n
+                    maxSlots = maxSlots + m
+                    if n < m then
+                        openR = openR + 1
+                        openS = openS + (m - n)
+                    else
+                        fullR = fullR + 1
+                    end
+                end
+            end
+        end
+    end)
+    if not ok then return false end
+    PublicLobbyStats.ApplyCounts(rooms, players, maxSlots, openR, openS, fullR, notify)
+    return true
+end
+
+function PublicLobbyStats.OnLobbiesFound(selfWidget, bSuccessP, LobbiesP)
+    local bOk = false
+    pcall(function() bOk = (bSuccessP and bSuccessP:get() == true) end)
+    if PublicLobbyStats.searchKind == "password" then
+        return
+    end
+    if not bOk then
+        PublicLobbyStats.searching = false
+        return
+    end
+    local rooms, players, maxSlots, openR, openS, fullR = 0, 0, 0, 0, 0, 0
+    local pwLeaked = 0
+    local parsedStruct = false
+    pcall(function()
+        local arr = LobbiesP and LobbiesP:get() or nil
+        if not arr then return end
+        local function visit(elem)
+            if not elem then return end
+            local info = elem
+            pcall(function()
+                if type(elem) == "userdata" and elem.get then info = elem:get() end
+            end)
+            if not info then return end
+            local hasPw = false
+            local n, m = nil, nil
+            pcall(function()
+                hasPw = (info.bHasPassword == true)
+                n = tonumber(info.NumPlayers)
+                m = tonumber(info.MaxPlayers)
+            end)
+            if n ~= nil then
+                parsedStruct = true
+                if hasPw then
+                    pwLeaked = pwLeaked + 1
+                else
+                    n = math.max(0, n)
+                    m = math.max(n, m or 4)
+                    rooms = rooms + 1
+                    players = players + n
+                    maxSlots = maxSlots + m
+                    if n < m then
+                        openR = openR + 1
+                        openS = openS + (m - n)
+                    else
+                        fullR = fullR + 1
+                    end
+                end
+            end
+        end
+        if type(arr) == "table" then
+            for _, v in ipairs(arr) do visit(v) end
+        elseif arr.ForEach then
+            arr:ForEach(function(_, elem) visit(elem) end)
+        end
+    end)
+
+    -- Detect EOS CurrentSessionSearch collision (unfiltered All-Lobbies query spilled Playing/Private rooms into public list!)
+    -- Automatically re-runs a clean vanilla OnClick_Refresh once All-Lobbies drains so leaked rooms vanish immediately.
+    local now = os.clock()
+    local wasCollided = (pwLeaked > 0) or (now < (PublicLobbyStats.collisionGuardUntil or 0))
+    if wasCollided and ((now - (PublicLobbyStats.lastCollisionRetryAt or 0)) >= 4.0) then
+        PublicLobbyStats.lastCollisionRetryAt = now
+        PublicLobbyStats.collisionGuardUntil = 0
+        PublicLobbyStats.userSearchCooldownUntil = now + 4.5
+        Ctx.Log("MultiExpand: Caught unfiltered EOS lobby spill in public list (pwLeaked=%d, total=%d) -> auto-refreshing clean list!",
+            pwLeaked, rooms + pwLeaked)
+        local wRef = selfWidget
+        local function tryCleanRefresh(attempt)
+            if PublicLobbyStats.searchKind == "password" then return end
+            if PublicLobbyStats.nativeQueryActive and attempt < 5 then
+                DelayOnGameThread(500, function() tryCleanRefresh(attempt + 1) end)
+                return
+            end
+            if Ctx.SafeIsValid(wRef) and wRef.OnClick_Refresh then
+                pcall(function() wRef:OnClick_Refresh() end)
+            else
+                local lw = FindFirstOf("SC2LobbyWidget")
+                if Ctx.SafeIsValid(lw) and lw.OnClick_Refresh then
+                    pcall(function() lw:OnClick_Refresh() end)
+                end
+            end
+        end
+        DelayOnGameThread(750, function() tryCleanRefresh(0) end)
+        return
+    end
+    PublicLobbyStats.collisionGuardUntil = 0
+
+    if parsedStruct then
+        PublicLobbyStats.ApplyCounts(rooms, players, maxSlots, openR, openS, fullR, true)
+    else
+        -- Empty result OR struct-array fallback: read populated ScrollBox_FindRoom_List children after UMG builds rows
+        DelayOnGameThread(180, function()
+            local sb = select(1, PublicLobbyStats.FindPublicRoomScrollBox())
+            if Ctx.SafeIsValid(sb) then
+                PublicLobbyStats.ScanScrollBoxRows(sb, true)
+            else
+                PublicLobbyStats.ApplyCounts(0, 0, 0, 0, 0, 0, true)
+            end
+        end)
+    end
+end
+
+function M.RequestAllLobbiesRefresh()
+    return PublicLobbyStats.StartNativeAllQuery(true)
+end
+
+function M.GetPublicLobbySummary()
+    local sb, thVis, isListVis = PublicLobbyStats.FindPublicRoomScrollBox()
+    local now = os.clock()
+    if PublicLobbyStats.searching and PublicLobbyStats.searchingSince > 0 and (now - PublicLobbyStats.searchingSince) >= 7.0 and (not thVis) then
+        PublicLobbyStats.searching = false
+    end
+    if isListVis and (not thVis) then
+        if (not PublicLobbyStats.hasData) and Ctx.SafeIsValid(sb) then
+            PublicLobbyStats.ScanScrollBoxRows(sb, false)
+        elseif (not PublicLobbyStats.isAllModes) and (not PublicLobbyStats.nativeQueryActive)
+            and (now >= (PublicLobbyStats.userSearchCooldownUntil or 0))
+            and (now - (PublicLobbyStats.lastNativeQueryAt or 0)) >= 20.0 then
+            PublicLobbyStats.StartNativeAllQuery(false)
+        end
+    end
+    local ageSec = PublicLobbyStats.hasData and math.max(0, now - (PublicLobbyStats.updatedAt or now)) or -1
+    return {
+        hasData             = PublicLobbyStats.hasData == true,
+        isAllModes          = PublicLobbyStats.isAllModes == true,
+        searching           = (PublicLobbyStats.searching == true) or (thVis == true) or (PublicLobbyStats.nativeQueryActive == true),
+        nativeQueryActive   = PublicLobbyStats.nativeQueryActive == true,
+        isPublicListVisible = isListVis == true,
+        roomCount           = PublicLobbyStats.roomCount or 0,
+        totalRooms          = PublicLobbyStats.totalRooms or 0,
+        totalPlayers        = PublicLobbyStats.totalPlayers or 0,
+        totalMaxSlots       = PublicLobbyStats.totalMaxSlots or 0,
+        openRooms           = PublicLobbyStats.openRooms or 0,
+        openSlots           = PublicLobbyStats.openSlots or 0,
+        fullRooms           = PublicLobbyStats.fullRooms or 0,
+        pubWaitRooms        = PublicLobbyStats.pubWaitRooms or 0,
+        pubWaitPlayers      = PublicLobbyStats.pubWaitPlayers or 0,
+        pubPlayRooms        = PublicLobbyStats.pubPlayRooms or 0,
+        pubPlayPlayers      = PublicLobbyStats.pubPlayPlayers or 0,
+        privWaitRooms       = PublicLobbyStats.privWaitRooms or 0,
+        privWaitPlayers     = PublicLobbyStats.privWaitPlayers or 0,
+        privPlayRooms       = PublicLobbyStats.privPlayRooms or 0,
+        privPlayPlayers     = PublicLobbyStats.privPlayPlayers or 0,
+        playingRooms        = PublicLobbyStats.playingRooms or 0,
+        playingPlayers      = PublicLobbyStats.playingPlayers or 0,
+        privateRooms        = PublicLobbyStats.privateRooms or 0,
+        privatePlayers      = PublicLobbyStats.privatePlayers or 0,
+        updatedAt           = PublicLobbyStats.updatedAt or 0,
+        ageSec              = ageSec,
     }
 end
 
@@ -6327,8 +8128,11 @@ function M.GetDebugSnapshot()
         isHost = st.isHost,
         isWaiting = st.bWaiting,
         lateJoinLocked = LateJoinLocked == true,
+        lobbyFullClosed = VerCompat.lobbyFullClosed == true,
         lateJoinSpawnMode = LJ.GetSpawnMode(),
         lateJoinSpawnModeLabel = LJ.GetSpawnModeLabel(),
+        allowVersionMismatch = M.IsVersionMismatchAllowed(),
+        versionMismatchCount = VerCompat.totalCount or 0,
         blacklistCount = banCnt,
         blacklistNames = banNames,
         roomTitle = LastPublishedRoomTitle or (SavedHostLobbyArgs and SavedHostLobbyArgs.roomName) or "-",
@@ -6436,7 +8240,7 @@ function M.HostGatherAndUnstuckAll()
     Ctx.Log("MultiExpand: F5 HostGatherAndUnstuckAll moved=%d", moved)
 end
 
-function M.HostForceResyncVoidGuests()
+function M.HostForceResyncVoidGuests(targetPc)
     local gi = Ctx.GetGameInstance()
     if not Ctx.IsRoomHost() or not Ctx.SafeIsValid(gi) then
         Ctx.Notify(Ctx.T("호스트만 게스트 맵 강제 재동기화(F4)를 사용할 수 있습니다."), 0)
@@ -6447,13 +8251,29 @@ function M.HostForceResyncVoidGuests()
         Ctx.Notify(Ctx.T("거점 또는 스테이지 안에서만 F4 재동기화를 사용할 수 있습니다."), 0)
         return
     end
-    local _, remotes = GetAllControllers()
-    if #remotes == 0 then
-        Ctx.Notify(Ctx.T("재동기화할 원격 게스트가 없습니다."), 0)
-        return
+    local isSingleTarget = (targetPc ~= nil)
+    local targets = {}
+    if isSingleTarget then
+        local isLoc = false
+        if Ctx.SafeIsValid(targetPc) then
+            pcall(function() isLoc = targetPc:IsLocalController() == true end)
+        end
+        if (not IsRemoteControllerAlive(targetPc)) or isLoc then
+            Ctx.Notify(Ctx.T("선택한 게스트가 이미 퇴장했거나 유효하지 않습니다."), 0)
+            return
+        end
+        targets[1] = targetPc
+    else
+        local _, remotes = GetAllControllers()
+        if #remotes == 0 then
+            Ctx.Notify(Ctx.T("재동기화할 원격 게스트가 없습니다."), 0)
+            return
+        end
+        targets = remotes
     end
+
     LastForceResyncTime = os.clock()
-    -- Base resync (if a late-joiner got stuck in Base/Lobby)
+    -- Base resync (if a guest got stuck in Base/Lobby)
     if not ActiveStageSync then
         if not IsStageSublevelStillLoaded() then
             BaseTransitionUntil = 0
@@ -6462,7 +8282,7 @@ function M.HostForceResyncVoidGuests()
         ResetAfterAreaAndStageState(gi, false)
         OptimizeMultiplayerNetBandwidth(true)
         local sent = 0
-        for _, pc in ipairs(remotes) do
+        for _, pc in ipairs(targets) do
             if SendBaseLoadSyncToGuest(pc, curLvl) then
                 EnsureRemoteGuestHasPawn(pc)
                 FixBasePlayerOverlap(pc)
@@ -6475,29 +8295,59 @@ function M.HostForceResyncVoidGuests()
                 CleanupStrayCountdownAndGoalState(true, true)
             end
         end)
-        Ctx.Notify(Ctx.T("거점(로비) 맵·타이머·조작 강제 재동기화 전송 (%d명)", sent), 0)
+        if isSingleTarget then
+            Ctx.Notify(Ctx.T("거점(로비) 맵 리프레시 전송: %s", GetPCName(targetPc)), 0)
+        else
+            Ctx.Notify(Ctx.T("거점(로비) 맵·타이머·조작 강제 재동기화 전송 (%d명)", sent), 0)
+        end
         return
     end
+
     EnsureStageSyncMetadata()
     local safeAnchor, _, startLoc = GetSafeStageAnchor()
     local floorZ = (safeAnchor and safeAnchor.Z) or (startLoc and startLoc.Z)
     local resent = 0
     local now = os.clock()
+
+    local function resyncOneGuest(pc, forceNoWarp)
+        local addr = pc:GetAddress()
+        if Ctx.StageGimmick and Ctx.StageGimmick.ResetGuestSyncForResync then
+            pcall(Ctx.StageGimmick.ResetGuestSyncForResync, pc)
+        end
+        if SendLateJoinLoadLevelStream(pc, ActiveStageSync) then
+            local pLoc = GetActorLoc(GetPCPawn(pc))
+            local isVoid = floorZ and pLoc and (pLoc.Z < floorZ - 350.0)
+            LateJoinTracked[addr] = {
+                pc = pc, joinTime = now, sentLoad = true, sentTime = now,
+                doorSynced = false, warpCount = 0, lastRescue = 0,
+                noWarp = forceNoWarp and (not isVoid) or false,
+                isResync = true, releasedGate = false,
+            }
+            if isVoid and (not LJ.IsSpectatorPc(pc)) then
+                WarpRemoteToSafeTarget(pc, false)
+            end
+            return true
+        end
+        return false
+    end
+
+    if isSingleTarget then
+        if resyncOneGuest(targetPc, true) then
+            Ctx.Notify(Ctx.T("게스트 맵 리프레시 전송 완료: %s", GetPCName(targetPc)), 0)
+            Ctx.Log("MultiExpand: Targeted map refresh sent to '%s'", GetPCName(targetPc))
+        end
+        return
+    end
+
     -- Pass 1: resync void or active late-tracked guests first (skip Snails / Spectators!)
-    for _, pc in ipairs(remotes) do
+    for _, pc in ipairs(targets) do
         local addr = pc:GetAddress()
         if not LJ.IsSpectatorPc(pc) then
             local pLoc = GetActorLoc(GetPCPawn(pc))
             local isVoid = floorZ and pLoc and (pLoc.Z < floorZ - 350.0)
             local isLate = LateJoinTracked[addr] ~= nil
             if isVoid or isLate then
-                if SendLateJoinLoadLevelStream(pc, ActiveStageSync) then
-                    LateJoinTracked[addr] = {
-                        pc = pc, joinTime = now, sentLoad = true, sentTime = now,
-                        doorSynced = false, warpCount = 0, lastRescue = 0,
-                        isResync = true, releasedGate = false,
-                    }
-                    WarpRemoteToSafeTarget(pc, false)
+                if resyncOneGuest(pc, false) then
                     resent = resent + 1
                 end
             end
@@ -6505,14 +8355,8 @@ function M.HostForceResyncVoidGuests()
     end
     -- Pass 2: if nobody was in void/late-tracked (e.g. host pressed F4 because guests have a different Custom map), resync ALL remote guests!
     if resent == 0 then
-        for _, pc in ipairs(remotes) do
-            if SendLateJoinLoadLevelStream(pc, ActiveStageSync) then
-                local addr = pc:GetAddress()
-                LateJoinTracked[addr] = {
-                    pc = pc, joinTime = now, sentLoad = true, sentTime = now,
-                    doorSynced = false, warpCount = 0, lastRescue = 0,
-                    noWarp = true, isResync = true, releasedGate = false,
-                }
+        for _, pc in ipairs(targets) do
+            if resyncOneGuest(pc, true) then
                 resent = resent + 1
             end
         end
@@ -6764,12 +8608,14 @@ end
 -- =============================================================================
 function M.RegisterHooks()
     if not Ctx then return end
-    -- Incoming foreign-language free-text chat Korean auto-translator (Host & Guests!)
+    -- Incoming foreign-language free-text chat Korean auto-translator (Host & Guests!) + Mizuchi client FX dedup
     Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2PlayerController:ClientSC2Call",
         function(self, TargetP, FunctionNameP, ObjectArgsP, TextArgsP)
             pcall(ChatTr.OnSC2CallIntercept, "Client", self, FunctionNameP, ObjectArgsP, TextArgsP)
+            pcall(MizuchiFix.OnClientSC2Call, FunctionNameP, ObjectArgsP)
         end
     )
+    MizuchiFix.RegisterHooks()
     Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2PlayerController:ServerSC2Call",
         function(self, TargetP, FunctionNameP, ObjectArgsP, TextArgsP)
             pcall(ChatTr.OnSC2CallIntercept, "Server", self, FunctionNameP, ObjectArgsP, TextArgsP)
@@ -6835,10 +8681,54 @@ function M.RegisterHooks()
             end)
         end
     )
-    -- Translate foreign room titles immediately whenever EOS room search finishes!
+    -- Track Public vs Password lobby searches and guard against All-Lobbies EOS CurrentSessionSearch collision!
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2LobbyWidget:OnClick_OpenFind",
+        function()
+            local now = os.clock()
+            PublicLobbyStats.searchKind = "public"
+            PublicLobbyStats.searching = true
+            PublicLobbyStats.searchingSince = now
+            PublicLobbyStats.userSearchCooldownUntil = now + 3.0
+            if PublicLobbyStats.nativeQueryActive then
+                PublicLobbyStats.collisionGuardUntil = now + 6.5
+            end
+        end
+    )
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2LobbyWidget:OnClick_Refresh",
+        function()
+            local now = os.clock()
+            PublicLobbyStats.userSearchCooldownUntil = now + 3.0
+            if PublicLobbyStats.nativeQueryActive then
+                PublicLobbyStats.collisionGuardUntil = now + 6.5
+            end
+            if PublicLobbyStats.searchKind ~= "password" then
+                PublicLobbyStats.searching = true
+                PublicLobbyStats.searchingSince = now
+            end
+        end
+    )
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2LobbyWidget:OnClick_OpenFindByPassword",
+        function()
+            local now = os.clock()
+            PublicLobbyStats.searchKind = "password"
+            PublicLobbyStats.searching = false
+            PublicLobbyStats.userSearchCooldownUntil = now + 3.0
+        end
+    )
+    Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2LobbyWidget:OnClick_SearchPassword",
+        function()
+            local now = os.clock()
+            PublicLobbyStats.searchKind = "password"
+            PublicLobbyStats.userSearchCooldownUntil = now + 3.0
+        end
+    )
+    -- Translate foreign room titles & aggregate total public rooms / players whenever EOS room search finishes!
     Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2LobbyWidget:HandleLobbiesFound",
         function() end,
-        function()
+        function(self, bSuccessP, LobbiesP)
+            local wObj = nil
+            pcall(function() wObj = self and self:get() or nil end)
+            pcall(PublicLobbyStats.OnLobbiesFound, wObj, bSuccessP, LobbiesP)
             DelayOnGameThread(120, function()
                 pcall(ChatTr.ScanAndTranslateRoomList, os.clock(), true)
             end)
@@ -6888,6 +8778,7 @@ function M.RegisterHooks()
     Ctx.RegisterHookOnce("/Script/Engine.GameInstance:ReceiveShutdown",
         function()
             pcall(function()
+                M.ApplyAllowVersionMismatch(false)
                 local sub = GetSessionSub()
                 if Ctx.SafeIsValid(sub) then
                     CloseHostLobbyImmediately(sub, "GameInstance:ReceiveShutdown")
@@ -6898,6 +8789,7 @@ function M.RegisterHooks()
     Ctx.RegisterHookOnce("/Script/Engine.KismetSystemLibrary:QuitGame",
         function()
             pcall(function()
+                M.ApplyAllowVersionMismatch(false)
                 local sub = GetSessionSub()
                 if Ctx.SafeIsValid(sub) then
                     CloseHostLobbyImmediately(sub, "KismetSystemLibrary:QuitGame")
@@ -6908,6 +8800,13 @@ function M.RegisterHooks()
 
     Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2SessionSubsystem:SC2_HostLobby",
         function(self, RoomNameP, bUsePasswordP, PasswordP, bAllowCheatCaltaP, StoryModeP, bVoiceChatP)
+            pcall(function()
+                local liveSub = self and self:get() or nil
+                if Ctx.SafeIsValid(liveSub) then
+                    CtrlCache.sessionSub = liveSub
+                    CtrlCache.nonCdo[liveSub:GetAddress()] = true
+                end
+            end)
             if InternalReopenCall then return end
             LastHostCreateTime = os.clock()
             M.ApplyMaxLobbyPlayers(M.GetConfiguredMaxLobbyPlayers())
@@ -7219,6 +9118,7 @@ function M.RegisterHooks()
     -- Track active non-Loading Story / Result wait barriers (Widget_GoalResult_C.SC2_ResultGo, cutscenes, etc.)
     local function RecordHostStoryWait(TargetP, EventNameP)
         if not Ctx.IsRoomHost() then return end
+
         pcall(function()
             local tgt = TargetP and TargetP:get() or nil
             local evStr = ToLuaStr(EventNameP)
@@ -7306,6 +9206,7 @@ function M.RegisterHooks()
         function() end,
         function(self, KeyP)
             if not Ctx.IsRoomHost() then return end
+
             local pc = nil
             pcall(function() if self then pc = self:get() end end)
             if not IsActorAlive(pc) then return end
@@ -7385,6 +9286,7 @@ function M.RegisterHooks()
         function(self, WorldCtxP, StartActorP)
             if Ctx.Config.multiExpandMode ~= 1 then return end
             if not Ctx.IsRoomHost() then return end
+
             if (not ActiveStageSync) and (not IsStageSublevelStillLoaded()) then
                 -- Base finished streaming in and placed players cleanly -> end BaseTransitionUntil grace early & ensure countdown is dead!
                 BaseTransitionUntil = 0
@@ -7484,6 +9386,7 @@ function M.RegisterHooks()
     end)
     Ctx.RegisterHookOnce("/Game/Resouce/GameState_ShadowCorridor2.GameState_ShadowCorridor2_C:AddMagatama", function(selfP, ResetP, DebugGetAllP)
         if not Ctx.IsRoomHost() then return end
+
         local isReset = false
         pcall(function() isReset = (ResetP:get() == true) end)
         if isReset then
@@ -7502,7 +9405,45 @@ function M.RegisterHooks()
     end)
     Ctx.RegisterHookOnce("/Game/Resouce/GameState_ShadowCorridor2.GameState_ShadowCorridor2_C:StartLevel", function()
         InvUI.ResetStageTracking()
+        MizuchiFix.Reset()
         if Ctx.IsRoomHost() then LJ.ResetMagState() end
+    end)
+    -- Relay Magatama Challenge Time-Up / Quit from Host to all Vanilla Guests so everyone enters Result together!
+    Ctx.RegisterHookOnce("/Game/Resouce/GameState_ShadowCorridor2.GameState_ShadowCorridor2_C:MagatamaCharengeGameOver", function(selfP)
+        if not Ctx.IsRoomHost() or not ActiveStageSync then return end
+        local gi = Ctx.GetGameInstance()
+        if not Ctx.SafeIsValid(gi) or (tonumber(gi.CurrentGameMode) or 0) ~= 1 then return end
+        if LJ.magGameOverRelayedSync == ActiveStageSync then return end
+        LJ.magGameOverRelayedSync = ActiveStageSync
+        local gs = nil
+        pcall(function() gs = selfP:get() end)
+        if not Ctx.SafeIsValid(gs) then gs = Ctx.GetGameState() end
+        if not Ctx.SafeIsValid(gs) then return end
+        local _, remotes = GetAllControllers()
+        for _, pc in ipairs(remotes) do
+            pcall(function()
+                pc:ClientSC2Call(gs, FName("MagatamaCharengeGameOver"), {}, {})
+            end)
+        end
+        Ctx.Log("MultiExpand: Relayed MagatamaCharengeGameOver to %d remote guest(s)", #remotes)
+    end)
+    Ctx.RegisterHookOnce("/Game/Resouce/GameState_ShadowCorridor2.GameState_ShadowCorridor2_C:MagatamaCharengeQuit", function(selfP)
+        if not Ctx.IsRoomHost() or not ActiveStageSync then return end
+        local gi = Ctx.GetGameInstance()
+        if not Ctx.SafeIsValid(gi) or (tonumber(gi.CurrentGameMode) or 0) ~= 1 then return end
+        if LJ.magQuitRelayedSync == ActiveStageSync then return end
+        LJ.magQuitRelayedSync = ActiveStageSync
+        local gs = nil
+        pcall(function() gs = selfP:get() end)
+        if not Ctx.SafeIsValid(gs) then gs = Ctx.GetGameState() end
+        if not Ctx.SafeIsValid(gs) then return end
+        local _, remotes = GetAllControllers()
+        for _, pc in ipairs(remotes) do
+            pcall(function()
+                pc:ClientSC2Call(gs, FName("MagatamaCharengeQuit"), {}, {})
+            end)
+        end
+        Ctx.Log("MultiExpand: Relayed MagatamaCharengeQuit to %d remote guest(s)", #remotes)
     end)
 end
 

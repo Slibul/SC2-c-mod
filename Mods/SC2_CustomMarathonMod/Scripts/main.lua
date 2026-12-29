@@ -12,7 +12,7 @@ local AdminMode = require("admin_mode")
 local StageGimmickMod = require("stage_gimmick")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.0.2"
+local MOD_VERSION = "2.1.0"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -369,6 +369,7 @@ local function DefaultConfig()
         lateJoinWarpMode = 1,  -- 0=Start Room, 1=Warp to Host after map loads
         lateJoinSpawnMode = 0, -- 0=Alive Spawn (default), 1=Snail/Spectator (Boss=Spectator), 2=Snail Only (Boss=Alive)
         lateJoinLobbyMode = 1, -- 0=Manual F3 reopen, 1=Auto reopen EOS lobby in-game for continuous late-join!
+        allowVersionMismatch = 0, -- 0=OFF (safe vanilla version check), 1=ON (allow different-version Guests with warning!)
         maxLobbyPlayers = 4,   -- Exact max player limit (2..64; default 4 vanilla, editable in config.json, Custom Tab 7, and F1 panel!)
         maxLobbyPlayersIdx = 0,-- Legacy fallback (0=4, 1=8, 2=12, 3=16)
         stageGimmickMode = 0,  -- legacy summary index (detailed settings live in customStageGimmick)
@@ -517,6 +518,9 @@ I18n.Init(Config)
         end
         if cfg.lateJoinLobbyMode ~= nil then
             Config.lateJoinLobbyMode = tonumber(cfg.lateJoinLobbyMode) or 0
+        end
+        if cfg.allowVersionMismatch ~= nil then
+            Config.allowVersionMismatch = (tonumber(cfg.allowVersionMismatch) == 1) and 1 or 0
         end
         if cfg.maxLobbyPlayers ~= nil then
             Config.maxLobbyPlayers = ClampMaxLobbyPlayers(cfg.maxLobbyPlayers)
@@ -704,31 +708,80 @@ local function DiffName(d)
     return C.DIFF_NAMES[d] and T(C.DIFF_NAMES[d]) or tostring(d)
 end
 
+local function SafeIsValidImpl(obj)
+    return type(obj.IsValid) == "function" and obj:IsValid() == true
+end
+
 local function SafeIsValid(obj)
     if obj == nil then return false end
-    local ok, res = pcall(function()
-        return type(obj.IsValid) == "function" and obj:IsValid() == true
-    end)
+    local ok, res = pcall(SafeIsValidImpl, obj)
     return ok and res
 end
 
-local function GetGameInstance()
-    local gi = FindFirstOf("GameInstance_ShadowCorridor2_C")
-    if SafeIsValid(gi) then return gi end
+local function IsNotCdoObject(obj)
+    if not SafeIsValid(obj) then return false end
+    local ok, fn = pcall(function() return obj:GetFullName() end)
+    if (not ok) or type(fn) ~= "string" or fn == "" then return false end
+    return not fn:find("Default__", 1, true)
+end
+
+local function FindLiveSingleton(className)
+    local obj = FindFirstOf(className)
+    if IsNotCdoObject(obj) then return obj end
+    local all = FindAllOf(className)
+    if type(all) == "table" then
+        for _, cand in ipairs(all) do
+            if IsNotCdoObject(cand) then return cand end
+        end
+    end
     return nil
 end
 
+local function GetGameInstance()
+    if SafeIsValid(RT.CachedGI) then return RT.CachedGI end
+    local gi = FindLiveSingleton("GameInstance_ShadowCorridor2_C")
+    if SafeIsValid(gi) then
+        RT.CachedGI = gi
+        return gi
+    end
+    return nil
+end
+
+local function IsActorAliveFast(actor)
+    if not SafeIsValid(actor) then return false end
+    local ok, dying = pcall(function() return actor.bActorIsBeingDestroyed == true end)
+    return not (ok and dying)
+end
+
 local function GetGameState()
-    local gs = FindFirstOf("GameState_ShadowCorridor2_C")
-    if SafeIsValid(gs) then return gs end
+    local now = os.clock()
+    if RT.CachedGS and (now - (RT.CachedGSAt or 0)) < 1.5 and IsActorAliveFast(RT.CachedGS) then
+        return RT.CachedGS
+    end
+    local gs = FindLiveSingleton("GameState_ShadowCorridor2_C")
+    if SafeIsValid(gs) then
+        RT.CachedGS = gs
+        RT.CachedGSAt = now
+        return gs
+    end
+    RT.CachedGS = nil
     return nil
 end
 
 local function GetUIManager()
     local gi = GetGameInstance()
     if gi and SafeIsValid(gi.UIManager) then return gi.UIManager end
-    local ui = FindFirstOf("BP_UIMAnager_C")
-    if SafeIsValid(ui) then return ui end
+    local now = os.clock()
+    if RT.CachedUI and (now - (RT.CachedUIAt or 0)) < 1.5 and IsActorAliveFast(RT.CachedUI) then
+        return RT.CachedUI
+    end
+    local ui = FindLiveSingleton("BP_UIMAnager_C")
+    if SafeIsValid(ui) then
+        RT.CachedUI = ui
+        RT.CachedUIAt = now
+        return ui
+    end
+    RT.CachedUI = nil
     return nil
 end
 
@@ -1924,6 +1977,7 @@ local function BuildOrResolveMarathonWidgets(wcg)
                     else
                         imgBack:SetColorAndOpacity({ R = 0.0, G = 0.0, B = 0.0, A = 0.5 })
                     end
+                    imgBack:SetVisibility(3) -- HitTestInvisible: never block clicks/scrolls
                 end)
                 addCanvasChildTo(canvas, imgBack, 25.0, -345.0, 770.0, 735.0)
             end
@@ -3261,11 +3315,23 @@ local function ForceSwitchLevelSelectToExtra(wls)
         end
         local ui = wls.UIManager
         if not SafeIsValid(ui) then ui = GetUIManager() end
-        local cgBtn = wls.UMG_ButtonBase_CustomGAme
-        if SafeIsValid(ui) and SafeIsValid(cgBtn) then
-            local btns = { cgBtn }
+        local extraBtns = {}
+        for _, nm in ipairs({
+            "UMG_ButtonBase_MagatamaCharenge",
+            "UMG_ButtonBase_CustomGAme",
+            "UMG_ButtonBase_Marason",
+            "UMG_ButtonBase_SecretRoom",
+        }) do
+            local b = wls[nm]
+            if SafeIsValid(b) and SafeIsValid(b:GetParent()) then
+                extraBtns[#extraBtns + 1] = b
+            end
+        end
+        local firstBtn = extraBtns[1] or wls.UMG_ButtonBase_CustomGAme
+        if SafeIsValid(ui) and SafeIsValid(firstBtn) then
+            local btns = (#extraBtns > 0) and extraBtns or { firstBtn }
             local okReset = pcall(function()
-                ui:ResetButtons(cgBtn, btns, -1)
+                ui:ResetButtons(firstBtn, btns, -1)
             end)
             local count = 0
             pcall(function()
@@ -3274,15 +3340,21 @@ local function ForceSwitchLevelSelectToExtra(wls)
             if not okReset or count == 0 then
                 pcall(function()
                     ui.CurrentMenuButtons = btns
-                    ui.DefaultButton = cgBtn
-                    ui.CurrentSelectButton = cgBtn
-                    cgBtn:OnHovered()
+                    ui.DefaultButton = firstBtn
+                    ui.CurrentSelectButton = firstBtn
+                    firstBtn:OnHovered()
                 end)
             end
         end
-        pcall(function() wls:Hover_ExtraDiscription_CustomGame() end)
+        pcall(function()
+            if firstBtn == wls.UMG_ButtonBase_CustomGAme and wls.Hover_ExtraDiscription_CustomGame then
+                wls:Hover_ExtraDiscription_CustomGame()
+            elseif firstBtn == wls.UMG_ButtonBase_MagatamaCharenge and wls.Hover_ExtraDiscription_MagatamaCharenge then
+                wls:Hover_ExtraDiscription_MagatamaCharenge()
+            end
+        end)
         RT.LastWlsExtraIdx = 1
-        Log("ForceSwitchLevelSelectToExtra activated (fallback)")
+        Log("ForceSwitchLevelSelectToExtra activated (fallback, buttons=%d)", #extraBtns)
     end)
     if not ok then
         Log("ERROR in ForceSwitchLevelSelectToExtra: %s", tostring(err))
@@ -3357,7 +3429,13 @@ local function SetupNormalStageGimmickTab(wls)
             pcall(function()
                 local ugSlot = layoutLib:SlotAsCanvasSlot(tabGrid)
                 if SafeIsValid(ugSlot) then
-                    ugSlot:SetOffsets({ Left = 0.0, Top = 0.0, Right = 1220.0, Bottom = 60.0 })
+                    local o = ugSlot:GetOffsets()
+                    ugSlot:SetOffsets({
+                        Left = o.Left,
+                        Top = o.Top,
+                        Right = math.max(tonumber(o.Right) or 1220.0, 1220.0),
+                        Bottom = o.Bottom,
+                    })
                 end
                 if SafeIsValid(wls.Widget_TabIcon) then
                     local rSlot = layoutLib:SlotAsCanvasSlot(wls.Widget_TabIcon)
@@ -3375,8 +3453,11 @@ local function SetupNormalStageGimmickTab(wls)
                 end
             end)
         end
+        pcall(function() tabGrid:SetVisibility(4) end) -- SelfHitTestInvisible: buttons clickable, empty cells pass through
         if SafeIsValid(wls.CanvasPanel_Tab) then
-            wls.CanvasPanel_Tab:SetVisibility(0)
+            -- CRITICAL: ESlateVisibility::SelfHitTestInvisible (4), NEVER Visible (0)!
+            -- Visible (0) makes the full-screen CanvasPanel_Tab overlay absorb all mouse clicks on stage panels below it!
+            wls.CanvasPanel_Tab:SetVisibility(4)
         end
 
         -- Find existing gimmick tab button or append to next free UniformGrid column
@@ -3523,6 +3604,7 @@ local function SetupNormalStageGimmickTab(wls)
             if SafeIsValid(imgBack) then
                 pcall(function()
                     imgBack:SetColorAndOpacity({ R = 0.03, G = 0.03, B = 0.05, A = 0.72 })
+                    imgBack:SetVisibility(3) -- HitTestInvisible: never block clicks/scrolls
                 end)
                 addCanvasChildTo(canvas, imgBack, 25.0, -345.0, 770.0, 735.0)
             end
@@ -3569,11 +3651,55 @@ local function UnlockMultiplayerLevelSelect(wls)
     Log("Widget_LevelSelect:SetupUMG fired (isMulti=%s, isHost=%s)", tostring(isMulti), tostring(isHost))
     if isMulti and (not isHost) then return end
 
-    if isMulti and isHost and not (RT.LastUnlockedWlsAddr == addr and SafeIsValid(wls.Button_Tab_Extra) and SafeIsValid(wls.Button_Tab_Extra:GetParent())) then
+    if isMulti and isHost then
         RT.LastUnlockedWlsAddr = addr
 
         local ok, err = pcall(function()
-            -- Button_Tab_Story is never removed; its parent is UniformGridPanel_0
+            local function ensureVBoxButtons(vbox, propNames)
+                if not SafeIsValid(vbox) then return 0 end
+                local needsReorder = false
+                local validList = {}
+                for _, propName in ipairs(propNames) do
+                    local btn = wls[propName]
+                    if SafeIsValid(btn) then
+                        validList[#validList + 1] = btn
+                        local par = nil
+                        pcall(function() par = btn:GetParent() end)
+                        if not SafeIsValid(par) then
+                            needsReorder = true
+                        end
+                    end
+                end
+                if needsReorder then
+                    for _, btn in ipairs(validList) do
+                        pcall(function() btn:RemoveFromParent() end)
+                    end
+                    for _, btn in ipairs(validList) do
+                        pcall(function() vbox:AddChildToVerticalBox(btn) end)
+                    end
+                end
+                for _, btn in ipairs(validList) do
+                    pcall(function() btn:SetVisibility(0) end)
+                    pcall(function() btn:SetIsEnabled(true) end)
+                end
+                return #validList
+            end
+
+            -- 1) Unlock ALL 10 Story stages (including Ch.6 Boss & Ch.10 Final Boss) regardless of story progression
+            local storyCnt = ensureVBoxButtons(wls.VerticalBox_LevelSelect, {
+                "UMG_ButtonBase_Level1",
+                "UMG_ButtonBase_Level2",
+                "UMG_ButtonBase_Level3",
+                "UMG_ButtonBase_Level4",
+                "UMG_ButtonBase_Level5",
+                "UMG_ButtonBase_Level6",
+                "UMG_ButtonBase_Level7",
+                "UMG_ButtonBase_Level8",
+                "UMG_ButtonBase_Level9",
+                "UMG_ButtonBase_Level10",
+            })
+
+            -- 2) Re-attach Button_Tab_Extra if SC2_IsExtraTabAvailable(false) removed it
             local tabGrid = nil
             if SafeIsValid(wls.Button_Tab_Story) then
                 tabGrid = wls.Button_Tab_Story:GetParent()
@@ -3581,7 +3707,6 @@ local function UnlockMultiplayerLevelSelect(wls)
             local hasDlcTab = SafeIsValid(wls.Button_Tab_DLC) and SafeIsValid(wls.Button_Tab_DLC:GetParent())
             local extraCol = hasDlcTab and 2 or 1
 
-            -- Re-attach Button_Tab_Extra if SC2_IsExtraTabAvailable(false) removed it
             if SafeIsValid(wls.Button_Tab_Extra) then
                 local curParent = wls.Button_Tab_Extra:GetParent()
                 if not SafeIsValid(curParent) and SafeIsValid(tabGrid) then
@@ -3595,29 +3720,65 @@ local function UnlockMultiplayerLevelSelect(wls)
                 pcall(function() wls.Button_Tab_Extra:SetIsEnabled(true) end)
             end
             if SafeIsValid(wls.CanvasPanel_Tab) then
-                wls.CanvasPanel_Tab:SetVisibility(0)
+                -- SelfHitTestInvisible (4): tab buttons stay clickable without eating clicks on stage panels below
+                wls.CanvasPanel_Tab:SetVisibility(4)
             end
             -- Enable Q/E & LB/RB tab cycling into Extra tab
             wls.DisplayExtraStageTab = true
 
-            -- Keep only Custom Game in Multiplayer Extra menu so solo-only modes cannot desync guests
-            if SafeIsValid(wls.UMG_ButtonBase_SecretRoom) then
-                wls.UMG_ButtonBase_SecretRoom:RemoveFromParent()
-            end
-            if SafeIsValid(wls.UMG_ButtonBase_MagatamaCharenge) then
-                wls.UMG_ButtonBase_MagatamaCharenge:RemoveFromParent()
-            end
-            if SafeIsValid(wls.UMG_ButtonBase_Marason) then
-                wls.UMG_ButtonBase_Marason:RemoveFromParent()
-            end
-            if SafeIsValid(wls.UMG_ButtonBase_CustomGAme) then
-                if not SafeIsValid(wls.UMG_ButtonBase_CustomGAme:GetParent()) and SafeIsValid(wls.VerticalBox_ExtraMenu) then
-                    wls.VerticalBox_ExtraMenu:AddChildToVerticalBox(wls.UMG_ButtonBase_CustomGAme)
+            -- 3) Unlock ALL 4 Extra modes: Magatama Challenge, Custom Game, Vanilla Marathon, Secret Room
+            --    (never mutates save-game Extra_* / Clear100% flags; UI-only button restore!)
+            local extraCnt = ensureVBoxButtons(wls.VerticalBox_ExtraMenu, {
+                "UMG_ButtonBase_MagatamaCharenge",
+                "UMG_ButtonBase_CustomGAme",
+                "UMG_ButtonBase_Marason",
+                "UMG_ButtonBase_SecretRoom",
+            })
+
+            -- 4) Unlock ALL 8 Magatama Challenge courses
+            local magCnt = ensureVBoxButtons(wls.VerticalBox_MagatamaCharengeMenu, {
+                "UMG_ButtonBase_Magatama_1",
+                "UMG_ButtonBase_Magatama_2",
+                "UMG_ButtonBase_Magatama_3",
+                "UMG_ButtonBase_Magatama_4",
+                "UMG_ButtonBase_Magatama_5",
+                "UMG_ButtonBase_Magatama_6",
+                "UMG_ButtonBase_Magatama_7",
+                "UMG_ButtonBase_Magatama_8",
+            })
+
+            -- 5) Unlock ALL 4 Vanilla Marathon courses (Easy / Normal / Hard / VeryHard)
+            local marCnt = ensureVBoxButtons(wls.VerticalBox_MarasonMenu, {
+                "UMG_ButtonBase_Marason_Couse1",
+                "UMG_ButtonBase_Marason_Couse2",
+                "UMG_ButtonBase_Marason_Couse3",
+                "UMG_ButtonBase_Marason_Couse4",
+            })
+
+            -- Refresh UIManager button list for Story tab so keyboard/gamepad navigation reaches newly visible stages too
+            local ui = wls.UIManager
+            if not SafeIsValid(ui) then ui = GetUIManager() end
+            local curEx = 0
+            local curLs = 0
+            pcall(function()
+                if SafeIsValid(wls.WidgetSwitcher_Level_Extra) then curEx = tonumber(wls.WidgetSwitcher_Level_Extra:GetActiveWidgetIndex()) or 0 end
+                if SafeIsValid(wls.WidgetSwitcher_LevelSelect) then curLs = tonumber(wls.WidgetSwitcher_LevelSelect:GetActiveWidgetIndex()) or 0 end
+            end)
+            if SafeIsValid(ui) and curEx == 0 and curLs == 0 and SafeIsValid(wls.UMG_ButtonBase_Level1) then
+                local storyBtns = {}
+                for i = 1, 10 do
+                    local b = wls["UMG_ButtonBase_Level" .. tostring(i)]
+                    if SafeIsValid(b) and SafeIsValid(b:GetParent()) then
+                        storyBtns[#storyBtns + 1] = b
+                    end
                 end
-                wls.UMG_ButtonBase_CustomGAme:SetVisibility(0)
+                if #storyBtns > 0 then
+                    pcall(function() ui:ResetButtons(storyBtns[1], storyBtns, -1) end)
+                end
             end
-            Log("Unlocked [Extra -> Custom Game] tab in Multiplayer LevelSelect (tabGrid=%s, col=%d)",
-                tostring(SafeIsValid(tabGrid)), extraCol)
+
+            Log("Unlocked Multiplayer LevelSelect (story=%d/10, extra=%d/4, magatama=%d/8, marathon=%d/4, col=%d)",
+                storyCnt, extraCnt, magCnt, marCnt, extraCol)
         end)
         if not ok then
             Log("ERROR unlocking Multiplayer LevelSelect: %s", tostring(err))

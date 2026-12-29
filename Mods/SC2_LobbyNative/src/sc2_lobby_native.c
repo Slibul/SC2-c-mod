@@ -1,9 +1,11 @@
 /*
- * SC2_LobbyNative v110: Minimal, Patch-Resilient UE4SS C++ Mod Helper for Shadow Corridor 2 (UE 5.8.3)
+ * SC2_LobbyNative v111: Minimal, Patch-Resilient UE4SS C++ Mod Helper for Shadow Corridor 2 (UE 5.8.3)
  *
  * Uses runtime PE .text AOB scanning (zero hardcoded RVAs or fragile stack offsets -> survives Steam patches!)
  * Strictly operates on the Host's OWN EOS Lobby session, local MapSeed/CustomGame sync & local multi-language translation:
- *   - SC2Native_GetVersion()                                    -> int (110 if all AOBs resolved, 108/104/103/102 fallback, else 0)
+ *   - SC2Native_GetVersion()                                    -> int (111 if all AOBs resolved, 110/108/104/103/102 fallback, else 0)
+ *   - SC2Native_SetAllowVersionMismatch(bAllow)                 -> bool (hooks UE5 FNetworkVersion::IsNetworkCompatibleOverride so different-version Guests can join with warning!)
+ *   - SC2Native_PopVersionMismatch()                            -> (pendingCount, localVer, remoteVer, totalCount) (pops recorded version-mismatch handshake events for Host/Guest warning)
  *   - SC2Native_SetMaxLobbyPlayers(maxPlayers)                  -> bool (sets Host's NumPublicConnections 2..64 for new rooms)
  *   - SC2Native_SetLobbyMaxPlayers(subAddr, maxPlayers [,name]) -> bool (live-updates Host's open EOS Lobby NumPublicConnections 2..64 & optional SC2_ROOMNAME!)
  *   - SC2Native_SetDisableHostMigration(bDisable)               -> bool (sets EOS CreateLobby bDisableHostMigration=EOS_TRUE so Host quit/crash destroys lobby immediately)
@@ -72,14 +74,50 @@ typedef void      (*Fn_SetStrSetting)(void* settings, uint64_t keyFName, const U
 typedef uint8_t   (*Fn_UpdateSession)(void* sessions, uint64_t sessionName, void* settings, uint8_t bRefresh);
 typedef void      (*Fn_ReleaseSharedRef)(void* refCtrl);
 typedef void      (*Fn_FMemoryFree)(void* ptr);
+typedef void*     (*Fn_OperatorNew)(size_t size);
 typedef void      (*Fn_DestroyMap)(void* mapPtr);
 typedef void      (*Fn_DestroySessionInternal)(void* sub);
+typedef SharedPtr*(*Fn_GetIdentityInterface)(void* eos, SharedPtr* outPtr);
+typedef SharedPtr*(*Fn_GetUniquePlayerId)(void* identity, SharedPtr* outPtr, int32_t localUserNum);
+typedef void      (*Fn_QuerySetBool)(void* querySettings, uint64_t keyFName, const uint8_t* val, uint8_t cmpOp);
+typedef void      (*Fn_QuerySetStr)(void* querySettings, uint64_t keyFName, const void* valFStr, uint8_t cmpOp);
+typedef void      (*Fn_QuerySetInt)(void* querySettings, uint64_t keyFName, const int32_t* val, uint8_t cmpOp);
+typedef uint8_t   (*Fn_FindSessions)(void* sessions, const void* searchingPlayerNetId, SharedPtr* searchSettingsRef);
+typedef int32_t   (*Fn_SettingsGetInt)(const void* sessionSettings, uint64_t keyFName, int32_t defaultVal);
 
 static int                       g_ScanState = 0; /* 0=not scanned, 1=ok, -1=failed */
 static int                       g_MapSyncReady = 0;
 static int                       g_AntiGhostReady = 0;
 static int                       g_AutoLeaveGuardReady = 0;
 static int                       g_CustomExportFixReady = 0;
+static int                       g_NetCompatReady = 0;
+static int                       g_AllLobbiesReady = 0;
+static Fn_OperatorNew            g_FnOperatorNew = NULL;
+static void*                     g_SearchRefCtrlVtbl = NULL;
+static void*                     g_SearchVtbl = NULL;
+static void*                     g_QuerySettingsVtbl = NULL;
+static Fn_QuerySetBool           g_FnQuerySetBool = NULL;
+static Fn_QuerySetStr            g_FnQuerySetStr = NULL;
+static Fn_QuerySetInt            g_FnQuerySetInt = NULL;
+static Fn_SettingsGetInt         g_FnSettingsGetInt = NULL;
+static uint64_t*                 g_BucketIdFNamePtr = NULL;
+static void*                     g_BucketIdValPtr = NULL;
+static uint64_t*                 g_SC2PublicFNamePtr = NULL;
+static SharedPtr                 g_AllSearch = { NULL, NULL };
+static SharedPtr                 g_AllSearchSess = { NULL, NULL };
+static DWORD                     g_AllSearchStartTick = 0;
+static uint32_t                  g_OffEosCurSearch = 0;       /* FOnlineSessionEOS::CurrentSessionSearch (0x2b8) */
+static uint32_t                  g_OffEosPendingNum = 0;      /* FOnlineSessionEOS::PendingSearchResults.ArrayNum (0x2e0) */
+static void**                    g_NetCompatDelegatePtr = NULL;   /* &FNetworkVersion::IsNetworkCompatibleOverride.DelegateInstance */
+static uint32_t*                 g_NetCompatDelegateSize = NULL;  /* &FNetworkVersion::IsNetworkCompatibleOverride.DelegateSize */
+static void*                     g_OrigNetCompatPtr = NULL;
+static uint32_t                  g_OrigNetCompatSize = 0;
+static int                       g_NetCompatOrigSaved = 0;
+static volatile int32_t          g_AllowVersionMismatch = 0;
+static volatile int32_t          g_VerMismatchPending = 0;
+static volatile int32_t          g_VerMismatchTotal = 0;
+static volatile uint32_t         g_VerMismatchLocal = 0;
+static volatile uint32_t         g_VerMismatchRemote = 0;
 static uint8_t*                  g_MaxPlayersImmAddr = NULL;
 static uint8_t*                  g_HostMigDefaultImmAddr = NULL;
 static uint8_t*                  g_AutoLeaveCmpImmAddr = NULL; /* legacy cmp eax, 1 -> 0x80 */
@@ -89,6 +127,7 @@ static uint8_t*                  g_CustomExportPatch2 = NULL;  /* SC2_BroadcastL
 static uint8_t                   g_CustomExportOrig1[5] = { 0x48, 0x89, 0x54, 0x24, 0x20 };
 static uint8_t                   g_CustomExportOrig2[5] = { 0x48, 0x89, 0x5c, 0x24, 0x20 };
 static uint32_t                  g_OffHadGuestJoin = 0;        /* runtime-discovered SC2SessionSubsystem::bHadGuestJoin offset (0x288 / 0x198) */
+static uint32_t                  g_OffRoomGameStarted = 0;     /* runtime-discovered SC2SessionSubsystem::bRoomGameStarted offset (0x289 / bHadGuestJoin + 1) */
 static uint32_t                  g_OffLeaveMatch = 0;          /* runtime-discovered SC2SessionSubsystem::bLeaveMatch offset (bHadGuestJoin + 2) */
 static uint64_t*                 g_SC2RoomNameFNamePtr = NULL;
 static uint64_t*                 g_SC2StartedFNamePtr = NULL;
@@ -221,6 +260,17 @@ static int ScanSC2Binary(void) {
             g_FnFree             = (Fn_FMemoryFree)        ResolveRel32(hit + 0x9a, 5);
             g_FnDestroyMap1      = (Fn_DestroyMap)         ResolveRel32(hit + 0xa3, 5);
             g_FnDestroyMap2      = (Fn_DestroyMap)         ResolveRel32(hit + 0xbd, 5);
+            /* Scan immediately after UpdateSession cleanup for `mov byte ptr [reg + disp32], 1` (bRoomGameStarted = 0x289) */
+            for (int k = 0xc2; k <= 0xec && (hit + k + 7) < textEnd; ++k) {
+                if (hit[k] == 0xc6 && (hit[k + 1] & 0xf8) == 0x80 && hit[k + 6] == 0x01) {
+                    uint32_t offVal = 0;
+                    memcpy(&offVal, hit + k + 2, 4);
+                    if (offVal >= 0x100 && offVal <= 0x400) {
+                        g_OffRoomGameStarted = offVal;
+                        break;
+                    }
+                }
+            }
             break;
         }
         cur = hit + 1;
@@ -480,6 +530,211 @@ static int ScanSC2Binary(void) {
         cur = hit + 1;
     }
 
+    /* 10. Scan FNetworkVersion::IsNetworkCompatible to locate UE5's official IsNetworkCompatibleOverride delegate:
+     *    +0x00: 48 89 5c 24 08 57 48 83 ec 20  83 3d [rel32] 00  8b da 8b f9 74 3c
+     *    +0x17: 48 8b 0d [rel32]  -> &IsNetworkCompatibleOverride.DelegateInstance
+     *    +0x1e: 48 85 c9 74 30 48 8b 01 ff 50 30 84 c0 74 26
+     *    +0x32: 39 0d [rel32]     -> &IsNetworkCompatibleOverride.DelegateSize (+8 from DelegateInstance)
+     *    +0x4f: 48 ff 60 48 3b fb */
+    cur = textStart;
+    while (cur + 0x64 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 0x64));
+        if (!hit) break;
+        if (hit[1] == 0x89 && hit[2] == 0x5c && hit[3] == 0x24 && hit[4] == 0x08 &&
+            hit[5] == 0x57 && hit[6] == 0x48 && hit[7] == 0x83 && hit[8] == 0xec && hit[9] == 0x20 &&
+            hit[0x0a] == 0x83 && hit[0x0b] == 0x3d && hit[0x10] == 0x00 &&
+            hit[0x11] == 0x8b && hit[0x12] == 0xda && hit[0x13] == 0x8b && hit[0x14] == 0xf9 && hit[0x15] == 0x74 &&
+            hit[0x17] == 0x48 && hit[0x18] == 0x8b && hit[0x19] == 0x0d &&
+            hit[0x1e] == 0x48 && hit[0x1f] == 0x85 && hit[0x20] == 0xc9 && hit[0x21] == 0x74 &&
+            hit[0x23] == 0x48 && hit[0x24] == 0x8b && hit[0x25] == 0x01 &&
+            hit[0x26] == 0xff && hit[0x27] == 0x50 && hit[0x28] == 0x30 &&
+            hit[0x29] == 0x84 && hit[0x2a] == 0xc0 && hit[0x2b] == 0x74 &&
+            hit[0x32] == 0x39 && hit[0x33] == 0x0d &&
+            hit[0x4f] == 0x48 && hit[0x50] == 0xff && hit[0x51] == 0x60 && hit[0x52] == 0x48 &&
+            hit[0x53] == 0x3b && hit[0x54] == 0xfb) {
+            void**    ptrAddr = (void**)ResolveRel32(hit + 0x17, 7);
+            uint32_t* szAddr  = (uint32_t*)ResolveRel32(hit + 0x32, 6);
+            if ((uint8_t*)szAddr == (uint8_t*)ptrAddr + 8) {
+                g_NetCompatDelegatePtr  = ptrAddr;
+                g_NetCompatDelegateSize = szAddr;
+                g_NetCompatReady        = 1;
+                break;
+            }
+        }
+        cur = hit + 1;
+    }
+
+    /* 11a. Scan SC2SessionSubsystem::FindLobbiesInternal for independent read-only All-Lobbies EOS query:
+     *    Anchor: b9 98 00 00 00 (mov ecx, 0x98) -> call operator new -> vtables -> MaxSearchResults=0x32 -> QuerySettings.Set(...) */
+    cur = textStart;
+    while (cur + 0x200 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0xb9, (size_t)(textEnd - cur - 0x200));
+        if (!hit) break;
+        if (hit[1] == 0x98 && hit[2] == 0x00 && hit[3] == 0x00 && hit[4] == 0x00) {
+            /* Locate `e8 [rel32] 48 85 c0 0f 84` within +5..+24 */
+            const uint8_t* callNew = NULL;
+            for (size_t k = 5; k <= 20; ++k) {
+                if (hit[k] == 0xe8 && hit[k + 5] == 0x48 && hit[k + 6] == 0x85 && hit[k + 7] == 0xc0 &&
+                    hit[k + 8] == 0x0f && hit[k + 9] == 0x84) {
+                    callNew = hit + k;
+                    break;
+                }
+            }
+            if (callNew) {
+                const uint8_t* body = callNew + 14;
+                if (body[0] == 0xc7 && body[1] == 0x40 && body[2] == 0x08 && body[3] == 0x01 &&
+                    body[7] == 0x48 && body[8] == 0x8d && body[9] == 0x0d &&
+                    body[14] == 0x48 && body[15] == 0x89 && body[16] == 0x08 &&
+                    body[17] == 0x48 && body[18] == 0x8d && body[19] == 0x0d &&
+                    body[24] == 0xc7 && body[25] == 0x40 && body[26] == 0x0c && body[27] == 0x01) {
+                    void* fnNew       = (void*)ResolveRel32(callNew, 5);
+                    void* vtblRefCtrl = (void*)ResolveRel32(body + 7, 7);
+                    void* vtblSearch  = (void*)ResolveRel32(body + 17, 7);
+                    void* vtblQuery   = NULL;
+                    for (size_t k = 28; k <= 80; ++k) {
+                        if (body[k] == 0x48 && body[k + 1] == 0x8d && body[k + 2] == 0x0d &&
+                            body[k + 7] == 0x48 && body[k + 8] == 0x89 && body[k + 9] == 0x48 && body[k + 10] == 0x30) {
+                            vtblQuery = (void*)ResolveRel32(body + k, 7);
+                            break;
+                        }
+                    }
+                    /* Find `c7 40 1c 32 00 00 00` (MaxSearchResults = 50) within +0x80..+0x160 */
+                    const uint8_t* maxRes = NULL;
+                    for (size_t k = 0x80; k <= 0x160; ++k) {
+                        if (hit[k] == 0xc7 && hit[k + 1] == 0x40 && hit[k + 2] == 0x1c &&
+                            hit[k + 3] == 0x32 && hit[k + 4] == 0x00 && hit[k + 5] == 0x00 && hit[k + 6] == 0x00) {
+                            maxRes = hit + k;
+                            break;
+                        }
+                    }
+                    if (vtblQuery && maxRes) {
+                        /* Verify `LOBBYSEARCH` wide literal right before maxRes */
+                        int isLobbySearch = 0;
+                        for (size_t back = 7; back <= 36; ++back) {
+                            const uint8_t* p = maxRes - back;
+                            if (p[0] == 0x48 && p[1] == 0x8d && p[2] == 0x15) {
+                                const uint16_t* ws = (const uint16_t*)ResolveRel32(p, 7);
+                                if (ws && ws[0] == 'L' && ws[1] == 'O' && ws[2] == 'B' && ws[3] == 'B' &&
+                                    ws[4] == 'Y' && ws[5] == 'S' && ws[6] == 'E' && ws[7] == 'A' &&
+                                    ws[8] == 'R' && ws[9] == 'C' && ws[10] == 'H' && ws[11] == 0) {
+                                    isLobbySearch = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        if (isLobbySearch) {
+                            /* Extract exact QuerySettings.Set calls + BucketId + SC2_STARTED/CLOSED/PUBLIC globals */
+                            const uint8_t* q = maxRes + 7;
+                            const uint8_t* qEnd = maxRes + 0xc0;
+                            void* calls[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+                            int nCalls = 0;
+                            void* bucketVal = NULL;
+                            uint64_t* rdxGlobals[5] = { NULL, NULL, NULL, NULL, NULL };
+                            int nRdx = 0;
+                            while (q + 7 < qEnd && nCalls < 6) {
+                                if (q[0] == 0x4c && q[1] == 0x8d && q[2] == 0x05 && !bucketVal) {
+                                    bucketVal = (void*)ResolveRel32(q, 7);
+                                    q += 7;
+                                    continue;
+                                }
+                                if (q[0] == 0x48 && q[1] == 0x8b && q[2] == 0x15 && nRdx < 5) {
+                                    rdxGlobals[nRdx++] = (uint64_t*)ResolveRel32(q, 7);
+                                    q += 7;
+                                    continue;
+                                }
+                                if (q[0] == 0xe8) {
+                                    calls[nCalls++] = (void*)ResolveRel32(q, 5);
+                                    q += 5;
+                                    continue;
+                                }
+                                q += 1;
+                            }
+                            /* calls[0]=FNameFromWStr, [1]=SetBool, [2]=SetStr, [3]=SetInt(STARTED), [4]=SetInt(CLOSED), [5]=SetInt(PUBLIC) */
+                            if (nCalls >= 5 && calls[3] == calls[4] && bucketVal && nRdx >= 4) {
+                                g_FnOperatorNew     = (Fn_OperatorNew)fnNew;
+                                g_SearchRefCtrlVtbl = vtblRefCtrl;
+                                g_SearchVtbl        = vtblSearch;
+                                g_QuerySettingsVtbl = vtblQuery;
+                                g_FnQuerySetBool    = (Fn_QuerySetBool)calls[1];
+                                g_FnQuerySetStr     = (Fn_QuerySetStr)calls[2];
+                                g_FnQuerySetInt     = (Fn_QuerySetInt)calls[3];
+                                g_BucketIdValPtr    = bucketVal;
+                                g_BucketIdFNamePtr  = rdxGlobals[0];
+                                if (!g_SC2StartedFNamePtr) g_SC2StartedFNamePtr = rdxGlobals[1];
+                                if (!g_SC2ClosedFNamePtr)  g_SC2ClosedFNamePtr  = rdxGlobals[2];
+                                g_SC2PublicFNamePtr = rdxGlobals[3];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = hit + 1;
+    }
+
+    /* 11b. Scan SC2 SettingsGetInt helper (reads Int32/Int64/Double/Bool EOS lobby attributes safely):
+     *    40 53 48 83 ec 20 41 8b d8 e8 [rel32] 4c 8b c8 48 85 c0 75 08 8b c3 48 83 c4 20 5b c3
+     *    0f b6 08 83 e9 01 74 ?? 83 e9 02 74 ?? 83 e9 02 74 ?? 83 f9 04 75 */
+    cur = textStart;
+    while (cur + 0x40 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x40, (size_t)(textEnd - cur - 0x40));
+        if (!hit) break;
+        if (hit[1] == 0x53 && hit[2] == 0x48 && hit[3] == 0x83 && hit[4] == 0xec && hit[5] == 0x20 &&
+            hit[6] == 0x41 && hit[7] == 0x8b && hit[8] == 0xd8 && hit[9] == 0xe8 &&
+            hit[14] == 0x4c && hit[15] == 0x8b && hit[16] == 0xc8 &&
+            hit[17] == 0x48 && hit[18] == 0x85 && hit[19] == 0xc0 && hit[20] == 0x75 && hit[21] == 0x08 &&
+            hit[22] == 0x8b && hit[23] == 0xc3 && hit[24] == 0x48 && hit[25] == 0x83 && hit[26] == 0xc4 &&
+            hit[27] == 0x20 && hit[28] == 0x5b && hit[29] == 0xc3 &&
+            hit[30] == 0x0f && hit[31] == 0xb6 && hit[32] == 0x08 &&
+            hit[33] == 0x83 && hit[34] == 0xe9 && hit[35] == 0x01 && hit[36] == 0x74 &&
+            hit[38] == 0x83 && hit[39] == 0xe9 && hit[40] == 0x02 && hit[41] == 0x74 &&
+            hit[43] == 0x83 && hit[44] == 0xe9 && hit[45] == 0x02 && hit[46] == 0x74 &&
+            hit[48] == 0x83 && hit[49] == 0xf9 && hit[50] == 0x04 && hit[51] == 0x75) {
+            g_FnSettingsGetInt = (Fn_SettingsGetInt)hit;
+            break;
+        }
+        cur = hit + 1;
+    }
+
+    /* 11c. Scan FOnlineSessionEOS::OnFindComplete lambda for CurrentSessionSearch (0x2b8) & PendingSearchResults.Num() (0x2e0):
+     *    48 8b 88 [disp32]  48 85 c9  0f 84 ?? ?? ?? ??  83 3a 00  0f 85 ?? ?? ?? ??  c7 41 18 02 00 00 00
+     *    Followed within +0x80..+0x110 by: 41 8b 87 [pendNumOff]  4d 8d 87 [pendNumOff+4] */
+    cur = textStart + 7;
+    while (cur + 0x130 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 0x130));
+        if (!hit) break;
+        const uint8_t* base = hit - 7;
+        if (hit[1] == 0x85 && hit[2] == 0xc9 && hit[3] == 0x0f && hit[4] == 0x84 &&
+            base[0] == 0x48 && base[1] == 0x8b && base[2] == 0x88 &&
+            base[0x10] == 0x83 && base[0x11] == 0x3a && base[0x12] == 0x00 &&
+            base[0x13] == 0x0f && base[0x14] == 0x85 &&
+            base[0x19] == 0xc7 && base[0x1a] == 0x41 && base[0x1b] == 0x18 &&
+            base[0x1c] == 0x02 && base[0x1d] == 0x00 && base[0x1e] == 0x00 && base[0x1f] == 0x00) {
+            uint32_t offCur = 0;
+            memcpy(&offCur, base + 3, 4);
+            uint32_t offPend = 0;
+            for (size_t k = 0x80; k <= 0x110; ++k) {
+                if (base[k] == 0x41 && base[k + 1] == 0x8b && base[k + 2] == 0x87 &&
+                    base[k + 7] == 0x4d && base[k + 8] == 0x8d && base[k + 9] == 0x87) {
+                    uint32_t d1 = 0, d2 = 0;
+                    memcpy(&d1, base + k + 3, 4);
+                    memcpy(&d2, base + k + 10, 4);
+                    if (d2 == d1 + 4) {
+                        offPend = d1;
+                        break;
+                    }
+                }
+            }
+            if (offCur >= 0x100 && offCur <= 0x600 && offPend >= 0x100 && offPend <= 0x600) {
+                g_OffEosCurSearch  = offCur;
+                g_OffEosPendingNum = offPend;
+                break;
+            }
+        }
+        cur = hit + 1;
+    }
+
     if (g_FnGetMapSeedSub && g_FnFNameWStr && g_FnFindProp && g_FnFree) {
         g_MapSyncReady = 1;
     }
@@ -489,22 +744,31 @@ static int ScanSC2Binary(void) {
     if (g_HadGuestJoinImmAddr || g_AutoLeaveCmpImmAddr) {
         g_AutoLeaveGuardReady = 1;
     }
+    if (g_OffRoomGameStarted == 0 && g_OffHadGuestJoin >= 0x100 && g_OffHadGuestJoin <= 0x400) {
+        g_OffRoomGameStarted = g_OffHadGuestJoin + 1;
+    }
     if (g_CustomExportPatch1 && g_CustomExportPatch2) {
         g_CustomExportFixReady = 1;
+    }
+    if (g_FnOperatorNew && g_SearchRefCtrlVtbl && g_SearchVtbl && g_QuerySettingsVtbl &&
+        g_FnQuerySetBool && g_FnQuerySetStr && g_FnQuerySetInt && g_FnSettingsGetInt &&
+        g_BucketIdFNamePtr && g_BucketIdValPtr && g_SC2PublicFNamePtr &&
+        g_SC2StartedFNamePtr && g_SC2ClosedFNamePtr && g_FnFNameWStr) {
+        g_AllLobbiesReady = 1;
     }
 
     if (g_MaxPlayersImmAddr && g_SC2RoomNameFNamePtr && g_FnSetStr &&
         g_FnGetGI && g_FnGetEOS && g_FnReleaseRef &&
         g_FnFName && g_FnCopySet && g_SC2StartedFNamePtr && g_FnSetInt &&
         g_FnFree && g_FnDestroyMap1 && g_FnDestroyMap2 && g_FnDestroySession) {
-        OutputDebugStringA((g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady)
-            ? "[SC2_LobbyNative] v109 Runtime AOB scan resolved ALL Lobby+MapSync+CustomExportFix+AntiGhost+AutoLeaveGuard+Translator targets OK!\n"
-            : "[SC2_LobbyNative] v109 Lobby AOB OK (partial extras)\n");
+        OutputDebugStringA((g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady)
+            ? "[SC2_LobbyNative] v113 Runtime AOB scan resolved ALL Lobby+MapSync+CustomExportFix+AntiGhost+AutoLeaveGuard+NetCompat+AllLobbies+Translator targets OK!\n"
+            : "[SC2_LobbyNative] v113 Lobby AOB OK (partial extras)\n");
         g_ScanState = 1;
         return 1;
     }
 
-    OutputDebugStringA("[SC2_LobbyNative] v109 Runtime AOB scan failed to resolve one or more targets!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v113 Runtime AOB scan failed to resolve one or more targets!\n");
     g_ScanState = -1;
     return 0;
 }
@@ -624,6 +888,328 @@ static int DoClearHadGuestJoin(uintptr_t subAddr) {
     if (!ScanSC2Binary() || subAddr < 0x10000ULL || g_OffHadGuestJoin == 0) return 0;
     uint8_t* sub = (uint8_t*)subAddr;
     sub[g_OffHadGuestJoin] = 0;
+    return 1;
+}
+
+static int DoSetRoomGameStarted(uintptr_t subAddr, int started) {
+    if (!ScanSC2Binary() || subAddr < 0x10000ULL || g_OffRoomGameStarted == 0) return 0;
+    uint8_t* sub = (uint8_t*)subAddr;
+    sub[g_OffRoomGameStarted] = started ? 1 : 0;
+    return 1;
+}
+
+static void ReleaseAllLobbiesSearch(void) {
+    if (g_AllSearch.refCtrl && g_FnReleaseRef) {
+        void* rc = g_AllSearch.refCtrl;
+        g_AllSearch.ptr = NULL;
+        g_AllSearch.refCtrl = NULL;
+        g_FnReleaseRef(rc);
+    } else {
+        g_AllSearch.ptr = NULL;
+        g_AllSearch.refCtrl = NULL;
+    }
+    if (g_AllSearchSess.refCtrl && g_FnReleaseRef) {
+        void* rcS = g_AllSearchSess.refCtrl;
+        g_AllSearchSess.ptr = NULL;
+        g_AllSearchSess.refCtrl = NULL;
+        g_FnReleaseRef(rcS);
+    } else {
+        g_AllSearchSess.ptr = NULL;
+        g_AllSearchSess.refCtrl = NULL;
+    }
+    g_AllSearchStartTick = 0;
+}
+
+/* Starts an independent read-only EOS FindSessions query for ALL open multiplayer rooms
+ * (Public Waiting + Public Playing + Private Waiting + Private Playing; excludes SC2_CLOSED=1).
+ * NEVER touches SC2SessionSubsystem->SessionSearch or OnFindSessionsCompleteHandle!
+ * Returns: 1=started, 2=already in progress, 0=failed/busy/not logged in. */
+static int DoStartAllLobbiesQuery(uintptr_t subAddr) {
+    if (!ScanSC2Binary() || !g_AllLobbiesReady || subAddr < 0x10000ULL) return 0;
+
+    if (g_AllSearch.ptr) {
+        uint8_t curSt = ((uint8_t*)g_AllSearch.ptr)[0x18];
+        DWORD elapsed = (DWORD)(GetTickCount() - g_AllSearchStartTick);
+        int pendingPop = 0;
+        if (curSt == 2 && g_AllSearchSess.ptr && g_OffEosCurSearch && g_OffEosPendingNum) {
+            uint8_t* sp = (uint8_t*)g_AllSearchSess.ptr;
+            if (*(void**)(sp + g_OffEosCurSearch) == g_AllSearch.ptr &&
+                *(int32_t*)(sp + g_OffEosPendingNum) > 0) {
+                pendingPop = 1;
+            }
+        }
+        if ((curSt == 0 || curSt == 1 || pendingPop) && elapsed < 12000U) {
+            return 2;
+        }
+        ReleaseAllLobbiesSearch();
+    }
+
+    void* gi = g_FnGetGI((void*)subAddr);
+    if (!gi) return 0;
+    void* eos = g_FnGetEOS(gi);
+    if (!eos) return 0;
+
+    void** eosVtbl = *(void***)eos;
+    SharedPtr spSess = { NULL, NULL };
+    ((Fn_GetSessionInterface)(eosVtbl[0x20 / 8]))(eos, &spSess);
+    if (!spSess.ptr) {
+        if (spSess.refCtrl) g_FnReleaseRef(spSess.refCtrl);
+        return 0;
+    }
+
+    /* Do not clobber an active vanilla EOS lobby search! */
+    if (g_OffEosCurSearch && g_OffEosPendingNum) {
+        uint8_t* sp = (uint8_t*)spSess.ptr;
+        uint8_t* activeSearch = *(uint8_t**)(sp + g_OffEosCurSearch);
+        int32_t  pendNum      = *(int32_t*)(sp + g_OffEosPendingNum);
+        if (activeSearch && (activeSearch[0x18] == 1 || pendNum > 0)) {
+            if (spSess.refCtrl) g_FnReleaseRef(spSess.refCtrl);
+            return 0;
+        }
+    }
+
+    SharedPtr spIdent = { NULL, NULL };
+    ((Fn_GetIdentityInterface)(eosVtbl[0x80 / 8]))(eos, &spIdent);
+    if (!spIdent.ptr) {
+        if (spIdent.refCtrl) g_FnReleaseRef(spIdent.refCtrl);
+        if (spSess.refCtrl)  g_FnReleaseRef(spSess.refCtrl);
+        return 0;
+    }
+
+    SharedPtr spUid = { NULL, NULL };
+    void** identVtbl = *(void***)spIdent.ptr;
+    ((Fn_GetUniquePlayerId)(identVtbl[0x110 / 8]))(spIdent.ptr, &spUid, 0);
+    if (!spUid.ptr) {
+        if (spUid.refCtrl)   g_FnReleaseRef(spUid.refCtrl);
+        if (spIdent.refCtrl) g_FnReleaseRef(spIdent.refCtrl);
+        if (spSess.refCtrl)  g_FnReleaseRef(spSess.refCtrl);
+        return 0;
+    }
+
+    uint8_t* blk = (uint8_t*)g_FnOperatorNew(0x98);
+    if (!blk) {
+        if (spUid.refCtrl)   g_FnReleaseRef(spUid.refCtrl);
+        if (spIdent.refCtrl) g_FnReleaseRef(spIdent.refCtrl);
+        if (spSess.refCtrl)  g_FnReleaseRef(spSess.refCtrl);
+        return 0;
+    }
+
+    /* Exact match to FindLobbiesInternal TSharedRef<FOnlineSessionSearch> allocation (0x144d30268..0x144d302e8) */
+    memset(blk, 0, 0x98);
+    *(void**)(blk + 0x00)    = g_SearchRefCtrlVtbl;
+    *(int32_t*)(blk + 0x08)  = 1; /* SharedReferenceCount */
+    *(int32_t*)(blk + 0x0c)  = 1; /* WeakReferenceCount */
+    *(void**)(blk + 0x10)    = g_SearchVtbl;
+    *(int32_t*)(blk + 0x2c)  = 200; /* MaxSearchResults = 200 (EOS max) */
+    *(void**)(blk + 0x30)    = g_QuerySettingsVtbl;
+    *(uint32_t*)(blk + 0x64) = 0x80U;
+    *(uint32_t*)(blk + 0x68) = 0xffffffffU;
+
+    void* qs = (void*)(blk + 0x30);
+    static const uint16_t kLobbySearch[] = { 'L','O','B','B','Y','S','E','A','R','C','H',0 };
+    uint64_t fnLobby = 0;
+    g_FnFNameWStr(&fnLobby, kLobbySearch);
+    uint8_t bTrue = 1;
+    g_FnQuerySetBool(qs, fnLobby, &bTrue, 0);
+    g_FnQuerySetStr(qs, *g_BucketIdFNamePtr, g_BucketIdValPtr, 0);
+    int32_t zero = 0;
+    g_FnQuerySetInt(qs, *g_SC2ClosedFNamePtr, &zero, 0);
+
+    SharedPtr callRef;
+    callRef.ptr     = (void*)(blk + 0x10);
+    callRef.refCtrl = (void*)blk;
+    InterlockedIncrement((volatile LONG*)(blk + 0x08));
+
+    void** sessVtbl = *(void***)spSess.ptr;
+    uint8_t ok = ((Fn_FindSessions)(sessVtbl[0x178 / 8]))(spSess.ptr, spUid.ptr, &callRef);
+    g_FnReleaseRef(callRef.refCtrl);
+
+    if (spUid.refCtrl)   g_FnReleaseRef(spUid.refCtrl);
+    if (spIdent.refCtrl) g_FnReleaseRef(spIdent.refCtrl);
+
+    if (ok) {
+        g_AllSearch.ptr      = (void*)(blk + 0x10);
+        g_AllSearch.refCtrl  = (void*)blk;
+        g_AllSearchSess      = spSess; /* transfer ownership so Poll can wait on PendingSearchResults */
+        g_AllSearchStartTick = GetTickCount();
+        return 1;
+    }
+    if (spSess.refCtrl) g_FnReleaseRef(spSess.refCtrl);
+    g_FnReleaseRef(blk);
+    return 0;
+}
+
+/* Polls the independent All-Lobbies EOS query.
+ * Returns: 0=idle, 1=pending, 2=done (populates 10 aggregate counters, releases search), -1=failed/timeout.
+ * Privacy: NEVER reads or exposes private room names, host names, or password hashes — aggregate counts only. */
+static int DoPollAllLobbiesQuery(int32_t outStats[10]) {
+    for (int k = 0; k < 10; ++k) outStats[k] = 0;
+    if (!g_AllSearch.ptr) return 0;
+
+    uint8_t* search = (uint8_t*)g_AllSearch.ptr;
+    uint8_t st = search[0x18]; /* EOnlineAsyncTaskState: 0=NotStarted, 1=InProgress, 2=Done, 3=Failed */
+    DWORD elapsed = (DWORD)(GetTickCount() - g_AllSearchStartTick);
+
+    /* If another EOS search preempted CurrentSessionSearch before ours finished, fail cleanly so caller retries */
+    if (g_AllSearchSess.ptr && g_OffEosCurSearch) {
+        void* curSearch = *(void**)((uint8_t*)g_AllSearchSess.ptr + g_OffEosCurSearch);
+        if (curSearch != g_AllSearch.ptr && st != 2) {
+            ReleaseAllLobbiesSearch();
+            return -1;
+        }
+    }
+
+    if (st == 0 || st == 1) {
+        if (elapsed >= 12000U) {
+            ReleaseAllLobbiesSearch();
+            return -1;
+        }
+        return 1;
+    }
+    if (st != 2) {
+        ReleaseAllLobbiesSearch();
+        return -1;
+    }
+
+    /* FOnlineSessionEOS sets SearchState=2 BEFORE async per-lobby AddSearchResultFromLobbyDetails completes!
+     * Wait until PendingSearchResults.Num() drains to 0 so ALL lobbies' SessionSettings/OpenP are populated. */
+    if (g_AllSearchSess.ptr && g_OffEosCurSearch && g_OffEosPendingNum) {
+        uint8_t* sp = (uint8_t*)g_AllSearchSess.ptr;
+        if (*(void**)(sp + g_OffEosCurSearch) == g_AllSearch.ptr) {
+            int32_t pendNum = *(int32_t*)(sp + g_OffEosPendingNum);
+            if (pendNum > 0) {
+                if (elapsed >= 12000U) {
+                    ReleaseAllLobbiesSearch();
+                    return -1;
+                }
+                return 1;
+            }
+        }
+    }
+
+    uint8_t* arrData = *(uint8_t**)(search + 0x08);
+    int32_t  arrNum  = *(int32_t*)(search + 0x10);
+    if (arrNum < 0) arrNum = 0;
+    if (arrNum > 256) arrNum = 256;
+
+    if (arrData && arrNum > 0) {
+        uint64_t fnClosed  = *g_SC2ClosedFNamePtr;
+        uint64_t fnStarted = *g_SC2StartedFNamePtr;
+        uint64_t fnPublic  = *g_SC2PublicFNamePtr;
+        for (int32_t i = 0; i < arrNum; ++i) {
+            uint8_t* entry = arrData + (size_t)i * 0x120;
+            /* FOnlineSessionSettings is at entry+0x28; its TMap Settings is at +0x38 (entry+0x60), matching 0x144d1caa8! */
+            const void* settingsMap = (const void*)(entry + 0x60);
+            if (g_FnSettingsGetInt(settingsMap, fnClosed, 0) != 0) continue;
+
+            int32_t maxP  = *(int32_t*)(entry + 0x30);
+            int32_t openP = *(int32_t*)(entry + 0x114);
+            if (maxP < 0) maxP = 0;
+            if (maxP > 64) maxP = 64;
+            int32_t numP = maxP - openP;
+            if (numP > maxP) numP = maxP;
+            if (numP < 0)    numP = 0;
+
+            int32_t isStarted = g_FnSettingsGetInt(settingsMap, fnStarted, 0);
+            int32_t isPublic  = g_FnSettingsGetInt(settingsMap, fnPublic, 1);
+            if (isPublic != 0) {
+                if (isStarted == 0) {
+                    outStats[0] += 1;      /* pubWaitRooms */
+                    outStats[1] += numP;   /* pubWaitPlayers */
+                    if (numP < maxP) {
+                        outStats[2] += 1;               /* pubOpenRooms */
+                        outStats[3] += (maxP - numP);   /* pubOpenSlots */
+                    }
+                } else {
+                    outStats[4] += 1;      /* pubPlayRooms */
+                    outStats[5] += numP;   /* pubPlayPlayers */
+                }
+            } else {
+                if (isStarted == 0) {
+                    outStats[6] += 1;      /* privWaitRooms */
+                    outStats[7] += numP;   /* privWaitPlayers */
+                } else {
+                    outStats[8] += 1;      /* privPlayRooms */
+                    outStats[9] += numP;   /* privPlayPlayers */
+                }
+            }
+        }
+    }
+
+    ReleaseAllLobbiesSearch();
+    return 2;
+}
+
+/* ============================================================================
+ * 2a. UE5 FNetworkVersion::IsNetworkCompatibleOverride (Zero .text patching!)
+ * Allows different-version Guests through NMT_Hello when Host enables toggle,
+ * recording exact (LocalVer, RemoteVer) hashes so Lua shows Host+Guest warnings.
+ * ========================================================================== */
+static uint64_t MyIsNetCompat_Noop(void* self) {
+    (void)self;
+    return 0;
+}
+
+static uint8_t MyIsNetCompat_IsSafe(void* self) {
+    (void)self;
+    return 1;
+}
+
+static uint8_t MyIsNetCompat_Execute(void* self, uint32_t localVer, uint32_t remoteVer) {
+    (void)self;
+    if (localVer == remoteVer) return 1;
+    if (g_AllowVersionMismatch == 0) return 0;
+    g_VerMismatchLocal  = localVer;
+    g_VerMismatchRemote = remoteVer;
+    g_VerMismatchPending = g_VerMismatchPending + 1;
+    g_VerMismatchTotal   = g_VerMismatchTotal + 1;
+    return 1;
+}
+
+static void* g_NetCompatVtbl[16] = {
+    (void*)MyIsNetCompat_Noop,    /* +0x00 dtor */
+    (void*)MyIsNetCompat_Noop,    /* +0x08 */
+    (void*)MyIsNetCompat_Noop,    /* +0x10 */
+    (void*)MyIsNetCompat_Noop,    /* +0x18 */
+    (void*)MyIsNetCompat_Noop,    /* +0x20 */
+    (void*)MyIsNetCompat_Noop,    /* +0x28 */
+    (void*)MyIsNetCompat_IsSafe,  /* +0x30 IsSafeToExecute() */
+    (void*)MyIsNetCompat_Noop,    /* +0x38 */
+    (void*)MyIsNetCompat_Noop,    /* +0x40 */
+    (void*)MyIsNetCompat_Execute, /* +0x48 Execute(uint32 LocalVer, uint32 RemoteVer) */
+    (void*)MyIsNetCompat_Noop,
+    (void*)MyIsNetCompat_Noop,
+    (void*)MyIsNetCompat_Noop,
+    (void*)MyIsNetCompat_Noop,
+    (void*)MyIsNetCompat_Noop,
+    (void*)MyIsNetCompat_Noop
+};
+
+typedef struct { void** vtbl; } NetCompatDelegateObj;
+static NetCompatDelegateObj g_NetCompatObj = { g_NetCompatVtbl };
+
+static int DoSetAllowVersionMismatch(int allow) {
+    if (!ScanSC2Binary() || !g_NetCompatReady || !g_NetCompatDelegatePtr || !g_NetCompatDelegateSize) {
+        return 0;
+    }
+    if (allow) {
+        if (!g_NetCompatOrigSaved) {
+            g_OrigNetCompatPtr   = *g_NetCompatDelegatePtr;
+            g_OrigNetCompatSize  = *g_NetCompatDelegateSize;
+            g_NetCompatOrigSaved = 1;
+        }
+        g_AllowVersionMismatch = 1;
+        /* Write instance pointer BEFORE non-zero size so concurrent readers always see a valid vtable! */
+        *g_NetCompatDelegatePtr  = (void*)&g_NetCompatObj;
+        *g_NetCompatDelegateSize = 1;
+    } else {
+        g_AllowVersionMismatch = 0;
+        if (g_NetCompatOrigSaved && *g_NetCompatDelegatePtr == (void*)&g_NetCompatObj) {
+            /* Restore size FIRST, then pointer so UE5 ~TDelegate never touches &g_NetCompatObj on exit! */
+            *g_NetCompatDelegateSize = g_OrigNetCompatSize;
+            *g_NetCompatDelegatePtr  = g_OrigNetCompatPtr;
+        }
+    }
     return 1;
 }
 
@@ -836,6 +1422,9 @@ static int DoUpdateLobbySession(uintptr_t subAddr, int setStarted, int32_t start
 
     if (ok && setStarted) {
         *((uint8_t*)sub + 0xe9) = (vStart == 0 && !setClosed) ? 1 : 0;
+        if (vStart != 0 && !setClosed && g_OffRoomGameStarted != 0) {
+            *((uint8_t*)sub + g_OffRoomGameStarted) = 1;
+        }
     }
     return ok != 0;
 }
@@ -1790,7 +2379,9 @@ static size_t PopLuaStringCopy(const void* lua, int32_t idx, char* outBuf, size_
 static int Lua_GetVersion(const void* lua) {
     int64_t ver = 0;
     if (ScanSC2Binary()) {
-        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady) ver = 110;
+        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady) ver = 114;
+        else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady) ver = 112;
+        else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady) ver = 110;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady) ver = 108;
         else if (g_MapSyncReady && g_AntiGhostReady) ver = 104;
         else if (g_MapSyncReady) ver = 103;
@@ -1798,6 +2389,53 @@ static int Lua_GetVersion(const void* lua) {
     }
     pLuaSetInt(lua, ver);
     return 1;
+}
+
+static int Lua_StartAllLobbiesQuery(const void* lua) {
+    int res = 0;
+    if (pLuaGetStack(lua) >= 1) {
+        int64_t subAddr = pLuaGetInt(lua, 1);
+        res = DoStartAllLobbiesQuery((uintptr_t)subAddr);
+    }
+    pLuaSetInt(lua, (int64_t)res);
+    return 1;
+}
+
+static int Lua_PollAllLobbiesQuery(const void* lua) {
+    int32_t stats[10];
+    int st = DoPollAllLobbiesQuery(stats);
+    pLuaSetInt(lua, (int64_t)st);
+    for (int i = 0; i < 10; ++i) {
+        pLuaSetInt(lua, (int64_t)stats[i]);
+    }
+    return 11;
+}
+
+static int Lua_SetAllowVersionMismatch(const void* lua) {
+    int allow = 0;
+    if (pLuaGetStack(lua) >= 1) {
+        if (pLuaIsBool(lua, 1)) {
+            allow = pLuaGetBool(lua, 1) ? 1 : 0;
+        } else {
+            allow = pLuaGetInt(lua, 1) != 0 ? 1 : 0;
+        }
+    }
+    int ok = DoSetAllowVersionMismatch(allow);
+    pLuaSetBool(lua, (uint8_t)(ok ? 1 : 0));
+    return 1;
+}
+
+static int Lua_PopVersionMismatch(const void* lua) {
+    int32_t pending = g_VerMismatchPending;
+    g_VerMismatchPending = 0;
+    uint32_t locV = g_VerMismatchLocal;
+    uint32_t remV = g_VerMismatchRemote;
+    int32_t total = g_VerMismatchTotal;
+    pLuaSetInt(lua, (int64_t)pending);
+    pLuaSetInt(lua, (int64_t)locV);
+    pLuaSetInt(lua, (int64_t)remV);
+    pLuaSetInt(lua, (int64_t)total);
+    return 4;
 }
 
 static int Lua_SetMaxLobbyPlayers(const void* lua) {
@@ -1861,6 +2499,25 @@ static int Lua_ClearHadGuestJoin(const void* lua) {
     if (pLuaGetStack(lua) >= 1) {
         int64_t subAddr = pLuaGetInt(lua, 1);
         ok = DoClearHadGuestJoin((uintptr_t)subAddr);
+    }
+    pLuaSetBool(lua, (uint8_t)(ok ? 1 : 0));
+    return 1;
+}
+
+static int Lua_SetRoomGameStarted(const void* lua) {
+    int ok = 0;
+    int32_t argc = pLuaGetStack(lua);
+    if (argc >= 1) {
+        int64_t subAddr = pLuaGetInt(lua, 1);
+        int started = 1;
+        if (argc >= 2) {
+            if (pLuaIsBool(lua, 1)) {
+                started = pLuaGetBool(lua, 1) ? 1 : 0;
+            } else {
+                started = pLuaGetInt(lua, 1) != 0 ? 1 : 0;
+            }
+        }
+        ok = DoSetRoomGameStarted((uintptr_t)subAddr, started);
     }
     pLuaSetBool(lua, (uint8_t)(ok ? 1 : 0));
     return 1;
@@ -2086,11 +2743,16 @@ static void RegisterAllLuaGlobals(const void* lua, const void* main_lua) {
     const void* target = lua ? lua : main_lua;
     if (!target) return;
     RegOne(target, "SC2Native_GetVersion",              Lua_GetVersion);
+    RegOne(target, "SC2Native_StartAllLobbiesQuery",    Lua_StartAllLobbiesQuery);
+    RegOne(target, "SC2Native_PollAllLobbiesQuery",     Lua_PollAllLobbiesQuery);
+    RegOne(target, "SC2Native_SetAllowVersionMismatch", Lua_SetAllowVersionMismatch);
+    RegOne(target, "SC2Native_PopVersionMismatch",      Lua_PopVersionMismatch);
     RegOne(target, "SC2Native_SetMaxLobbyPlayers",      Lua_SetMaxLobbyPlayers);
     RegOne(target, "SC2Native_SetDisableHostMigration", Lua_SetDisableHostMigration);
     RegOne(target, "SC2Native_SetPreventHostAutoLeave", Lua_SetPreventHostAutoLeave);
     RegOne(target, "SC2Native_SetFixCustomExport",      Lua_SetFixCustomExport);
     RegOne(target, "SC2Native_ClearHadGuestJoin",       Lua_ClearHadGuestJoin);
+    RegOne(target, "SC2Native_SetRoomGameStarted",      Lua_SetRoomGameStarted);
     RegOne(target, "SC2Native_GetLobbyStatus",          Lua_GetLobbyStatus);
     RegOne(target, "SC2Native_SetLobbyStarted",         Lua_SetLobbyStarted);
     RegOne(target, "SC2Native_SetLobbyRoomName",        Lua_SetLobbyRoomName);
@@ -2127,11 +2789,13 @@ __declspec(dllexport) void* start_mod(void) {
     g_ModConstructed = 1;
     pRegOnLuaStart5(g_ModStorage, MyOnLuaStart5);
     pRegOnLuaStart6(g_ModStorage, MyOnLuaStart6);
-    OutputDebugStringA("[SC2_LobbyNative] v110 start_mod complete; CustomExportFix applied & multi-lang translator registered!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v114 start_mod complete; CustomExportFix applied & NetCompat + AllLobbies + RoomGameStarted + multi-lang translator registered!\n");
     return (void*)g_ModStorage;
 }
 
 __declspec(dllexport) void uninstall_mod(void* mod) {
+    DoSetAllowVersionMismatch(0);
+    ReleaseAllLobbiesSearch();
     StopTranslatorWorker();
     if (mod && g_ModConstructed && pModDtor) {
         DoSetMaxLobbyPlayers(4);
@@ -2144,6 +2808,9 @@ __declspec(dllexport) void uninstall_mod(void* mod) {
 }
 
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
-    (void)hInst; (void)reason; (void)reserved;
+    (void)hInst; (void)reserved;
+    if (reason == DLL_PROCESS_DETACH) {
+        DoSetAllowVersionMismatch(0);
+    }
     return TRUE;
 }
