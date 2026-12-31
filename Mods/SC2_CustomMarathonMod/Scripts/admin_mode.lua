@@ -518,6 +518,22 @@ local function BuildTelemetryText()
         end
     end
 
+    if Ctx.SecurityShield and Ctx.SecurityShield.GetRecentBlocks then
+        local blocks = Ctx.SecurityShield.GetRecentBlocks()
+        if type(blocks) == "table" and #blocks > 0 then
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = T("[보안 방어 차단 기록] 최근 %d건 (상세: Data\\security_blocks.log)", #blocks)
+            local startI = math.max(1, #blocks - 5)
+            for i = #blocks, startI, -1 do
+                local b = blocks[i]
+                local tgt = (b.target and b.target ~= "") and (" [" .. b.target .. "]") or ""
+                local arg = (b.args and b.args ~= "") and (" " .. b.args) or ""
+                lines[#lines + 1] = string.format("  [%s] %s | %s:%s%s%s (%s)",
+                    tostring(b.time), tostring(b.sender), tostring(b.rpc), tostring(b.fn), tgt, arg, tostring(b.reason))
+            end
+        end
+    end
+
     lines[#lines + 1] = ""
     lines[#lines + 1] = T("[단축키] F1:관리자  F2:현황HUD  F3:방열기  F4:재동기  F5:소집  F6:결과넘기기  F7:조작복구  F8:무한종료")
     return table.concat(lines, "\n")
@@ -636,6 +652,19 @@ local function GetButtonLabel(key)
         return T("[멀티] 게스트 맵·시드 재동기화 (전체 / F4)")
     elseif key == "mGather" then
         return T("[멀티] 전원 안전 소집 · 끼임 탈출 (F5)")
+    elseif key == "mGiveLighter" then
+        local giL = Ctx.GetGameInstance()
+        if Ctx.IsMultiplayer(giL) then
+            local guests = Ctx.MultiExpand and Ctx.MultiExpand.GetKickableGuests and Ctx.MultiExpand.GetKickableGuests() or {}
+            if State.resyncTargetIdx > #guests or State.resyncTargetIdx < 0 then
+                State.resyncTargetIdx = 0
+            end
+            if State.resyncTargetIdx >= 1 and guests[State.resyncTargetIdx] then
+                return T("[멀티] 선택 게스트 라이터 지급: %s", guests[State.resyncTargetIdx].name)
+            end
+            return T("[멀티] 전원 라이터 지급 (마라톤/누락 복구)")
+        end
+        return T("[긴급] 라이터 지급 (누락 복구)")
     elseif key == "mTitle" then
         return T("[멀티] EOS 방제 인원수 즉시 강제 갱신")
     elseif key == "mUnlock" then
@@ -872,6 +901,22 @@ local function ExecuteAdminAction(key)
         if Ctx.MultiExpand and Ctx.MultiExpand.HostGatherAndUnstuckAll then
             Ctx.MultiExpand.HostGatherAndUnstuckAll()
         end
+    elseif key == "mGiveLighter" then
+        if Ctx.MultiExpand and Ctx.MultiExpand.HostGiveLighter then
+            if Ctx.IsMultiplayer(gi) then
+                local guests = Ctx.MultiExpand.GetKickableGuests and Ctx.MultiExpand.GetKickableGuests() or {}
+                if State.resyncTargetIdx > #guests or State.resyncTargetIdx < 0 then
+                    State.resyncTargetIdx = 0
+                end
+                if State.resyncTargetIdx >= 1 and guests[State.resyncTargetIdx] then
+                    Ctx.MultiExpand.HostGiveLighter(guests[State.resyncTargetIdx].pc)
+                else
+                    Ctx.MultiExpand.HostGiveLighter(nil)
+                end
+            else
+                Ctx.MultiExpand.HostGiveLighter(nil)
+            end
+        end
     elseif key == "mTitle" then
         local ok = Ctx.MultiExpand and Ctx.MultiExpand.ForceSyncRoomTitleNow and Ctx.MultiExpand.ForceSyncRoomTitleNow()
         Ctx.Notify(T(ok and "EOS 방제 인원수 즉시 갱신 완료" or "현재 열린 호스트 EOS 로비가 없습니다."), 0)
@@ -1035,8 +1080,10 @@ local function BuildAdminOverlay(pc)
         "mGuestPerf", "mLowSpec",
     }
     if isMulti then
-        local multiKeys = { "mResultAuto", "mLockJoin", "mKickSel", "mKickDo", "mBanDo", "mBanClear", "mReopen", "mResyncSel", "mResync", "mGather", "mTitle", "mUnlock" }
+        local multiKeys = { "mResultAuto", "mLockJoin", "mKickSel", "mKickDo", "mBanDo", "mBanClear", "mReopen", "mResyncSel", "mResync", "mGiveLighter", "mGather", "mTitle", "mUnlock" }
         for _, mk in ipairs(multiKeys) do buttonKeys[#buttonKeys + 1] = mk end
+    else
+        buttonKeys[#buttonKeys + 1] = "mGiveLighter"
     end
     buttonKeys[#buttonKeys + 1] = "dumpLog"
     buttonKeys[#buttonKeys + 1] = "close"

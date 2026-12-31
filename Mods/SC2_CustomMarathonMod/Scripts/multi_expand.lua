@@ -817,6 +817,14 @@ local function OptimizeMultiplayerNetBandwidth(force)
                             nd.bSendImmediateAcks = false
                             touchedDrv = true
                         end
+                        if (tonumber(nd.InitialConnectTimeout) or 0) < 180.0 then
+                            nd.InitialConnectTimeout = 180.0
+                            touchedDrv = true
+                        end
+                        if (tonumber(nd.ConnectionTimeout) or 0) < 180.0 then
+                            nd.ConnectionTimeout = 180.0
+                            touchedDrv = true
+                        end
                     end)
                     pcall(function()
                         if Ctx.SafeIsValid(nd.ServerConnection) and ApplyNetSpeedToConn(nd.ServerConnection) then
@@ -4226,8 +4234,9 @@ local function EnsureNativeHelperApplied()
         local verMis = M.ApplyAllowVersionMismatch(Ctx.Config.allowVersionMismatch == 1)
         local vqOk, vqRate, vqBr, vqCplx = M.ApplyVoiceQualityMode(false)
         local vfOk, vfNg, vfPtt = M.ApplyVoiceFilterMode()
-        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2], allowVerMismatch=%s, voiceHD=%s[%dHz/%dk/c%d], voiceFilter=%s[gate=%d/vPTT=%d])",
-            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites, tostring(verMis), tostring(vqOk), vqRate, math.floor((vqBr or 0) / 1000), vqCplx, tostring(vfOk), vfNg, vfPtt)
+        local btOk, btSec = M.ApplyConnectionTimeout(180)
+        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2], allowVerMismatch=%s, baseTimeout=%s[%ds], voiceHD=%s[%dHz/%dk/c%d], voiceFilter=%s[gate=%d/vPTT=%d])",
+            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites, tostring(verMis), tostring(btOk), btSec, tostring(vqOk), vqRate, math.floor((vqBr or 0) / 1000), vqCplx, tostring(vfOk), vfNg, vfPtt)
     end
 end
 
@@ -4346,6 +4355,15 @@ function LJ.RunMarathonFloorRevive(gi, reason)
                             if hp < (hpMax - 0.5) then
                                 pcall(function() ps:HealHealth(999.0) end)
                             end
+                            M.EnsurePlayerLighter(pc, true, false, true)
+                            if isSnail then
+                                local pcRefL = pc
+                                DelayOnGameThread(900, function()
+                                    if IsActorAlive(pcRefL) then
+                                        M.EnsurePlayerLighter(pcRefL, true, false, true)
+                                    end
+                                end)
+                            end
                             if IsActorAlive(pawn) then
                                 pcall(function()
                                     pawn.DisableControll = false
@@ -4383,6 +4401,15 @@ function LJ.RunMarathonFloorRevive(gi, reason)
                             if hp < (hpMax - 0.5) then
                                 pcall(function() pc:ClientSC2Call(ps, FName("HealHealth"), {}, { "999.0" }) end)
                             end
+                            M.EnsurePlayerLighter(pc, false, true, true)
+                            if isSnail then
+                                local pcRefL = pc
+                                DelayOnGameThread(900, function()
+                                    if IsRemoteControllerAlive(pcRefL) then
+                                        M.EnsurePlayerLighter(pcRefL, false, true, true)
+                                    end
+                                end)
+                            end
                             if IsActorAlive(pawn) then
                                 if Ctx.SafeIsValid(netLib) then
                                     pcall(function() pc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { pawn }, { "DisableControll", "false" }) end)
@@ -4395,13 +4422,116 @@ function LJ.RunMarathonFloorRevive(gi, reason)
                             st.notified[addr] = true
                             Ctx.Log("MultiExpand: Marathon next-floor auto-revive -> %s (isHost=%s, lvl=%d, gm=%d, prevLife=%d, prevHP=%.0f, deadW=%s, snail=%s, reason=%s)",
                                 pname, tostring(isLoc), st.lvl or 0, st.gm or 0, life, hp, tostring(deadW), tostring(isSnail), tostring(reason))
-                            Ctx.Notify(Ctx.T("마라톤 다음 층 부활: %s (촛불 1개 · 체력 회복)", pname), 0)
+                            Ctx.Notify(Ctx.T("마라톤 다음 층 부활: %s (촛불 1개 · 체력 회복 · 라이터)", pname), 0)
                         end
                     end
                 end
             end
         end
     end
+end
+
+function M.EnsurePlayerLighter(pc, isLoc, forceSendGuest, silent)
+    if not IsActorAlive(pc) then return false end
+    local ps = nil
+    pcall(function() ps = pc.PlayerState end)
+    if not Ctx.SafeIsValid(ps) then return false end
+    local psAddr = ps:GetAddress()
+    local ligList = InvUI.ReadArray(ps.ItemInventry_Light, false)
+    local hasLighter = false
+    for _, it in ipairs(ligList) do
+        if it.id == 11 then
+            hasLighter = true
+            break
+        end
+    end
+    if isLoc then
+        if hasLighter then return false end
+        local okA = pcall(function() ps:AddItem(11, 1, 1.0, false, silent == true, true, {}) end)
+        local afterList = InvUI.ReadArray(ps.ItemInventry_Light, false)
+        local gotIt = false
+        for _, it in ipairs(afterList) do
+            if it.id == 11 then gotIt = true; break end
+        end
+        if (not okA) or (not gotIt) then
+            pcall(function() ps:AddItem(11, 1, 1.0, false, silent == true, true) end)
+            afterList = InvUI.ReadArray(ps.ItemInventry_Light, false)
+            for _, it in ipairs(afterList) do
+                if it.id == 11 then gotIt = true; break end
+            end
+        end
+        return gotIt
+    else
+        if InvUI.syncedFullPs[psAddr] and hasLighter then return false end
+        if (not forceSendGuest) and hasLighter then return false end
+        local okR = pcall(function()
+            pc:ClientSC2Call(ps, FName("AddItem"), {}, {
+                "NewEnumerator10", "1", "1.0", "false", (silent == true) and "true" or "false", "true"
+            })
+        end)
+        if okR then
+            InvUI.AddTracked(psAddr, 11, 1, 1.0)
+        end
+        return okR
+    end
+end
+
+function M.HostGiveLighter(optTargetPC)
+    local gi = Ctx.GetGameInstance()
+    if not Ctx.SafeIsValid(gi) then return 0 end
+    if Ctx.IsMultiplayer(gi) and (not Ctx.IsRoomHost()) then
+        Ctx.Notify(Ctx.T("호스트만 라이터를 지급할 수 있습니다."), 0)
+        return 0
+    end
+    local localPC, remPCs = GetAllControllers()
+    local hostPs = Ctx.SafeIsValid(localPC) and localPC.PlayerState or nil
+    local givenNames = {}
+    if optTargetPC then
+        if IsRemoteControllerAlive(optTargetPC) then
+            local nm = GetPCName(optTargetPC)
+            if M.EnsurePlayerLighter(optTargetPC, false, true, false) then
+                givenNames[#givenNames + 1] = nm
+                if Ctx.SafeIsValid(hostPs) then
+                    pcall(function()
+                        optTargetPC:ClientSC2Call(optTargetPC, FName("SC2_TextChat"), { hostPs }, { "", "", "", "[MOD] 라이터가 지급되었습니다!", "2", "false", "false" })
+                    end)
+                end
+            else
+                Ctx.Notify(Ctx.T("%s 님은 이미 라이터를 보유 중입니다.", nm), 0)
+                return 0
+            end
+        end
+    else
+        if IsActorAlive(localPC) then
+            local lp = GetPCPawn(localPC)
+            if (not IsActorAlive(lp)) or (not LJ.IsPawnSnail(lp)) then
+                if M.EnsurePlayerLighter(localPC, true, false, false) then
+                    givenNames[#givenNames + 1] = GetPCName(localPC)
+                end
+            end
+        end
+        for _, rpc in ipairs(remPCs) do
+            if IsRemoteControllerAlive(rpc) then
+                local rp = GetPCPawn(rpc)
+                if (not IsActorAlive(rp)) or (not LJ.IsPawnSnail(rp)) then
+                    if M.EnsurePlayerLighter(rpc, false, true, false) then
+                        givenNames[#givenNames + 1] = GetPCName(rpc)
+                        if Ctx.SafeIsValid(hostPs) then
+                            pcall(function()
+                                rpc:ClientSC2Call(rpc, FName("SC2_TextChat"), { hostPs }, { "", "", "", "[MOD] 라이터가 지급되었습니다!", "2", "false", "false" })
+                            end)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if #givenNames > 0 then
+        Ctx.Notify(Ctx.T("라이터 지급 완료 (%d명): %s", #givenNames, table.concat(givenNames, ", ")), 0)
+    else
+        Ctx.Notify(Ctx.T("라이터가 누락된 대상이 없습니다 (이미 전원 보유 중)."), 0)
+    end
+    return #givenNames
 end
 
 function LJ.ApplySnailOrSpectator(pc, entry, safeAnchor, safeRot, startLoc, startRot)
@@ -5491,6 +5621,59 @@ local function RunHostMonitorTick()
                 LJ.SyncMagatamaChallengeTimerIfNeeded(gi, gsWatch, now)
                 if LJ.marathonRevive then
                     LJ.RunMarathonFloorRevive(gi, "watchdog")
+                end
+            end
+            -- Marathon Lighter Auto-Guard (Host + modded Guests): if alive human player has 0 light items
+            -- on a Marathon floor after 2.5s (e.g. post-revive / floor transition glitch), auto-grant Lighter once per floor!
+            local gmNow = tonumber(gi.CurrentGameMode) or 0
+            local syncGm = ActiveStageSync and (tonumber(ActiveStageSync.gameMode) or 0) or 0
+            if gmNow == 3 or gmNow == 2 or syncGm == 3 or syncGm == 2 then
+                local gsLt = Ctx.GetGameState()
+                local stLt = Ctx.SafeIsValid(gsLt) and (tonumber(gsLt.StageTimer) or 0.0) or 0.0
+                if stLt >= 2.5 and stLt <= 25.0 and Ctx.SafeIsValid(localPC) and Ctx.SafeIsValid(localPC.PlayerState) then
+                    local floorKey = string.format("%d_%d", curLvlNow, math.floor(tonumber(gsLt and gsLt:GetAddress()) or 0))
+                    if LJ.lighterGuardKey ~= floorKey then
+                        LJ.lighterGuardKey = floorKey
+                        LJ.lighterCheckedPs = {}
+                    end
+                    local lps = localPC.PlayerState
+                    local lp = GetPCPawn(localPC)
+                    local lDead = false
+                    pcall(function() lDead = (lps.IsDead_waitingRevive == true) or (lps.IsDeadWaightTime == true) or ((tonumber(lps.Life) or 1) <= 0) end)
+                    local lAddr = lps:GetAddress()
+                    if (not LJ.lighterCheckedPs[lAddr]) and (not lDead) and IsActorAlive(lp) and (not LJ.IsPawnSnail(lp)) then
+                        local ligList = InvUI.ReadArray(lps.ItemInventry_Light, false)
+                        if #ligList == 0 then
+                            LJ.lighterCheckedPs[lAddr] = true
+                            if M.EnsurePlayerLighter(localPC, true, false, false) then
+                                Ctx.Notify(Ctx.T("마라톤 라이터 누락 감지 — 라이터 자동 지급 완료"), 0)
+                            end
+                        end
+                    end
+                    if Ctx.IsRoomHost() then
+                        local _, remLt = GetAllControllers()
+                        for _, rpc in ipairs(remLt) do
+                            if IsRemoteControllerAlive(rpc) and M.IsGuestReadyForStageRpcs(rpc) then
+                                local rps = nil
+                                pcall(function() rps = rpc.PlayerState end)
+                                local rp = GetPCPawn(rpc)
+                                if Ctx.SafeIsValid(rps) and IsActorAlive(rp) and (not LJ.IsPawnSnail(rp)) then
+                                    local rAddr = rps:GetAddress()
+                                    local rDead = false
+                                    pcall(function() rDead = (rps.IsDead_waitingRevive == true) or (rps.IsDeadWaightTime == true) or ((tonumber(rps.Life) or 1) <= 0) end)
+                                    if (not LJ.lighterCheckedPs[rAddr]) and (not rDead) and InvUI.syncedFullPs[rAddr] then
+                                        local rLig = InvUI.ReadArray(rps.ItemInventry_Light, false)
+                                        if #rLig == 0 then
+                                            LJ.lighterCheckedPs[rAddr] = true
+                                            if M.EnsurePlayerLighter(rpc, false, true, false) then
+                                                Ctx.Notify(Ctx.T("마라톤 라이터 자동 지급: %s", GetPCName(rpc)), 0)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -9777,9 +9960,53 @@ function M.ApplyVoiceFilterMode()
     return ok, outNg, outPtt
 end
 
+function M.ApplyConnectionTimeout(seconds)
+    local sec = math.floor(tonumber(seconds) or 180)
+    if sec < 60 then sec = 60 end
+    if sec > 600 then sec = 600 end
+    local nativeOk, appliedSec = false, sec
+    if type(SC2Native_SetBaseJoinTimeout) == "function" then
+        local cOk, rOk, rSec = pcall(SC2Native_SetBaseJoinTimeout, sec)
+        if cOk and rOk then
+            nativeOk = true
+            appliedSec = tonumber(rSec) or sec
+        end
+    end
+    local fSec = appliedSec + 0.0
+    local function tuneNetDriverTimeout(nd)
+        if not (Ctx and Ctx.SafeIsValid(nd)) then return end
+        local fn = ""
+        pcall(function() fn = nd:GetFullName() end)
+        if type(fn) == "string" and fn:find("DemoNetDriver", 1, true) then return end
+        pcall(function()
+            if (tonumber(nd.InitialConnectTimeout) or 0) < fSec then
+                nd.InitialConnectTimeout = fSec
+            end
+            if (tonumber(nd.ConnectionTimeout) or 0) < fSec then
+                nd.ConnectionTimeout = fSec
+            end
+        end)
+    end
+    for _, cdoPath in ipairs({
+        "/Script/Engine.Default__NetDriver",
+        "/Script/OnlineSubsystemUtils.Default__IpNetDriver",
+        "/Script/SocketSubsystemEOS.Default__NetDriverEOS",
+    }) do
+        pcall(function() tuneNetDriverTimeout(StaticFindObject(cdoPath)) end)
+    end
+    pcall(function()
+        local drivers = FindAllOf("NetDriver")
+        if type(drivers) == "table" then
+            for _, nd in ipairs(drivers) do tuneNetDriverTimeout(nd) end
+        end
+    end)
+    return nativeOk, appliedSec
+end
+
 function M.Init(ctx)
     Ctx = ctx
 
+    M.ApplyConnectionTimeout(180)
     EnsureNativeHelperApplied()
     if not NativeInitApplied then
         Ctx.Log("MultiExpand: Waiting for SC2_LobbyNative (or Pure-Lua fallback if DLL not loaded)")

@@ -13,7 +13,7 @@ local StageGimmickMod = require("stage_gimmick")
 local SecurityShield = require("security_shield")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.2.3"
+local MOD_VERSION = "2.2.4"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -5427,6 +5427,7 @@ SecurityShield.Init({
     IsRoomHost = IsRoomHost,
     RegisterHookOnce = RegisterHookOnce,
     LEVEL_TITLE = LEVEL_TITLE,
+    DATA_DIR = C.DATA_DIR,
 })
 
 MultiExpand.Init({
@@ -5501,6 +5502,7 @@ AdminMode.Init({
     EnsureMultiPresetForAdminCustom = EnsureMultiPresetForAdminCustom,
     MultiExpand = MultiExpand,
     StageGimmick = StageGimmickMod,
+    SecurityShield = SecurityShield,
     LEVEL_BASE1 = LEVEL_BASE1,
     LEVEL_BASE2 = LEVEL_BASE2,
     LEVEL_TITLE = LEVEL_TITLE,

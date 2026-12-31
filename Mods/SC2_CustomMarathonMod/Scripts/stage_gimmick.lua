@@ -3557,11 +3557,11 @@ function DarkSan.Tick(gi)
                                         pcall(function() ps.Level4_DarkSANEffect = true end)
                                         DarkSan.StartLocalSound(gs)
                                     else
+                                        -- NEVER send SFX_L4_GHOST_CUE (Duration=10000s infinite looping SoundCue) via fire-and-forget
+                                        -- Send2DSoundToGuestPC / PlaySound2D: Guests have no AudioComponent handle to FadeOut/Stop it
+                                        -- when they turn their light back ON! Setting Level4_DarkSANEffect=true natively drives the
+                                        -- Guest's own CheckSAN -> SANSound / SANBar / Sigure_Arms_SAN, which stops cleanly on false.
                                         DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", true, myEpoch)
-                                        local cueObj = LoadAssetCached(SFX_L4_GHOST_CUE, "sfxL4GhostCueObj", "SoundCue")
-                                        if Ctx.SafeIsValid(cueObj) then
-                                            Send2DSoundToGuestPC(pc, cueObj, ploc)
-                                        end
                                     end
                                     if not rec.diagLogged then
                                         rec.diagLogged = true

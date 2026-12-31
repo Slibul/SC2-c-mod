@@ -59,6 +59,8 @@ local State = {
     -- Stats & alert throttling
     blockedCount = 0,
     lastAlertByKey = {},
+    recentBlocks = {},      -- latest 12 blocked command entries for F1 panel inspection
+    blockLogPath = nil,     -- Data\security_blocks.log (persistent history)
 }
 
 -- =============================================================================
@@ -642,11 +644,99 @@ local function IsInsideRemoteRpc()
     return true
 end
 
-local function RecordBlock(dir, rpcKind, pc, fnStr, targetFull, reason)
+local function ShortObjName(fullStr)
+    if type(fullStr) ~= "string" or fullStr == "" then return "" end
+    if fullStr == "<AllPlayers>" then return fullStr end
+    local clsPart = fullStr:match("^([^%s]+)") or fullStr
+    local leaf = fullStr:match("([^.:/]+)$") or clsPart
+    if leaf ~= "" and leaf ~= clsPart and #leaf <= 42 then
+        return leaf
+    end
+    return clsPart:sub(1, 42)
+end
+
+local function FormatArgsSummary(objArgsP, textArgsP)
+    local parts = {}
+    if textArgsP then
+        local tItems = {}
+        for i = 1, 4 do
+            local v = ReadHookTArrayElement(textArgsP, i)
+            if v == nil then break end
+            local s = ToLuaStr(v)
+            if #s > 36 then s = s:sub(1, 33) .. "..." end
+            tItems[#tItems + 1] = s
+        end
+        if #tItems > 0 then
+            parts[#parts + 1] = "args=[" .. table.concat(tItems, ", ") .. "]"
+        end
+    end
+    if objArgsP then
+        local oItems = {}
+        for i = 1, 2 do
+            local o = ReadHookTArrayElement(objArgsP, i)
+            if o == nil then break end
+            local sn = ShortObjName(SafeGetFullName(o))
+            if sn ~= "" then oItems[#oItems + 1] = sn end
+        end
+        if #oItems > 0 then
+            parts[#parts + 1] = "obj=[" .. table.concat(oItems, ", ") .. "]"
+        end
+    end
+    local out = table.concat(parts, " ")
+    if #out > 96 then out = out:sub(1, 93) .. "..." end
+    return out
+end
+
+local function AppendBlockRecord(dir, rpcKind, sender, fnStr, targetFull, argsStr, reason)
+    local ts = os.date("%H:%M:%S")
+    local fullTs = os.date("%Y-%m-%d %H:%M:%S")
+    local tShort = ShortObjName(targetFull)
+    local entry = {
+        time = ts,
+        dir = tostring(dir or ""),
+        rpc = tostring(rpcKind or ""),
+        sender = tostring(sender or ""),
+        fn = tostring(fnStr or ""),
+        target = tShort,
+        args = tostring(argsStr or ""),
+        reason = tostring(reason or ""),
+    }
+    State.recentBlocks[#State.recentBlocks + 1] = entry
+    while #State.recentBlocks > 12 do
+        table.remove(State.recentBlocks, 1)
+    end
+    local line = string.format("[%s] [%s/%s] from=%s fn=%s target=%s %s reason=%s\n",
+        fullTs, entry.dir, entry.rpc, entry.sender, entry.fn,
+        tShort ~= "" and tShort or "-",
+        entry.args ~= "" and entry.args or "-",
+        entry.reason)
+    local logPath = State.blockLogPath or (State.backupDir and (State.backupDir .. "\\security_blocks.log")) or nil
+    if logPath then
+        pcall(function()
+            local f = io.open(logPath, "a")
+            if f then f:write(line); f:close() end
+        end)
+    end
+    return tShort
+end
+
+local function BuildAlertDetail(rpcKind, fnStr, tShort, argsStr, reason)
+    local cmd = (rpcKind and rpcKind ~= "") and (rpcKind .. ":" .. tostring(fnStr ~= "" and fnStr or "?")) or tostring(fnStr ~= "" and fnStr or reason)
+    local bits = { cmd }
+    if tShort and tShort ~= "" then bits[#bits + 1] = "[" .. tShort .. "]" end
+    if argsStr and argsStr ~= "" then bits[#bits + 1] = argsStr end
+    if reason and reason ~= "" then bits[#bits + 1] = "사유:" .. tostring(reason) end
+    local s = table.concat(bits, " ")
+    if #s > 140 then s = s:sub(1, 137) .. "..." end
+    return s
+end
+
+local function RecordBlock(dir, rpcKind, pc, fnStr, targetFull, reason, objArgsP, textArgsP)
     State.blockedCount = State.blockedCount + 1
     State.currentRpcBlocked = true
     local pcName = GetPCDisplayName(pc)
     local pcAddr = SafeGetAddr(pc)
+    local argsStr = FormatArgsSummary(objArgsP, textArgsP)
 
     if dir == "Server" and pcAddr ~= 0 then
         local q = State.quarantinedGuests[pcAddr]
@@ -657,22 +747,25 @@ local function RecordBlock(dir, rpcKind, pc, fnStr, targetFull, reason)
                 at = os.clock(),
                 count = 1,
             }
-            LogSec("QUARANTINED remote Guest '%s' (addr=0x%X) after save-wipe exploit %s:%s (%s)",
-                pcName, pcAddr, rpcKind, tostring(fnStr), tostring(reason))
+            LogSec("QUARANTINED remote Guest '%s' (addr=0x%X) after save-wipe exploit %s:%s %s (%s)",
+                pcName, pcAddr, rpcKind, tostring(fnStr), argsStr, tostring(reason))
         else
             q.count = q.count + 1
         end
     end
 
-    LogSec("BLOCKED [%s/%s] from=%s fn='%s' target='%s' reason=%s (total=%d)",
-        dir, rpcKind, pcName, tostring(fnStr), tostring(targetFull):sub(1, 96), tostring(reason), State.blockedCount)
+    local tShort = AppendBlockRecord(dir, rpcKind, pcName, fnStr, targetFull, argsStr, reason)
+    local detail = BuildAlertDetail(rpcKind, fnStr, tShort, argsStr, reason)
+
+    LogSec("BLOCKED [%s/%s] from=%s fn='%s' target='%s' %s reason=%s (total=%d)",
+        dir, rpcKind, pcName, tostring(fnStr), tostring(targetFull):sub(1, 96), argsStr, tostring(reason), State.blockedCount)
 
     if dir == "Client" then
-        AlertUser("client_" .. tostring(reason),
-            T("[보안 방어] 호스트의 위험한 원격 명령을 차단했습니다! (%s)", tostring(fnStr ~= "" and fnStr or reason)))
+        AlertUser("client_" .. tostring(rpcKind) .. "_" .. tostring(fnStr) .. "_" .. tostring(reason),
+            T("[보안 방어] 호스트의 위험한 원격 명령을 차단했습니다! (%s)", detail))
     else
-        AlertUser("server_" .. tostring(pcAddr) .. "_" .. tostring(reason),
-            T("[보안 방어] 게스트(%s)의 위험한 명령을 차단·격리했습니다! (%s)", pcName, tostring(fnStr ~= "" and fnStr or reason)))
+        AlertUser("server_" .. tostring(pcAddr) .. "_" .. tostring(rpcKind) .. "_" .. tostring(fnStr),
+            T("[보안 방어] 게스트(%s)의 위험한 명령을 차단·격리했습니다! (%s)", pcName, detail))
     end
 end
 
@@ -752,7 +845,7 @@ function M.RegisterHooks()
                 local tFull = SafeGetFullName(targetObj)
                 NeutralizeObjParam(TargetP)
                 NeutralizeNameParam(FunctionNameP)
-                RecordBlock("Client", "ClientSC2Call", pc, fnStr, tFull, reason)
+                RecordBlock("Client", "ClientSC2Call", pc, fnStr, tFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -773,7 +866,7 @@ function M.RegisterHooks()
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(ClassNameP)
                 NeutralizeNameParam(FunctionNameP)
-                RecordBlock("Client", "ClientRelayActorEvent", pc, fnStr, cFull, reason)
+                RecordBlock("Client", "ClientRelayActorEvent", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -793,7 +886,7 @@ function M.RegisterHooks()
                 local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(SetupFunctionP)
-                RecordBlock("Client", "ClientSC2Spawn", pc, fnStr, cFull, reason)
+                RecordBlock("Client", "ClientSC2Spawn", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -814,7 +907,7 @@ function M.RegisterHooks()
                 local tFull = SafeGetFullName(targetObj)
                 NeutralizeObjParam(TargetP)
                 NeutralizeNameParam(FunctionNameP)
-                RecordBlock("Client", "ClientActorAnimEvent", pc, fnStr, tFull, reason)
+                RecordBlock("Client", "ClientActorAnimEvent", pc, fnStr, tFull, reason, nil, nil)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -845,7 +938,7 @@ function M.RegisterHooks()
                 local tFull = SafeGetFullName(targetObj)
                 NeutralizeObjParam(TargetP)
                 NeutralizeNameParam(FunctionNameP)
-                RecordBlock("Server", "ServerSC2Call", pc, fnStr, tFull, reason)
+                RecordBlock("Server", "ServerSC2Call", pc, fnStr, tFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -868,7 +961,7 @@ function M.RegisterHooks()
             local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerSC2CallOnAllPlayers", pc, nil, fnStr, nil, TextArgsP)
             if blocked then
                 NeutralizeNameParam(FunctionNameP)
-                RecordBlock("Server", "ServerSC2CallOnAllPlayers", pc, fnStr, "<AllPlayers>", reason)
+                RecordBlock("Server", "ServerSC2CallOnAllPlayers", pc, fnStr, "<AllPlayers>", reason, nil, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -894,7 +987,7 @@ function M.RegisterHooks()
                 local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(FunctionNameP)
-                RecordBlock("Server", "ServerSC2RequestActorEvent", pc, fnStr, cFull, reason)
+                RecordBlock("Server", "ServerSC2RequestActorEvent", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -922,7 +1015,7 @@ function M.RegisterHooks()
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(ClassNameP)
                 NeutralizeNameParam(FunctionNameP)
-                RecordBlock("Server", "ServerRelayPlacedEvent", pc, fnStr, cFull, reason)
+                RecordBlock("Server", "ServerRelayPlacedEvent", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -948,7 +1041,7 @@ function M.RegisterHooks()
                 local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(SetupFunctionP)
-                RecordBlock("Server", "ServerSC2Spawn", pc, fnStr, cFull, reason)
+                RecordBlock("Server", "ServerSC2Spawn", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -975,7 +1068,7 @@ function M.RegisterHooks()
                 local tFull = SafeGetFullName(targetObj)
                 NeutralizeNameParam(KindP)
                 NeutralizeObjParam(TargetP)
-                RecordBlock("Server", "ServerSC2Item", pc, kindStr, tFull, reason)
+                RecordBlock("Server", "ServerSC2Item", pc, kindStr, tFull, reason, ObjectArgsP, TextArgsP)
             end
         end,
         function() PopRemoteRpcDepth() end
@@ -1001,8 +1094,10 @@ function M.RegisterHooks()
                 State.blockedCount = State.blockedCount + 1
                 LogSec("HARD-BLOCKED DeleteGameInSlot(slot='%s') [inRpc=%s, multi=%s, lvl=%s, freeze=%s]",
                     slotStr, tostring(inRpc), tostring(inMulti), tostring(curLvl), tostring(inFreeze))
+                local ctxTag = string.format("slot=%s fn=%s", slotStr, tostring(State.currentRpcFnLower))
+                AppendBlockRecord("Sink", "DeleteGameInSlot", "Remote", "DeleteGameInSlot", slotStr, ctxTag, "delete_slot")
                 AlertUser("sink_delete_" .. slotStr,
-                    T("[보안 방어] 비정상적인 세이브 삭제 시도(%s)를 차단했습니다!", slotStr))
+                    T("[보안 방어] 비정상적인 세이브 삭제 시도(%s)를 차단했습니다!", ctxTag))
             end
         end
     )
@@ -1020,8 +1115,10 @@ function M.RegisterHooks()
             State.blockedCount = State.blockedCount + 1
             LogSec("HARD-BLOCKED SaveGameToSlot(slot='%s') [reason=%s, fn='%s']",
                 slotStr, tostring(reason), tostring(State.currentRpcFnLower))
+            local ctxTag = string.format("%s | fn=%s | %s", slotStr, tostring(State.currentRpcFnLower), tostring(reason))
+            AppendBlockRecord("Sink", "SaveGameToSlot", "Remote", tostring(State.currentRpcFnLower), slotStr, "slot=" .. slotStr, reason)
             AlertUser("sink_save_" .. slotStr,
-                T("[보안 방어] 원격 세이브 덮어쓰기 시도(%s)를 차단했습니다!", slotStr))
+                T("[보안 방어] 원격 세이브 덮어쓰기 시도(%s)를 차단했습니다!", ctxTag))
             CleanupDummyBlockedSlotFile()
         end
     )
@@ -1039,8 +1136,10 @@ function M.RegisterHooks()
             State.blockedCount = State.blockedCount + 1
             LogSec("HARD-BLOCKED AsyncSaveGameToSlot(slot='%s') [reason=%s, fn='%s']",
                 slotStr, tostring(reason), tostring(State.currentRpcFnLower))
+            local ctxTag = string.format("%s | fn=%s | %s", slotStr, tostring(State.currentRpcFnLower), tostring(reason))
+            AppendBlockRecord("Sink", "AsyncSaveGameToSlot", "Remote", tostring(State.currentRpcFnLower), slotStr, "slot=" .. slotStr, reason)
             AlertUser("sink_asave_" .. slotStr,
-                T("[보안 방어] 원격 세이브 덮어쓰기 시도(%s)를 차단했습니다!", slotStr))
+                T("[보안 방어] 원격 세이브 덮어쓰기 시도(%s)를 차단했습니다!", ctxTag))
             CleanupDummyBlockedSlotFile()
         end
     )
@@ -1052,8 +1151,11 @@ function M.RegisterHooks()
             local cmdStr = ToLuaStr(CommandP)
             NeutralizeStrParam(CommandP, "")
             State.blockedCount = State.blockedCount + 1
-            LogSec("HARD-BLOCKED ExecuteConsoleCommand(cmd='%s') inside remote RPC!", cmdStr:sub(1, 80))
-            AlertUser("sink_console", T("[보안 방어] 원격 콘솔 명령 실행을 차단했습니다!"))
+            local cmdPreview = cmdStr:sub(1, 80)
+            LogSec("HARD-BLOCKED ExecuteConsoleCommand(cmd='%s') inside remote RPC!", cmdPreview)
+            AppendBlockRecord("Sink", "ExecuteConsoleCommand", "Remote", "ExecuteConsoleCommand", "", "cmd=" .. cmdPreview, "remote_console")
+            AlertUser("sink_console_" .. cmdPreview:sub(1, 24),
+                T("[보안 방어] 원격 콘솔 명령 실행을 차단했습니다!") .. " [" .. cmdPreview .. "]")
         end
     )
 
@@ -1064,8 +1166,11 @@ function M.RegisterHooks()
             local urlStr = ToLuaStr(URLP)
             NeutralizeStrParam(URLP, "")
             State.blockedCount = State.blockedCount + 1
-            LogSec("HARD-BLOCKED LaunchURL(url='%s') inside remote RPC!", urlStr:sub(1, 80))
-            AlertUser("sink_url", T("[보안 방어] 원격 URL 실행 시도를 차단했습니다!"))
+            local urlPreview = urlStr:sub(1, 80)
+            LogSec("HARD-BLOCKED LaunchURL(url='%s') inside remote RPC!", urlPreview)
+            AppendBlockRecord("Sink", "LaunchURL", "Remote", "LaunchURL", "", "url=" .. urlPreview, "remote_url")
+            AlertUser("sink_url_" .. urlPreview:sub(1, 24),
+                T("[보안 방어] 원격 URL 실행 시도를 차단했습니다!") .. " [" .. urlPreview .. "]")
         end
     )
 
@@ -1076,8 +1181,10 @@ function M.RegisterHooks()
             NeutralizeObjParam(WorldContextObjectP)
             NeutralizeObjParam(SpecificPlayerP)
             State.blockedCount = State.blockedCount + 1
-            LogSec("HARD-BLOCKED QuitGame inside remote RPC!")
-            AlertUser("sink_quit", T("[보안 방어] 원격 강제 종료 시도를 차단했습니다!"))
+            LogSec("HARD-BLOCKED QuitGame inside remote RPC (fn='%s')!", tostring(State.currentRpcFnLower))
+            AppendBlockRecord("Sink", "QuitGame", "Remote", tostring(State.currentRpcFnLower), "", "", "remote_quit")
+            AlertUser("sink_quit",
+                T("[보안 방어] 원격 강제 종료 시도를 차단했습니다!") .. " [QuitGame / " .. tostring(State.currentRpcFnLower) .. "]")
         end
     )
 
@@ -1140,6 +1247,10 @@ end
 -- Public API
 -- =============================================================================
 
+function M.GetRecentBlocks()
+    return State.recentBlocks
+end
+
 function M.GetStats()
     local qCount = 0
     for _ in pairs(State.quarantinedGuests) do qCount = qCount + 1 end
@@ -1148,6 +1259,7 @@ function M.GetStats()
         quarantinedCount = qCount,
         totalBackups = State.totalBackups,
         backupDir = State.backupDir or "",
+        blockLogPath = State.blockLogPath or "",
     }
 end
 
@@ -1155,6 +1267,9 @@ function M.Init(ctx)
     Ctx = ctx
     if ctx and ctx.LEVEL_TITLE ~= nil then
         LEVEL_TITLE = ctx.LEVEL_TITLE
+    end
+    if ctx and type(ctx.DATA_DIR) == "string" and ctx.DATA_DIR ~= "" then
+        State.blockLogPath = ctx.DATA_DIR .. "\\security_blocks.log"
     end
     State.initialized = true
     M.BackupSaves("Init", true)

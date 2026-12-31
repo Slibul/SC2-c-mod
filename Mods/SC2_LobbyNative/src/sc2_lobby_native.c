@@ -102,6 +102,11 @@ static int                       g_NetCompatReady = 0;
 static int                       g_AllLobbiesReady = 0;
 static int                       g_VoiceQualityReady = 0;
 static int                       g_VoiceFilterReady = 0;
+static int                       g_BaseTimeoutReady = 0;
+static int                       g_BaseTimeoutPatched = 0;
+static volatile int32_t          g_BaseTimeoutSec = 60;
+static uint8_t*                  g_BaseTimeoutSiteAddr = NULL;
+static uint8_t                   g_BaseTimeoutOrigBytes[30];
 static volatile int32_t          g_VoiceQualityMode = 0;
 static volatile int32_t          g_VoiceNoiseGate = 0;      /* 0=OFF, 1=Light, 2=Medium(default), 3=Strong */
 static volatile int32_t          g_VoicePttMode = 0;        /* 0=Open Mic, 1=V-Key Push-to-Talk (Transceiver/T auto-opens!) */
@@ -516,55 +521,63 @@ static int ScanSC2Binary(void) {
      *    Replacing those 5 bytes with `4c 89 44 24 20` (`mov [rsp+0x20], r8`, passing DefaultValue = PropertyValue)
      *    hits FProperty::ExportText_Direct's `PropertyValue == DefaultValue` fast-path -> 100% zero-omission export!
      *
-     *    Site 1 (BaseWait deferral):
+     *    Site 1 (BaseWait deferral, zero-register-independent across MSVC builds):
      *      +0x00: 4c 8b 45 ??  4d 85 c0  74 ??  48 8b 01  45 33 c9
-     *      +0x0f: 48 89 54 24 38  89 54 24 30  48 89 54 24 28  [48 89 54 24 20 | 4c 89 44 24 20]
+     *      +0x0f: 48 89 [rm] 24 38  89 [rm] 24 30  48 89 [rm] 24 28  [48 89 [rm] 24 20 | 4c 89 44 24 20]
      *      +0x22: 48 8d 54 24 ??  ff 90 e0 00 00 00 */
     cur = textStart;
     while (cur + 0x30 < textEnd) {
         const uint8_t* hit = (const uint8_t*)memchr(cur, 0x4c, (size_t)(textEnd - cur - 0x30));
         if (!hit) break;
+        uint8_t zrm = hit[17];
         if (hit[1] == 0x8b && hit[2] == 0x45 &&
             hit[4] == 0x4d && hit[5] == 0x85 && hit[6] == 0xc0 &&
             hit[7] == 0x74 &&
             hit[9] == 0x48 && hit[10] == 0x8b && hit[11] == 0x01 &&
             hit[12] == 0x45 && hit[13] == 0x33 && hit[14] == 0xc9 &&
-            hit[15] == 0x48 && hit[16] == 0x89 && hit[17] == 0x54 && hit[18] == 0x24 && hit[19] == 0x38 &&
-            hit[20] == 0x89 && hit[21] == 0x54 && hit[22] == 0x24 && hit[23] == 0x30 &&
-            hit[24] == 0x48 && hit[25] == 0x89 && hit[26] == 0x54 && hit[27] == 0x24 && hit[28] == 0x28 &&
-            ((hit[29] == 0x48 && hit[30] == 0x89 && hit[31] == 0x54 && hit[32] == 0x24 && hit[33] == 0x20) ||
+            hit[15] == 0x48 && hit[16] == 0x89 && ((zrm & 0xc7) == 0x44) && hit[18] == 0x24 && hit[19] == 0x38 &&
+            hit[20] == 0x89 && hit[21] == zrm && hit[22] == 0x24 && hit[23] == 0x30 &&
+            hit[24] == 0x48 && hit[25] == 0x89 && hit[26] == zrm && hit[27] == 0x24 && hit[28] == 0x28 &&
+            ((hit[29] == 0x48 && hit[30] == 0x89 && hit[31] == zrm && hit[32] == 0x24 && hit[33] == 0x20) ||
              (hit[29] == 0x4c && hit[30] == 0x89 && hit[31] == 0x44 && hit[32] == 0x24 && hit[33] == 0x20)) &&
             hit[34] == 0x48 && hit[35] == 0x8d && hit[36] == 0x54 && hit[37] == 0x24 &&
             hit[39] == 0xff && hit[40] == 0x90 && hit[41] == 0xe0 && hit[42] == 0x00 && hit[43] == 0x00 && hit[44] == 0x00) {
             g_CustomExportPatch1 = (uint8_t*)(hit + 29);
+            if (!(hit[29] == 0x4c && hit[30] == 0x89 && hit[31] == 0x44)) {
+                memcpy(g_CustomExportOrig1, hit + 29, 5);
+            }
             break;
         }
         cur = hit + 1;
     }
 
-    /*    Site 2 (Broadcast to remote Guests):
+    /*    Site 2 (Broadcast to remote Guests, zero-register-independent: handles rbx/rsi/rdi/rdx across Steam updates!):
      *      +0x00: 48 8b 55 ??  48 85 d2  74 ??  49 8b 02  4c 8b c2
-     *      +0x0f: 48 89 5c 24 38  48 8d 55 ??  89 5c 24 30  45 33 c9
-     *      +0x1f: 48 89 5c 24 28  49 8b ca  [48 89 5c 24 20 | 4c 89 44 24 20]  ff 90 e0 00 00 00 */
+     *      +0x0f: 48 89 [rm] 24 38  48 8d 55 ??  89 [rm] 24 30  45 33 c9
+     *      +0x1f: 48 89 [rm] 24 28  49 8b ca  [48 89 [rm] 24 20 | 4c 89 44 24 20]  ff 90 e0 00 00 00 */
     cur = textStart;
     while (cur + 0x34 < textEnd) {
         const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 0x34));
         if (!hit) break;
+        uint8_t zrm = hit[17];
         if (hit[1] == 0x8b && hit[2] == 0x55 &&
             hit[4] == 0x48 && hit[5] == 0x85 && hit[6] == 0xd2 &&
             hit[7] == 0x74 &&
             hit[9] == 0x49 && hit[10] == 0x8b && hit[11] == 0x02 &&
             hit[12] == 0x4c && hit[13] == 0x8b && hit[14] == 0xc2 &&
-            hit[15] == 0x48 && hit[16] == 0x89 && hit[17] == 0x5c && hit[18] == 0x24 && hit[19] == 0x38 &&
+            hit[15] == 0x48 && hit[16] == 0x89 && ((zrm & 0xc7) == 0x44) && hit[18] == 0x24 && hit[19] == 0x38 &&
             hit[20] == 0x48 && hit[21] == 0x8d && hit[22] == 0x55 &&
-            hit[24] == 0x89 && hit[25] == 0x5c && hit[26] == 0x24 && hit[27] == 0x30 &&
+            hit[24] == 0x89 && hit[25] == zrm && hit[26] == 0x24 && hit[27] == 0x30 &&
             hit[28] == 0x45 && hit[29] == 0x33 && hit[30] == 0xc9 &&
-            hit[31] == 0x48 && hit[32] == 0x89 && hit[33] == 0x5c && hit[34] == 0x24 && hit[35] == 0x28 &&
+            hit[31] == 0x48 && hit[32] == 0x89 && hit[33] == zrm && hit[34] == 0x24 && hit[35] == 0x28 &&
             hit[36] == 0x49 && hit[37] == 0x8b && hit[38] == 0xca &&
-            ((hit[39] == 0x48 && hit[40] == 0x89 && hit[41] == 0x5c && hit[42] == 0x24 && hit[43] == 0x20) ||
+            ((hit[39] == 0x48 && hit[40] == 0x89 && hit[41] == zrm && hit[42] == 0x24 && hit[43] == 0x20) ||
              (hit[39] == 0x4c && hit[40] == 0x89 && hit[41] == 0x44 && hit[42] == 0x24 && hit[43] == 0x20)) &&
             hit[44] == 0xff && hit[45] == 0x90 && hit[46] == 0xe0 && hit[47] == 0x00 && hit[48] == 0x00 && hit[49] == 0x00) {
             g_CustomExportPatch2 = (uint8_t*)(hit + 39);
+            if (!(hit[39] == 0x4c && hit[40] == 0x89 && hit[41] == 0x44)) {
+                memcpy(g_CustomExportOrig2, hit + 39, 5);
+            }
             break;
         }
         cur = hit + 1;
@@ -910,6 +923,47 @@ static int ScanSC2Binary(void) {
 
     if (g_OpusEncodeSiteAddr && g_FnOpusEncode) {
         g_VoiceFilterReady = 1;
+    }
+
+    /* Base-Join Pending Player Timeout (default 60.0f) inside USC2SessionSubsystem:
+     *   f3 0f 10 05 ?? ?? ?? ??  49 8d 56 10  f3 0f 10 1d ?? ?? ?? ??
+     *   4c 8d 45 f7  f3 0f 11 44 24 28  49 8b cd  c6 44 24 20 00  e8 ?? ?? ?? ?? */
+    cur = textStart;
+    while (cur + 43 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0xf3, (size_t)(textEnd - cur - 43));
+        if (!hit) break;
+        if (hit[1] == 0x0f && hit[2] == 0x10 && hit[3] == 0x05 &&
+            hit[8] == 0x49 && hit[9] == 0x8d && hit[10] == 0x56 && hit[11] == 0x10 &&
+            hit[12] == 0xf3 && hit[13] == 0x0f && hit[14] == 0x10 && hit[15] == 0x1d &&
+            hit[20] == 0x4c && hit[21] == 0x8d && hit[22] == 0x45 && hit[23] == 0xf7 &&
+            hit[24] == 0xf3 && hit[25] == 0x0f && hit[26] == 0x11 && hit[27] == 0x44 && hit[28] == 0x24 && hit[29] == 0x28 &&
+            hit[30] == 0x49 && hit[31] == 0x8b && hit[32] == 0xcd &&
+            hit[33] == 0xc6 && hit[34] == 0x44 && hit[35] == 0x24 && hit[36] == 0x20 && hit[37] == 0x00 &&
+            hit[38] == 0xe8) {
+            const uint8_t* pNeg1 = ResolveRel32(hit, 8);
+            const uint8_t* pRate = ResolveRel32(hit + 12, 8);
+            const uint8_t* modBase = (const uint8_t*)GetModuleHandleA(NULL);
+            size_t modImgSize = 0;
+            if (modBase) {
+                const IMAGE_DOS_HEADER* dosH = (const IMAGE_DOS_HEADER*)modBase;
+                const IMAGE_NT_HEADERS64* ntH = (const IMAGE_NT_HEADERS64*)(modBase + dosH->e_lfanew);
+                modImgSize = (size_t)ntH->OptionalHeader.SizeOfImage;
+            }
+            if (modBase && modImgSize > 0x100000 &&
+                pNeg1 >= modBase && pNeg1 + 4 <= modBase + modImgSize &&
+                pRate >= modBase && pRate + 4 <= modBase + modImgSize) {
+                float vNeg1 = 0.0f, vRate = 0.0f;
+                memcpy(&vNeg1, pNeg1, 4);
+                memcpy(&vRate, pRate, 4);
+                if (vNeg1 > -1.5f && vNeg1 < -0.5f && vRate > 59.5f && vRate < 60.5f) {
+                    g_BaseTimeoutSiteAddr = (uint8_t*)hit;
+                    memcpy(g_BaseTimeoutOrigBytes, hit, 30);
+                    g_BaseTimeoutReady = 1;
+                    break;
+                }
+            }
+        }
+        cur = hit + 1;
     }
 
     if (g_FnGetMapSeedSub && g_FnFNameWStr && g_FnFindProp && g_FnFree) {
@@ -1383,6 +1437,54 @@ static int DoSetVoiceFilter(int noiseGate, int pttMode) {
     }
 
     g_VoiceFilterPatched = 1;
+    return 1;
+}
+
+static int DoSetBaseJoinTimeout(int seconds) {
+    if (!ScanSC2Binary() || !g_BaseTimeoutReady || !g_BaseTimeoutSiteAddr) return 0;
+
+    if (seconds <= 0 || seconds == 60) {
+        g_BaseTimeoutSec = 60;
+        if (!g_BaseTimeoutPatched) return 1;
+        DWORD oldP = 0, dummy = 0;
+        if (VirtualProtect(g_BaseTimeoutSiteAddr, 30, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_BaseTimeoutSiteAddr, g_BaseTimeoutOrigBytes, 30);
+            VirtualProtect(g_BaseTimeoutSiteAddr, 30, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_BaseTimeoutSiteAddr, 30);
+            g_BaseTimeoutPatched = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (seconds < 15) seconds = 15;
+    if (seconds > 600) seconds = 600;
+
+    /* Inline 30B replacement for movss xmm0,[-1.0f]; lea rdx,[r14+0x10]; movss xmm3,[60.0f]; lea r8,[rbp-9]; movss [rsp+0x28],xmm0 */
+    uint8_t p[30];
+    memset(p, 0x90, 30);
+    float fNeg1 = -1.0f;
+    float fSec = (float)seconds;
+    uint32_t uNeg1 = 0, uSec = 0;
+    memcpy(&uNeg1, &fNeg1, 4);
+    memcpy(&uSec, &fSec, 4);
+    size_t k = 0;
+    p[k++] = 0xb8; memcpy(p + k, &uNeg1, 4); k += 4;             /* mov eax, -1.0f */
+    p[k++] = 0x89; p[k++] = 0x44; p[k++] = 0x24; p[k++] = 0x28;  /* mov [rsp+0x28], eax */
+    p[k++] = 0x49; p[k++] = 0x8d; p[k++] = 0x56; p[k++] = 0x10;  /* lea rdx, [r14+0x10] */
+    p[k++] = 0xb8; memcpy(p + k, &uSec, 4); k += 4;              /* mov eax, (float)seconds */
+    p[k++] = 0x66; p[k++] = 0x0f; p[k++] = 0x6e; p[k++] = 0xd8;  /* movd xmm3, eax */
+    p[k++] = 0x4c; p[k++] = 0x8d; p[k++] = 0x45; p[k++] = 0xf7;  /* lea r8, [rbp-9] */
+
+    DWORD oldP = 0, dummy = 0;
+    if (!VirtualProtect(g_BaseTimeoutSiteAddr, 30, PAGE_EXECUTE_READWRITE, &oldP)) {
+        return 0;
+    }
+    memcpy(g_BaseTimeoutSiteAddr, p, 30);
+    VirtualProtect(g_BaseTimeoutSiteAddr, 30, oldP, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), g_BaseTimeoutSiteAddr, 30);
+    g_BaseTimeoutPatched = 1;
+    g_BaseTimeoutSec = seconds;
     return 1;
 }
 
@@ -2881,7 +2983,8 @@ static size_t PopLuaStringCopy(const void* lua, int32_t idx, char* outBuf, size_
 static int Lua_GetVersion(const void* lua) {
     int64_t ver = 0;
     if (ScanSC2Binary()) {
-        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady) ver = 117;
+        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady && g_BaseTimeoutReady) ver = 119;
+        else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady) ver = 117;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady) ver = 115;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady) ver = 114;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady) ver = 112;
@@ -2893,6 +2996,17 @@ static int Lua_GetVersion(const void* lua) {
     }
     pLuaSetInt(lua, ver);
     return 1;
+}
+
+static int Lua_SetBaseJoinTimeout(const void* lua) {
+    int sec = 180;
+    if (pLuaGetStack(lua) >= 1) {
+        sec = (int)pLuaGetInt(lua, 1);
+    }
+    int ok = DoSetBaseJoinTimeout(sec);
+    pLuaSetBool(lua, (uint8_t)(ok ? 1 : 0));
+    pLuaSetInt(lua, (int64_t)g_BaseTimeoutSec);
+    return 2;
 }
 
 static int Lua_SetVoiceFilter(const void* lua) {
@@ -3277,6 +3391,7 @@ static void RegisterAllLuaGlobals(const void* lua, const void* main_lua) {
     const void* target = lua ? lua : main_lua;
     if (!target) return;
     RegOne(target, "SC2Native_GetVersion",              Lua_GetVersion);
+    RegOne(target, "SC2Native_SetBaseJoinTimeout",      Lua_SetBaseJoinTimeout);
     RegOne(target, "SC2Native_SetVoiceQuality",         Lua_SetVoiceQuality);
     RegOne(target, "SC2Native_SetVoiceFilter",          Lua_SetVoiceFilter);
     RegOne(target, "SC2Native_StartAllLobbiesQuery",    Lua_StartAllLobbiesQuery);
@@ -3320,6 +3435,7 @@ __declspec(dllexport) void* start_mod(void) {
     }
     ScanSC2Binary();
     DoSetFixCustomExport(1, NULL);
+    DoSetBaseJoinTimeout(180);
     DoSetVoiceQuality(1, NULL, NULL, NULL);
     DoSetVoiceFilter(2, 0);
     memset(g_ModStorage, 0, sizeof(g_ModStorage));
@@ -3327,12 +3443,13 @@ __declspec(dllexport) void* start_mod(void) {
     g_ModConstructed = 1;
     pRegOnLuaStart5(g_ModStorage, MyOnLuaStart5);
     pRegOnLuaStart6(g_ModStorage, MyOnLuaStart6);
-    OutputDebugStringA("[SC2_LobbyNative] v117 start_mod complete; CustomExportFix + HD Low-Lag Voice + NoiseGate/HPF + V-PTT(Transceiver auto-open) + NetCompat + AllLobbies registered!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v119 start_mod complete; CustomExportFix(reg-indep) + BaseTimeout(180s) + HD Low-Lag Voice + NoiseGate/HPF + V-PTT(Transceiver auto-open) + NetCompat + AllLobbies registered!\n");
     return (void*)g_ModStorage;
 }
 
 __declspec(dllexport) void uninstall_mod(void* mod) {
     DoSetAllowVersionMismatch(0);
+    DoSetBaseJoinTimeout(0);
     DoSetVoiceFilter(0, 0);
     DoSetVoiceQuality(0, NULL, NULL, NULL);
     if (g_OpusEncodeStub) {
@@ -3355,6 +3472,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     (void)hInst; (void)reserved;
     if (reason == DLL_PROCESS_DETACH) {
         DoSetAllowVersionMismatch(0);
+        DoSetBaseJoinTimeout(0);
         DoSetVoiceFilter(0, 0);
         DoSetVoiceQuality(0, NULL, NULL, NULL);
     }
