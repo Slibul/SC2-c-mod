@@ -60,7 +60,7 @@ if (Test-Path (Join-Path $Win64Dir "UE4SS.dll")) {
     $ActiveModsDir = $NestedModsDir
     $InactiveModsDir = $FlatModsDir
 } else {
-    throw "UE4SS v4.0.0 not found under: $Win64Dir (Run SC2_CustomMarathonMod_v2.2.2_Setup.exe to auto-install UE4SS v4.0.0)"
+    throw "UE4SS v4.0.0 not found under: $Win64Dir (Run SC2_CustomMarathonMod_v2.2.3_Setup.exe to auto-install UE4SS v4.0.0)"
 }
 
 $LuaSrc = Join-Path $ProjectRoot "Mods\SC2_CustomMarathonMod"

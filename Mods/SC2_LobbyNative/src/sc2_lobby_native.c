@@ -86,6 +86,7 @@ typedef uint8_t   (*Fn_FindSessions)(void* sessions, const void* searchingPlayer
 typedef int32_t   (*Fn_SettingsGetInt)(const void* sessionSettings, uint64_t keyFName, int32_t defaultVal);
 typedef int       (*Fn_OpusEncoderCtl)(void* opusEnc, int request, int value);
 typedef int       (*Fn_OpusEncode)(void* opusEnc, const int16_t* pcm, int frameSize, uint8_t* outBuf, int maxDataBytes);
+typedef void      (*Fn_SendVoice)(void* voiceSub, int32_t capturedBytes);
 typedef void      (*Fn_ReportVoiceNoise)(void* voiceSub, float amp);
 typedef float     (*Fn_GetVoiceAmp)(void* voiceCap);
 typedef short     (WINAPI *Fn_GetAsyncKeyState)(int vKey);
@@ -103,7 +104,8 @@ static int                       g_VoiceQualityReady = 0;
 static int                       g_VoiceFilterReady = 0;
 static volatile int32_t          g_VoiceQualityMode = 0;
 static volatile int32_t          g_VoiceNoiseGate = 0;      /* 0=OFF, 1=Light, 2=Medium(default), 3=Strong */
-static volatile int32_t          g_VoicePttMode = 0;        /* 0=Open Mic, 1=V-Key Push-to-Talk */
+static volatile int32_t          g_VoicePttMode = 0;        /* 0=Open Mic, 1=V-Key Push-to-Talk (Transceiver/T auto-opens!) */
+static volatile int32_t          g_TransceiverActive = 0;
 static volatile int32_t          g_LastVoiceGateOpen = 0;
 static volatile DWORD            g_LastGateOpenTickMs = 0;
 static DWORD                     g_GateHoldUntilMs = 0;
@@ -122,9 +124,11 @@ static uint8_t*                  g_OpusEncodeSiteAddr = NULL;
 static uint8_t                   g_OpusEncodeOrigBytes[29];
 static Fn_OpusEncode             g_FnOpusEncode = NULL;
 static uint8_t*                  g_OpusEncodeStub = NULL;
-static uint8_t*                  g_VoiceLoudnessSiteAddr = NULL;
-static uint8_t                   g_VoiceLoudnessOrigBytes[24];
+static uint8_t*                  g_VoiceTickSiteAddr = NULL;
+static uint8_t                   g_VoiceTickOrigBytes[32];
+static Fn_SendVoice              g_FnSendVoice = NULL;
 static Fn_ReportVoiceNoise       g_FnReportVoiceNoise = NULL;
+static uint32_t                  g_OffTransceiver = 0x249;
 static Fn_GetAsyncKeyState       g_FnGetAsyncKeyState = NULL;
 static Fn_GetForegroundWindow    g_FnGetForegroundWindow = NULL;
 static Fn_GetWindowThreadProcessId g_FnGetWindowThreadProcessId = NULL;
@@ -855,20 +859,40 @@ static int ScanSC2Binary(void) {
         cur = hit + 1;
     }
 
-    /*   AOB4 (24B): 48 8b 8f b8 01 00 00  48 8b 01  ff 50 60  0f 28 c8  48 8b cf  e8 ?? ?? ?? ?? */
+    /*   AOB4 (32B): SendVoice + GetCurrentAmplitude + ReportVoiceNoiseToEnemies inside USC2VoiceChatSubsystem::Tick:
+     *               48 8b cf  e8 ?? ?? ?? ??  48 8b 8f b8 01 00 00  48 8b 01  ff 50 60  0f 28 c8  48 8b cf  e8 ?? ?? ?? ?? */
     cur = textStart;
-    while (cur + 24 < textEnd) {
-        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 24));
+    while (cur + 32 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 32));
         if (!hit) break;
-        if (hit[1] == 0x8b && hit[2] == 0x8f && hit[3] == 0xb8 && hit[4] == 0x01 && hit[5] == 0x00 && hit[6] == 0x00 &&
-            hit[7] == 0x48 && hit[8] == 0x8b && hit[9] == 0x01 &&
-            hit[10] == 0xff && hit[11] == 0x50 && hit[12] == 0x60 &&
-            hit[13] == 0x0f && hit[14] == 0x28 && hit[15] == 0xc8 &&
-            hit[16] == 0x48 && hit[17] == 0x8b && hit[18] == 0xcf &&
-            hit[19] == 0xe8) {
-            g_VoiceLoudnessSiteAddr = (uint8_t*)hit;
-            memcpy(g_VoiceLoudnessOrigBytes, hit, 24);
-            g_FnReportVoiceNoise = (Fn_ReportVoiceNoise)ResolveRel32(hit + 19, 5);
+        if (hit[1] == 0x8b && hit[2] == 0xcf && hit[3] == 0xe8 &&
+            hit[8] == 0x48 && hit[9] == 0x8b && hit[10] == 0x8f && hit[11] == 0xb8 && hit[12] == 0x01 && hit[13] == 0x00 && hit[14] == 0x00 &&
+            hit[15] == 0x48 && hit[16] == 0x8b && hit[17] == 0x01 &&
+            hit[18] == 0xff && hit[19] == 0x50 && hit[20] == 0x60 &&
+            hit[21] == 0x0f && hit[22] == 0x28 && hit[23] == 0xc8 &&
+            hit[24] == 0x48 && hit[25] == 0x8b && hit[26] == 0xcf &&
+            hit[27] == 0xe8) {
+            g_VoiceTickSiteAddr = (uint8_t*)hit;
+            memcpy(g_VoiceTickOrigBytes, hit, 32);
+            g_FnSendVoice = (Fn_SendVoice)ResolveRel32(hit + 3, 5);
+            g_FnReportVoiceNoise = (Fn_ReportVoiceNoise)ResolveRel32(hit + 27, 5);
+            /* Auto-discover USC2VoiceChatSubsystem::bTransceiver (+0x249) inside g_FnSendVoice:
+             *   80 bf [off32] 00  75 ??  0f 57 c0  66 0f 2f 87 */
+            if (g_FnSendVoice) {
+                const uint8_t* sv = (const uint8_t*)g_FnSendVoice;
+                for (size_t k = 0x100; k < 0x260; ++k) {
+                    if (sv[k] == 0x80 && sv[k + 1] == 0xbf && sv[k + 6] == 0x00 &&
+                        sv[k + 7] == 0x75 && sv[k + 9] == 0x0f && sv[k + 10] == 0x57 &&
+                        sv[k + 11] == 0xc0 && sv[k + 12] == 0x66 && sv[k + 13] == 0x0f && sv[k + 14] == 0x2f) {
+                        uint32_t off = 0;
+                        memcpy(&off, sv + k + 2, 4);
+                        if (off >= 0x180 && off <= 0x400) {
+                            g_OffTransceiver = off;
+                        }
+                        break;
+                    }
+                }
+            }
             break;
         }
         cur = hit + 1;
@@ -1129,13 +1153,14 @@ static int MyOpusEncode(void* opusEnc, const int16_t* pcm, int frameSize, uint8_
     int32_t gateLvl = g_VoiceNoiseGate;
     DWORD nowMs = GetTickCount();
 
-    /* 1. V-Key Push-to-Talk (VK_V = 0x56) with 180ms tail hold & foreground check */
+    /* 1. V-Key Push-to-Talk (VK_V = 0x56) with 180ms tail hold & foreground check.
+     *    In-game Transceiver / Radio (hold T, or any rebound transceiver key) ALWAYS opens PTT automatically without needing V! */
     if (pttMode != 0) {
-        int vHeld = 0;
-        if (g_FnGetAsyncKeyState && IsGameWindowForeground()) {
-            vHeld = ((g_FnGetAsyncKeyState(0x56 /* 'V' */) & 0x8000) != 0) ? 1 : 0;
+        int openByKey = (g_TransceiverActive != 0) ? 1 : 0;
+        if (!openByKey && g_FnGetAsyncKeyState && IsGameWindowForeground()) {
+            openByKey = ((g_FnGetAsyncKeyState(0x56 /* 'V' */) & 0x8000) != 0) ? 1 : 0;
         }
-        if (vHeld) {
+        if (openByKey) {
             g_PttHoldUntilMs = nowMs + 180;
         } else if ((int32_t)(nowMs - g_PttHoldUntilMs) > 0) {
             g_GateGain = 0.0f;
@@ -1235,22 +1260,34 @@ static int MyOpusEncode(void* opusEnc, const int16_t* pcm, int frameSize, uint8_
     return g_FnOpusEncode(opusEnc, outPcm, frameSize, outBuf, maxDataBytes);
 }
 
-static void OnReportVoiceLoudness(void* voiceSub) {
-    if (!voiceSub || !g_FnReportVoiceNoise) return;
-    float amp = 0.0f;
-    int filterActive = (g_VoiceNoiseGate != 0 || g_VoicePttMode != 0) ? 1 : 0;
-    DWORD nowMs = GetTickCount();
-    int gateRecentlyOpen = (g_LastVoiceGateOpen != 0 && (nowMs - g_LastGateOpenTickMs) <= 250) ? 1 : 0;
-    if (!filterActive || gateRecentlyOpen) {
-        void* cap = *(void**)((uint8_t*)voiceSub + 0x1b8);
-        if (cap) {
-            void** vtbl = *(void***)cap;
-            if (vtbl && vtbl[0x60 / 8]) {
-                amp = ((Fn_GetVoiceAmp)vtbl[0x60 / 8])(cap);
+static void OnVoiceTick(void* voiceSub, int32_t capturedBytes) {
+    if (!voiceSub) return;
+    /* Read live USC2VoiceChatSubsystem::bTransceiver (+0x249) BEFORE encoding so holding T (Transceiver)
+     * immediately opens PTT on the exact same tick without needing V (short-tap T Pin leaves bTransceiver=0!) */
+    g_TransceiverActive = (((uint8_t*)voiceSub)[g_OffTransceiver] != 0) ? 1 : 0;
+
+    if (g_FnSendVoice) {
+        g_FnSendVoice(voiceSub, capturedBytes);
+    }
+
+    if (g_FnReportVoiceNoise) {
+        float amp = 0.0f;
+        int filterActive = (g_VoiceNoiseGate != 0 || g_VoicePttMode != 0) ? 1 : 0;
+        DWORD nowMs = GetTickCount();
+        int gateRecentlyOpen = (g_LastVoiceGateOpen != 0 && (nowMs - g_LastGateOpenTickMs) <= 250) ? 1 : 0;
+        if (!filterActive || gateRecentlyOpen) {
+            void* cap = *(void**)((uint8_t*)voiceSub + 0x1b8);
+            if (cap) {
+                void** vtbl = *(void***)cap;
+                if (vtbl && vtbl[0x60 / 8]) {
+                    amp = ((Fn_GetVoiceAmp)vtbl[0x60 / 8])(cap);
+                }
             }
         }
+        g_FnReportVoiceNoise(voiceSub, amp);
     }
-    g_FnReportVoiceNoise(voiceSub, amp);
+
+    g_TransceiverActive = 0;
 }
 
 static int EnsureOpusEncodeStub(void) {
@@ -1301,10 +1338,10 @@ static int DoSetVoiceFilter(int noiseGate, int pttMode) {
             VirtualProtect(g_OpusEncodeSiteAddr, 29, oldP, &dummy);
             FlushInstructionCache(GetCurrentProcess(), g_OpusEncodeSiteAddr, 29);
         }
-        if (g_VoiceLoudnessSiteAddr && VirtualProtect(g_VoiceLoudnessSiteAddr, 24, PAGE_EXECUTE_READWRITE, &oldP)) {
-            memcpy(g_VoiceLoudnessSiteAddr, g_VoiceLoudnessOrigBytes, 24);
-            VirtualProtect(g_VoiceLoudnessSiteAddr, 24, oldP, &dummy);
-            FlushInstructionCache(GetCurrentProcess(), g_VoiceLoudnessSiteAddr, 24);
+        if (g_VoiceTickSiteAddr && VirtualProtect(g_VoiceTickSiteAddr, 32, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_VoiceTickSiteAddr, g_VoiceTickOrigBytes, 32);
+            VirtualProtect(g_VoiceTickSiteAddr, 32, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_VoiceTickSiteAddr, 32);
         }
         g_VoiceFilterPatched = 0;
         return 1;
@@ -1329,19 +1366,19 @@ static int DoSetVoiceFilter(int noiseGate, int pttMode) {
     VirtualProtect(g_OpusEncodeSiteAddr, 29, oldP, &dummy);
     FlushInstructionCache(GetCurrentProcess(), g_OpusEncodeSiteAddr, 29);
 
-    /* 2. Patch 24-byte enemy-loudness callsite: mov rcx, rdi; mov rax, &OnReportVoiceLoudness; call rax; 9x NOP */
-    if (g_VoiceLoudnessSiteAddr && g_FnReportVoiceNoise) {
-        uint8_t pLoud[24];
-        memset(pLoud, 0x90, 24);
-        pLoud[0] = 0x48; pLoud[1] = 0x8b; pLoud[2] = 0xcf; /* mov rcx, rdi */
-        pLoud[3] = 0x48; pLoud[4] = 0xb8;                  /* mov rax, imm64 */
-        uintptr_t loudFn = (uintptr_t)&OnReportVoiceLoudness;
-        memcpy(pLoud + 5, &loudFn, 8);
-        pLoud[13] = 0xff; pLoud[14] = 0xd0;                /* call rax */
-        if (VirtualProtect(g_VoiceLoudnessSiteAddr, 24, PAGE_EXECUTE_READWRITE, &oldP)) {
-            memcpy(g_VoiceLoudnessSiteAddr, pLoud, 24);
-            VirtualProtect(g_VoiceLoudnessSiteAddr, 24, oldP, &dummy);
-            FlushInstructionCache(GetCurrentProcess(), g_VoiceLoudnessSiteAddr, 24);
+    /* 2. Patch 32-byte SendVoice+Loudness tick site: mov rcx, rdi; mov rax, &OnVoiceTick; call rax; 17x NOP */
+    if (g_VoiceTickSiteAddr && g_FnSendVoice && g_FnReportVoiceNoise) {
+        uint8_t pTick[32];
+        memset(pTick, 0x90, 32);
+        pTick[0] = 0x48; pTick[1] = 0x8b; pTick[2] = 0xcf; /* mov rcx, rdi (edx already holds capturedBytes!) */
+        pTick[3] = 0x48; pTick[4] = 0xb8;                  /* mov rax, imm64 */
+        uintptr_t tickFn = (uintptr_t)&OnVoiceTick;
+        memcpy(pTick + 5, &tickFn, 8);
+        pTick[13] = 0xff; pTick[14] = 0xd0;                /* call rax */
+        if (VirtualProtect(g_VoiceTickSiteAddr, 32, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_VoiceTickSiteAddr, pTick, 32);
+            VirtualProtect(g_VoiceTickSiteAddr, 32, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_VoiceTickSiteAddr, 32);
         }
     }
 
@@ -2844,7 +2881,7 @@ static size_t PopLuaStringCopy(const void* lua, int32_t idx, char* outBuf, size_
 static int Lua_GetVersion(const void* lua) {
     int64_t ver = 0;
     if (ScanSC2Binary()) {
-        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady) ver = 116;
+        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady) ver = 117;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady) ver = 115;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady) ver = 114;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady) ver = 112;
@@ -3290,7 +3327,7 @@ __declspec(dllexport) void* start_mod(void) {
     g_ModConstructed = 1;
     pRegOnLuaStart5(g_ModStorage, MyOnLuaStart5);
     pRegOnLuaStart6(g_ModStorage, MyOnLuaStart6);
-    OutputDebugStringA("[SC2_LobbyNative] v116 start_mod complete; CustomExportFix + HD Low-Lag Voice + NoiseGate/HPF + V-PTT + NetCompat + AllLobbies registered!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v117 start_mod complete; CustomExportFix + HD Low-Lag Voice + NoiseGate/HPF + V-PTT(Transceiver auto-open) + NetCompat + AllLobbies registered!\n");
     return (void*)g_ModStorage;
 }
 
