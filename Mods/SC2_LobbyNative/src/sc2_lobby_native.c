@@ -85,6 +85,12 @@ typedef void      (*Fn_QuerySetInt)(void* querySettings, uint64_t keyFName, cons
 typedef uint8_t   (*Fn_FindSessions)(void* sessions, const void* searchingPlayerNetId, SharedPtr* searchSettingsRef);
 typedef int32_t   (*Fn_SettingsGetInt)(const void* sessionSettings, uint64_t keyFName, int32_t defaultVal);
 typedef int       (*Fn_OpusEncoderCtl)(void* opusEnc, int request, int value);
+typedef int       (*Fn_OpusEncode)(void* opusEnc, const int16_t* pcm, int frameSize, uint8_t* outBuf, int maxDataBytes);
+typedef void      (*Fn_ReportVoiceNoise)(void* voiceSub, float amp);
+typedef float     (*Fn_GetVoiceAmp)(void* voiceCap);
+typedef short     (WINAPI *Fn_GetAsyncKeyState)(int vKey);
+typedef HWND      (WINAPI *Fn_GetForegroundWindow)(void);
+typedef DWORD     (WINAPI *Fn_GetWindowThreadProcessId)(HWND hWnd, LPDWORD lpdwProcessId);
 
 static int                       g_ScanState = 0; /* 0=not scanned, 1=ok, -1=failed */
 static int                       g_MapSyncReady = 0;
@@ -94,13 +100,34 @@ static int                       g_CustomExportFixReady = 0;
 static int                       g_NetCompatReady = 0;
 static int                       g_AllLobbiesReady = 0;
 static int                       g_VoiceQualityReady = 0;
+static int                       g_VoiceFilterReady = 0;
 static volatile int32_t          g_VoiceQualityMode = 0;
+static volatile int32_t          g_VoiceNoiseGate = 0;      /* 0=OFF, 1=Light, 2=Medium(default), 3=Strong */
+static volatile int32_t          g_VoicePttMode = 0;        /* 0=Open Mic, 1=V-Key Push-to-Talk */
+static volatile int32_t          g_LastVoiceGateOpen = 0;
+static volatile DWORD            g_LastGateOpenTickMs = 0;
+static DWORD                     g_GateHoldUntilMs = 0;
+static DWORD                     g_PttHoldUntilMs = 0;
+static float                     g_GateGain = 0.0f;
+static float                     g_HpfPrevX = 0.0f;
+static float                     g_HpfPrevY = 0.0f;
 static int                       g_OpusCtlPatched = 0;
+static int                       g_VoiceFilterPatched = 0;
 static uint8_t*                  g_OpusCtlBlockAddr = NULL;
 static uint8_t                   g_OpusCtlOrigBytes[74];
 static Fn_OpusEncoderCtl         g_FnOpusEncoderCtl = NULL;
 static uint8_t*                  g_VoiceRateInitPtr = NULL;
 static int32_t*                  g_VoiceRateValPtr = NULL;
+static uint8_t*                  g_OpusEncodeSiteAddr = NULL;
+static uint8_t                   g_OpusEncodeOrigBytes[29];
+static Fn_OpusEncode             g_FnOpusEncode = NULL;
+static uint8_t*                  g_OpusEncodeStub = NULL;
+static uint8_t*                  g_VoiceLoudnessSiteAddr = NULL;
+static uint8_t                   g_VoiceLoudnessOrigBytes[24];
+static Fn_ReportVoiceNoise       g_FnReportVoiceNoise = NULL;
+static Fn_GetAsyncKeyState       g_FnGetAsyncKeyState = NULL;
+static Fn_GetForegroundWindow    g_FnGetForegroundWindow = NULL;
+static Fn_GetWindowThreadProcessId g_FnGetWindowThreadProcessId = NULL;
 static Fn_OperatorNew            g_FnOperatorNew = NULL;
 static void*                     g_SearchRefCtrlVtbl = NULL;
 static void*                     g_SearchVtbl = NULL;
@@ -806,6 +833,61 @@ static int ScanSC2Binary(void) {
         g_VoiceQualityReady = 1;
     }
 
+    /* 11e. Scan FVoiceEncoderOpus::Encode opus_encode callsite (29B) & USC2VoiceChatSubsystem loudness callsite (24B):
+     *   AOB3 (29B): 45 8b 47 18  49 8b 4f 20  4c 63 cb  49 63 d6  4c 03 c8  49 03 d2  89 6c 24 20  e8 ?? ?? ?? ?? */
+    cur = textStart;
+    while (cur + 33 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x45, (size_t)(textEnd - cur - 33));
+        if (!hit) break;
+        if (hit[1] == 0x8b && hit[2] == 0x47 && hit[3] == 0x18 &&
+            hit[4] == 0x49 && hit[5] == 0x8b && hit[6] == 0x4f && hit[7] == 0x20 &&
+            hit[8] == 0x4c && hit[9] == 0x63 && hit[10] == 0xcb &&
+            hit[11] == 0x49 && hit[12] == 0x63 && hit[13] == 0xd6 &&
+            hit[14] == 0x4c && hit[15] == 0x03 && hit[16] == 0xc8 &&
+            hit[17] == 0x49 && hit[18] == 0x03 && hit[19] == 0xd2 &&
+            hit[20] == 0x89 && hit[21] == 0x6c && hit[22] == 0x24 && hit[23] == 0x20 &&
+            hit[24] == 0xe8 && hit[29] == 0x85 && hit[30] == 0xc0 && hit[31] == 0x0f && hit[32] == 0x88) {
+            g_OpusEncodeSiteAddr = (uint8_t*)hit;
+            memcpy(g_OpusEncodeOrigBytes, hit, 29);
+            g_FnOpusEncode = (Fn_OpusEncode)ResolveRel32(hit + 24, 5);
+            break;
+        }
+        cur = hit + 1;
+    }
+
+    /*   AOB4 (24B): 48 8b 8f b8 01 00 00  48 8b 01  ff 50 60  0f 28 c8  48 8b cf  e8 ?? ?? ?? ?? */
+    cur = textStart;
+    while (cur + 24 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 24));
+        if (!hit) break;
+        if (hit[1] == 0x8b && hit[2] == 0x8f && hit[3] == 0xb8 && hit[4] == 0x01 && hit[5] == 0x00 && hit[6] == 0x00 &&
+            hit[7] == 0x48 && hit[8] == 0x8b && hit[9] == 0x01 &&
+            hit[10] == 0xff && hit[11] == 0x50 && hit[12] == 0x60 &&
+            hit[13] == 0x0f && hit[14] == 0x28 && hit[15] == 0xc8 &&
+            hit[16] == 0x48 && hit[17] == 0x8b && hit[18] == 0xcf &&
+            hit[19] == 0xe8) {
+            g_VoiceLoudnessSiteAddr = (uint8_t*)hit;
+            memcpy(g_VoiceLoudnessOrigBytes, hit, 24);
+            g_FnReportVoiceNoise = (Fn_ReportVoiceNoise)ResolveRel32(hit + 19, 5);
+            break;
+        }
+        cur = hit + 1;
+    }
+
+    if (!g_FnGetAsyncKeyState) {
+        HMODULE hUser32 = GetModuleHandleA("user32.dll");
+        if (!hUser32) hUser32 = LoadLibraryA("user32.dll");
+        if (hUser32) {
+            g_FnGetAsyncKeyState = (Fn_GetAsyncKeyState)GetProcAddress(hUser32, "GetAsyncKeyState");
+            g_FnGetForegroundWindow = (Fn_GetForegroundWindow)GetProcAddress(hUser32, "GetForegroundWindow");
+            g_FnGetWindowThreadProcessId = (Fn_GetWindowThreadProcessId)GetProcAddress(hUser32, "GetWindowThreadProcessId");
+        }
+    }
+
+    if (g_OpusEncodeSiteAddr && g_FnOpusEncode) {
+        g_VoiceFilterReady = 1;
+    }
+
     if (g_FnGetMapSeedSub && g_FnFNameWStr && g_FnFindProp && g_FnFree) {
         g_MapSyncReady = 1;
     }
@@ -1025,6 +1107,245 @@ static int DoSetVoiceQuality(int mode, int* outRate, int* outBitrate, int* outCp
     VirtualProtect(g_OpusCtlBlockAddr, 74, oldProt, &dummy);
     FlushInstructionCache(GetCurrentProcess(), g_OpusCtlBlockAddr, 74);
     g_OpusCtlPatched = (mode != 0) ? 1 : 0;
+    return 1;
+}
+
+static int IsGameWindowForeground(void) {
+    if (!g_FnGetForegroundWindow || !g_FnGetWindowThreadProcessId) return 1;
+    HWND fg = g_FnGetForegroundWindow();
+    if (!fg) return 0;
+    DWORD pid = 0;
+    g_FnGetWindowThreadProcessId(fg, &pid);
+    return (pid == GetCurrentProcessId()) ? 1 : 0;
+}
+
+static int MyOpusEncode(void* opusEnc, const int16_t* pcm, int frameSize, uint8_t* outBuf, int maxDataBytes) {
+    if (!g_FnOpusEncode) return 1;
+    if (!opusEnc || !pcm || frameSize <= 0 || frameSize > 1920) {
+        return g_FnOpusEncode(opusEnc, pcm, frameSize, outBuf, maxDataBytes);
+    }
+
+    int32_t pttMode = g_VoicePttMode;
+    int32_t gateLvl = g_VoiceNoiseGate;
+    DWORD nowMs = GetTickCount();
+
+    /* 1. V-Key Push-to-Talk (VK_V = 0x56) with 180ms tail hold & foreground check */
+    if (pttMode != 0) {
+        int vHeld = 0;
+        if (g_FnGetAsyncKeyState && IsGameWindowForeground()) {
+            vHeld = ((g_FnGetAsyncKeyState(0x56 /* 'V' */) & 0x8000) != 0) ? 1 : 0;
+        }
+        if (vHeld) {
+            g_PttHoldUntilMs = nowMs + 180;
+        } else if ((int32_t)(nowMs - g_PttHoldUntilMs) > 0) {
+            g_GateGain = 0.0f;
+            g_HpfPrevX = 0.0f;
+            g_HpfPrevY = 0.0f;
+            g_LastVoiceGateOpen = 0;
+            return 1; /* DTX silent frame -> 0 bytes transmitted, 0 CPU encode */
+        }
+    }
+
+    /* 2. Pass through cleanly when Noise Gate is OFF */
+    if (gateLvl <= 0) {
+        g_LastVoiceGateOpen = 1;
+        g_LastGateOpenTickMs = nowMs;
+        return g_FnOpusEncode(opusEnc, pcm, frameSize, outBuf, maxDataBytes);
+    }
+
+    /* 3. Ultra-light 100 Hz 1st-order High-Pass Filter + Mean-Square energy (no sqrt, <0.03ms CPU) */
+    float alpha = (frameSize >= 800) ? 0.987f : ((frameSize >= 400) ? 0.974f : 0.961f);
+    float prevX = g_HpfPrevX;
+    float prevY = g_HpfPrevY;
+    float hpfBuf[1920];
+    double sumSq = 0.0;
+    for (int i = 0; i < frameSize; ++i) {
+        float x = (float)pcm[i] * (1.0f / 32768.0f);
+        float y = alpha * (prevY + x - prevX);
+        prevX = x;
+        prevY = y;
+        hpfBuf[i] = y;
+        sumSq += (double)(y * y);
+    }
+    g_HpfPrevX = prevX;
+    g_HpfPrevY = prevY;
+
+    float meanSq = (float)(sumSq / (double)frameSize);
+
+    /* Dual-threshold hysteresis (squared RMS) + Hold time per strength level */
+    float openSq, closeSq;
+    DWORD holdMs;
+    if (gateLvl == 1) {
+        /* Light: cuts PC fan & subtle ambient hum (open=0.010, close=0.006) */
+        openSq  = 0.010f * 0.010f;
+        closeSq = 0.006f * 0.006f;
+        holdMs  = 280;
+    } else if (gateLvl >= 3) {
+        /* Strong: aggressively blocks distant speech & loud keyboards (open=0.042, close=0.024) */
+        openSq  = 0.042f * 0.042f;
+        closeSq = 0.024f * 0.024f;
+        holdMs  = 220;
+    } else {
+        /* Medium (Default): blocks keyboard clicks & background voices cleanly (open=0.022, close=0.012) */
+        openSq  = 0.022f * 0.022f;
+        closeSq = 0.012f * 0.012f;
+        holdMs  = 250;
+    }
+
+    int isOpen = (g_GateGain > 0.5f) ? 1 : 0;
+    if (meanSq >= openSq || (isOpen && meanSq >= closeSq)) {
+        g_GateHoldUntilMs = nowMs + holdMs;
+    }
+    int wantOpen = ((int32_t)(nowMs - g_GateHoldUntilMs) <= 0) ? 1 : 0;
+
+    if (!wantOpen && g_GateGain < 0.002f) {
+        g_GateGain = 0.0f;
+        g_LastVoiceGateOpen = 0;
+        return 1; /* DTX silent frame -> 0 bytes sent, 0 background chatter leaked */
+    }
+
+    /* Smooth 8ms attack / 35ms release envelope (zero clicks/pops) */
+    float stepUp   = (frameSize >= 800) ? 0.0026f : ((frameSize >= 400) ? 0.0052f : 0.0078f);
+    float stepDown = (frameSize >= 800) ? 0.0006f : ((frameSize >= 400) ? 0.0012f : 0.0018f);
+    float gain = g_GateGain;
+    int16_t outPcm[1920];
+    for (int i = 0; i < frameSize; ++i) {
+        if (wantOpen) {
+            gain += stepUp;
+            if (gain > 1.0f) gain = 1.0f;
+        } else {
+            gain -= stepDown;
+            if (gain < 0.0f) gain = 0.0f;
+        }
+        float v = hpfBuf[i] * gain * 32767.0f;
+        if (v > 32767.0f) v = 32767.0f;
+        else if (v < -32768.0f) v = -32768.0f;
+        outPcm[i] = (int16_t)v;
+    }
+    g_GateGain = gain;
+
+    if (!wantOpen && gain < 0.002f) {
+        g_GateGain = 0.0f;
+        g_LastVoiceGateOpen = 0;
+        return 1;
+    }
+
+    g_LastVoiceGateOpen = 1;
+    g_LastGateOpenTickMs = nowMs;
+    return g_FnOpusEncode(opusEnc, outPcm, frameSize, outBuf, maxDataBytes);
+}
+
+static void OnReportVoiceLoudness(void* voiceSub) {
+    if (!voiceSub || !g_FnReportVoiceNoise) return;
+    float amp = 0.0f;
+    int filterActive = (g_VoiceNoiseGate != 0 || g_VoicePttMode != 0) ? 1 : 0;
+    DWORD nowMs = GetTickCount();
+    int gateRecentlyOpen = (g_LastVoiceGateOpen != 0 && (nowMs - g_LastGateOpenTickMs) <= 250) ? 1 : 0;
+    if (!filterActive || gateRecentlyOpen) {
+        void* cap = *(void**)((uint8_t*)voiceSub + 0x1b8);
+        if (cap) {
+            void** vtbl = *(void***)cap;
+            if (vtbl && vtbl[0x60 / 8]) {
+                amp = ((Fn_GetVoiceAmp)vtbl[0x60 / 8])(cap);
+            }
+        }
+    }
+    g_FnReportVoiceNoise(voiceSub, amp);
+}
+
+static int EnsureOpusEncodeStub(void) {
+    if (g_OpusEncodeStub) return 1;
+    uint8_t* stub = (uint8_t*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub) return 0;
+    memset(stub, 0x90, 64);
+    /* sub rsp, 0x28; compute opus_encode args; call MyOpusEncode; add rsp, 0x28; ret */
+    size_t k = 0;
+    stub[k++] = 0x48; stub[k++] = 0x83; stub[k++] = 0xec; stub[k++] = 0x28; /* sub rsp, 0x28 */
+    stub[k++] = 0x45; stub[k++] = 0x8b; stub[k++] = 0x47; stub[k++] = 0x18; /* mov r8d, [r15+0x18] */
+    stub[k++] = 0x49; stub[k++] = 0x8b; stub[k++] = 0x4f; stub[k++] = 0x20; /* mov rcx, [r15+0x20] */
+    stub[k++] = 0x4c; stub[k++] = 0x63; stub[k++] = 0xcb;                   /* movsxd r9, ebx */
+    stub[k++] = 0x4c; stub[k++] = 0x03; stub[k++] = 0xc8;                   /* add r9, rax */
+    stub[k++] = 0x49; stub[k++] = 0x63; stub[k++] = 0xd6;                   /* movsxd rdx, r14d */
+    stub[k++] = 0x49; stub[k++] = 0x03; stub[k++] = 0xd2;                   /* add rdx, r10 */
+    stub[k++] = 0x89; stub[k++] = 0x6c; stub[k++] = 0x24; stub[k++] = 0x20; /* mov [rsp+0x20], ebp */
+    stub[k++] = 0x48; stub[k++] = 0xb8;                                     /* mov rax, imm64 */
+    uintptr_t fnAddr = (uintptr_t)&MyOpusEncode;
+    memcpy(stub + k, &fnAddr, 8); k += 8;
+    stub[k++] = 0xff; stub[k++] = 0xd0;                                     /* call rax */
+    stub[k++] = 0x48; stub[k++] = 0x83; stub[k++] = 0xc4; stub[k++] = 0x28; /* add rsp, 0x28 */
+    stub[k++] = 0xc3;                                                       /* ret */
+    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+    g_OpusEncodeStub = stub;
+    return 1;
+}
+
+static int DoSetVoiceFilter(int noiseGate, int pttMode) {
+    if (noiseGate < 0) noiseGate = 0;
+    if (noiseGate > 3) noiseGate = 3;
+    pttMode = (pttMode != 0) ? 1 : 0;
+
+    if (!ScanSC2Binary() || !g_VoiceFilterReady) return 0;
+
+    g_VoiceNoiseGate = noiseGate;
+    g_VoicePttMode = pttMode;
+    g_GateGain = 0.0f;
+    g_HpfPrevX = 0.0f;
+    g_HpfPrevY = 0.0f;
+
+    int needPatch = (noiseGate != 0 || pttMode != 0) ? 1 : 0;
+    if (!needPatch) {
+        if (!g_VoiceFilterPatched) return 1;
+        DWORD oldP = 0, dummy = 0;
+        if (g_OpusEncodeSiteAddr && VirtualProtect(g_OpusEncodeSiteAddr, 29, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_OpusEncodeSiteAddr, g_OpusEncodeOrigBytes, 29);
+            VirtualProtect(g_OpusEncodeSiteAddr, 29, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_OpusEncodeSiteAddr, 29);
+        }
+        if (g_VoiceLoudnessSiteAddr && VirtualProtect(g_VoiceLoudnessSiteAddr, 24, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_VoiceLoudnessSiteAddr, g_VoiceLoudnessOrigBytes, 24);
+            VirtualProtect(g_VoiceLoudnessSiteAddr, 24, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_VoiceLoudnessSiteAddr, 24);
+        }
+        g_VoiceFilterPatched = 0;
+        return 1;
+    }
+
+    if (g_VoiceFilterPatched) return 1;
+    if (!EnsureOpusEncodeStub()) return 0;
+
+    /* 1. Patch 29-byte opus_encode site: mov r11, stub; call r11; 16x NOP */
+    uint8_t pEnc[29];
+    memset(pEnc, 0x90, 29);
+    pEnc[0] = 0x49; pEnc[1] = 0xbb;
+    uintptr_t stubAddr = (uintptr_t)g_OpusEncodeStub;
+    memcpy(pEnc + 2, &stubAddr, 8);
+    pEnc[10] = 0x41; pEnc[11] = 0xff; pEnc[12] = 0xd3;
+
+    DWORD oldP = 0, dummy = 0;
+    if (!VirtualProtect(g_OpusEncodeSiteAddr, 29, PAGE_EXECUTE_READWRITE, &oldP)) {
+        return 0;
+    }
+    memcpy(g_OpusEncodeSiteAddr, pEnc, 29);
+    VirtualProtect(g_OpusEncodeSiteAddr, 29, oldP, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), g_OpusEncodeSiteAddr, 29);
+
+    /* 2. Patch 24-byte enemy-loudness callsite: mov rcx, rdi; mov rax, &OnReportVoiceLoudness; call rax; 9x NOP */
+    if (g_VoiceLoudnessSiteAddr && g_FnReportVoiceNoise) {
+        uint8_t pLoud[24];
+        memset(pLoud, 0x90, 24);
+        pLoud[0] = 0x48; pLoud[1] = 0x8b; pLoud[2] = 0xcf; /* mov rcx, rdi */
+        pLoud[3] = 0x48; pLoud[4] = 0xb8;                  /* mov rax, imm64 */
+        uintptr_t loudFn = (uintptr_t)&OnReportVoiceLoudness;
+        memcpy(pLoud + 5, &loudFn, 8);
+        pLoud[13] = 0xff; pLoud[14] = 0xd0;                /* call rax */
+        if (VirtualProtect(g_VoiceLoudnessSiteAddr, 24, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_VoiceLoudnessSiteAddr, pLoud, 24);
+            VirtualProtect(g_VoiceLoudnessSiteAddr, 24, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_VoiceLoudnessSiteAddr, 24);
+        }
+    }
+
+    g_VoiceFilterPatched = 1;
     return 1;
 }
 
@@ -2523,7 +2844,8 @@ static size_t PopLuaStringCopy(const void* lua, int32_t idx, char* outBuf, size_
 static int Lua_GetVersion(const void* lua) {
     int64_t ver = 0;
     if (ScanSC2Binary()) {
-        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady) ver = 115;
+        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady) ver = 116;
+        else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady) ver = 115;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady) ver = 114;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady) ver = 112;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady) ver = 110;
@@ -2534,6 +2856,22 @@ static int Lua_GetVersion(const void* lua) {
     }
     pLuaSetInt(lua, ver);
     return 1;
+}
+
+static int Lua_SetVoiceFilter(const void* lua) {
+    int ng = 2;
+    int ptt = 0;
+    int32_t argc = pLuaGetStack(lua);
+    if (argc >= 1) ng = (int)pLuaGetInt(lua, 1);
+    if (argc >= 2) {
+        if (pLuaIsBool(lua, 1)) ptt = pLuaGetBool(lua, 1) ? 1 : 0;
+        else ptt = pLuaGetInt(lua, 1) != 0 ? 1 : 0;
+    }
+    int ok = DoSetVoiceFilter(ng, ptt);
+    pLuaSetBool(lua, (uint8_t)(ok ? 1 : 0));
+    pLuaSetInt(lua, (int64_t)g_VoiceNoiseGate);
+    pLuaSetInt(lua, (int64_t)g_VoicePttMode);
+    return 3;
 }
 
 static int Lua_SetVoiceQuality(const void* lua) {
@@ -2903,6 +3241,7 @@ static void RegisterAllLuaGlobals(const void* lua, const void* main_lua) {
     if (!target) return;
     RegOne(target, "SC2Native_GetVersion",              Lua_GetVersion);
     RegOne(target, "SC2Native_SetVoiceQuality",         Lua_SetVoiceQuality);
+    RegOne(target, "SC2Native_SetVoiceFilter",          Lua_SetVoiceFilter);
     RegOne(target, "SC2Native_StartAllLobbiesQuery",    Lua_StartAllLobbiesQuery);
     RegOne(target, "SC2Native_PollAllLobbiesQuery",     Lua_PollAllLobbiesQuery);
     RegOne(target, "SC2Native_SetAllowVersionMismatch", Lua_SetAllowVersionMismatch);
@@ -2945,18 +3284,24 @@ __declspec(dllexport) void* start_mod(void) {
     ScanSC2Binary();
     DoSetFixCustomExport(1, NULL);
     DoSetVoiceQuality(1, NULL, NULL, NULL);
+    DoSetVoiceFilter(2, 0);
     memset(g_ModStorage, 0, sizeof(g_ModStorage));
     pModCtor(g_ModStorage);
     g_ModConstructed = 1;
     pRegOnLuaStart5(g_ModStorage, MyOnLuaStart5);
     pRegOnLuaStart6(g_ModStorage, MyOnLuaStart6);
-    OutputDebugStringA("[SC2_LobbyNative] v115 start_mod complete; CustomExportFix + HD Low-Lag Voice(48kHz/40k/Cplx6/DTX/FEC) + NetCompat + AllLobbies registered!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v116 start_mod complete; CustomExportFix + HD Low-Lag Voice + NoiseGate/HPF + V-PTT + NetCompat + AllLobbies registered!\n");
     return (void*)g_ModStorage;
 }
 
 __declspec(dllexport) void uninstall_mod(void* mod) {
     DoSetAllowVersionMismatch(0);
+    DoSetVoiceFilter(0, 0);
     DoSetVoiceQuality(0, NULL, NULL, NULL);
+    if (g_OpusEncodeStub) {
+        VirtualFree(g_OpusEncodeStub, 0, MEM_RELEASE);
+        g_OpusEncodeStub = NULL;
+    }
     ReleaseAllLobbiesSearch();
     StopTranslatorWorker();
     if (mod && g_ModConstructed && pModDtor) {
@@ -2973,6 +3318,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     (void)hInst; (void)reserved;
     if (reason == DLL_PROCESS_DETACH) {
         DoSetAllowVersionMismatch(0);
+        DoSetVoiceFilter(0, 0);
         DoSetVoiceQuality(0, NULL, NULL, NULL);
     }
     return TRUE;

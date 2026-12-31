@@ -1,4 +1,4 @@
-# SC2 Custom Marathon & Multiplayer Expansion Mod v2.2.0
+# SC2 Custom Marathon & Multiplayer Expansion Mod v2.2.1
 
 그림자 복도 2 (**Shadow Corridor 2**, UE 5.8.3)용 UE4SS v4.0.0 기반 **커스텀 마라톤 · 스테이지 기믹 에디터 · 멀티플레이 확장 모드**입니다.
 
@@ -10,7 +10,7 @@
 
 ## 빠른 설치 (EXE 설치 프로그램 — 추천)
 
-1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.2.0_Setup.exe`** 를 다운로드합니다.
+1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.2.1_Setup.exe`** 를 다운로드합니다.
 2. EXE를 실행합니다.
    - Steam `ShadowCorridor2` 설치 경로를 자동으로 찾습니다(직접 찾아보기 가능).
    - **UE4SS v4.0.0**이 미설치된 경우 공식 `RE-UE4SS v4.0.0`을 자동 다운로드 및 설치합니다.
@@ -33,15 +33,17 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 ---
 
-## 주요 기능 (v2.2.0)
+## 주요 기능 (v2.2.1)
 
-### 0. 호스트·게스트 익스플로잇 방어 & 세이브 보호 실드 (`security_shield.lua`) + 저렉 HD 마이크 (`SC2_LobbyNative v115`)
+### 0. 호스트·게스트 익스플로잇 방어 & 세이브 보호 실드 (`security_shield.lua`) + 저렉 HD 마이크 · 잡음 차단 · V키 PTT (`SC2_LobbyNative v116`)
 - **상시 세이브·PC 보호 (호스트 + 게스트 양방향)**:
   - 원격 RPC를 통한 세이브 삭제(`DeleteGameInSlot`), 세이브/스토리 초기화(`ClearData` / `ResetStory_StartPrologue`), 타 슬롯 덮어쓰기, 재귀 RPC 반사 공격 차단 (호스트는 악성 게스트 즉시 격리하여 방 안 바닐라 게스트까지 보호).
   - 원격 콘솔 명령(`ExecuteConsoleCommand`/`ServerExec`), 원격 URL 실행(`LaunchURL`), 원격 강제 종료(`QuitGame`), 업적·기록·키설정 변조 차단 (라디오·채팅·정상 곡옥 자동 세이브·호스트 맵 이동/퇴장 오탐 0%).
-  - **자동 세이브 백업**: 실행·방 생성·방 참가 시 `%LOCALAPPDATA%\ShadowCorridor2\Saved\SaveGames_ModBackup`에 `GVAS` 무결성 검증된 최근 10개 스냅샷 자동 보관.
-- **저렉 디스코드급 HD 마이크 (`SC2_LobbyNative v115`)**:
-  - 기본 **`HD 저렉 (48kHz·40kbps VBR·복잡도 6·DTX·FEC)`** / `경량 HD (24kHz·32kbps)` / `OFF (바닐라 16kHz)` 선택 지원 (커스텀 설정 탭에서 실시간 전환, 바닐라 16kHz 수신자와 100% 호환).
+  - **자동 세이브 백업**: 실행·방 생성·방 참가 시 `%LOCALAPPDATA%\ShadowCorridor2\Saved\SaveGames_ModBackup`에 `GVAS` 헤더 검증된 최근 10개 스냅샷 자동 보관.
+- **저렉 디스코드급 HD 마이크 · 주변 잡음/말소리 차단 · V키 PTT (`SC2_LobbyNative v116`)**:
+  - **음질 선택**: 기본 **`HD 저렉 (48kHz·40kbps VBR·복잡도 6·DTX·FEC)`** / `경량 HD (24kHz·32kbps)` / `OFF (바닐라 16kHz)` (바닐라 16kHz 수신자와 100% 호환).
+  - **주변 잡음·말소리 차단 (`OFF / 약 / 중(기본) / 강`)**: 인코딩 직전 PCM에 100 Hz 저음 컷(HPF) + 이중 임계값 노이즈 게이트 + 250ms 말끝 유지 적용 (`CPU < 0.03ms`). 게이트 닫힘 시 패킷 0바이트 전송 및 배회자 소음 어그로도 동시 차단.
+  - **V키 누르고 말하기 (PTT)**: Win32 직접 키 감지로 UMG 포커스 유실 없이 안정 작동 (180ms 말끝 유지, 미입력 시 패킷·배회자 소음 0).
 
 ### 1. 커스텀 마라톤 & 멀티 전체 맵·모드 해금
 - 지정 코스 / 랜덤 코스 / 무한 엔드리스(`F8` 정산 종료)
@@ -65,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 - 기믹 범위 배율(`25% ~ 300%`, 오브젝트 메시는 정상 `1.0x` 크기 유지), **맵 전역 설정**(1장 종소리 / 4장 유령 비명 / 7장 유리 지대(발동·상시) / 8장 포자 버섯(발동·상시) / DLC 피안화 상시 / 일반·신자 안개), 지대형 동시 생성(`1 ~ 3`), 커스텀 배회자 9종 상한 `60` 확장
 
 ### 3. 멀티플레이 확장 & 안정화 (호스트 전용, 바닐라 게스트 호환)
-- 방 최대 인원 확장(`2 ~ 64인`, `SC2_LobbyNative` v115 네이티브 EOS 연동) 및 **방 만원 시 자동 숨김(난입 차단)**
+- 방 최대 인원 확장(`2 ~ 64인`, `SC2_LobbyNative` v116 네이티브 EOS 연동) 및 **방 만원 시 자동 숨김(난입 차단)**
 - **전체 멀티 방·동시접속 인원 실시간 집계** (공개 대기·플레이중·비공개 방 통합 카운트, 공개 방 리스트 유출 방지 가드 포함)
 - 실시간 방제 인원수 표시 및 방제 자동 번역(내 방 영어·일본어 병기 + 방 목록 번역), 외국어 채팅 자동 번역
 - **호스트·게스트 버전 불일치 입장 허용 토글 + 경고** (`FNetworkVersion` 네이티브 훅)

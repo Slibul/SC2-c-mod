@@ -4225,8 +4225,9 @@ local function EnsureNativeHelperApplied()
         local cgFix, cgSites = M.ApplyFixCustomExport(true)
         local verMis = M.ApplyAllowVersionMismatch(Ctx.Config.allowVersionMismatch == 1)
         local vqOk, vqRate, vqBr, vqCplx = M.ApplyVoiceQualityMode(false)
-        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2], allowVerMismatch=%s, voiceHD=%s[%dHz/%dk/c%d])",
-            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites, tostring(verMis), tostring(vqOk), vqRate, math.floor((vqBr or 0) / 1000), vqCplx)
+        local vfOk, vfNg, vfPtt = M.ApplyVoiceFilterMode()
+        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2], allowVerMismatch=%s, voiceHD=%s[%dHz/%dk/c%d], voiceFilter=%s[gate=%d/vPTT=%d])",
+            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites, tostring(verMis), tostring(vqOk), vqRate, math.floor((vqBr or 0) / 1000), vqCplx, tostring(vfOk), vfNg, vfPtt)
     end
 end
 
@@ -9741,6 +9742,39 @@ function M.ApplyVoiceQualityMode(reinitMic)
         end)
     end
     return ok, rate, br, cplx
+end
+
+function M.ApplyVoiceFilterMode()
+    local ng = 2
+    local ptt = 0
+    if Ctx and Ctx.Config then
+        if Ctx.Config.voiceNoiseGate ~= nil then
+            ng = math.floor((tonumber(Ctx.Config.voiceNoiseGate) or 2) + 0.5)
+            if ng < 0 then ng = 0 elseif ng > 3 then ng = 3 end
+        end
+        if Ctx.Config.voicePttMode ~= nil then
+            ptt = (tonumber(Ctx.Config.voicePttMode) == 1) and 1 or 0
+        end
+    end
+    local ok, outNg, outPtt = false, ng, ptt
+    if type(SC2Native_SetVoiceFilter) == "function" then
+        local cOk, rOk, rNg, rPtt = pcall(SC2Native_SetVoiceFilter, ng, ptt)
+        if cOk and rOk then
+            ok = true
+            outNg  = tonumber(rNg)  or ng
+            outPtt = tonumber(rPtt) or ptt
+        end
+    end
+    -- Sync UE5 voice noise gate CVar conservatively so native capture floor matches
+    pcall(function()
+        local gi = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+        local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        if Ctx and Ctx.SafeIsValid(gi) and Ctx.SafeIsValid(ksl) and ksl.ExecuteConsoleCommand then
+            local thr = (ng == 0 and "0.001") or (ng == 1 and "0.004") or (ng == 2 and "0.008") or "0.015"
+            ksl:ExecuteConsoleCommand(gi, "voice.MicNoiseGateThreshold " .. thr, nil)
+        end
+    end)
+    return ok, outNg, outPtt
 end
 
 function M.Init(ctx)

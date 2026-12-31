@@ -13,7 +13,7 @@ local StageGimmickMod = require("stage_gimmick")
 local SecurityShield = require("security_shield")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.2.0"
+local MOD_VERSION = "2.2.1"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -251,6 +251,18 @@ C.VOICE_QUALITY_LABELS = {
     [2] = "경량 HD (24kHz·32k·DTX)",
 }
 
+C.VOICE_NOISE_GATE_LABELS = {
+    [0] = "OFF (잡음 차단 끔)",
+    [1] = "약 (팬·배경 소음 차단)",
+    [2] = "중 (키보드·먼 말소리 차단)",
+    [3] = "강 (주변 말소리 강력 차단)",
+}
+
+C.VOICE_PTT_LABELS = {
+    [0] = "OFF (상시 마이크)",
+    [1] = "ON (V키 누르고 말하기)",
+}
+
 C.RESULT_AUTO_SKIP_VALS = { [0] = 0, [1] = 15, [2] = 30, [3] = 60 }
 C.RESULT_AUTO_SKIP_LABELS = {
     [0] = "OFF (F6 수동)",
@@ -393,6 +405,8 @@ local function DefaultConfig()
         guestPerfMode = 1,        -- 0=OFF, 1=Balanced (30Hz/75m cull/100KBps), 2=Max Savings (25Hz/55m cull)
         lowSpecPerfMode = 0,      -- 0=OFF, 1=Medium (cull remote light shadows + Low GI/Shadow), 2=Ultra (min quality + 75% scale)
         voiceQualityMode = 1,     -- 0=OFF (16kHz vanilla), 1=HD Low-Lag (48kHz/40kbps/Cplx6/DTX/FEC), 2=Light HD (24kHz/32kbps/Cplx5/DTX/FEC)
+        voiceNoiseGate = 2,       -- 0=OFF, 1=Light, 2=Medium (default: cuts keyboard/distant voices + 100Hz HPF), 3=Strong
+        voicePttMode = 0,         -- 0=OFF (Open Mic), 1=ON (Hold V key Push-to-Talk via Win32 GetAsyncKeyState)
         resultWaitAutoSkipSec = 30, -- 0=OFF (manual F6), 15/30/60s auto-release stuck Result/Story wait (anti-AFK/troll)
         verboseLog = 0,           -- 0=OFF (errors/warnings & manual F1 dump only), 1=ON (full debug trace)
         applyStageOverrides = 0, -- 0=OFF (disabled; vanilla DataTables untouched), 1=ON (legacy)
@@ -591,6 +605,14 @@ I18n.Init(Config)
             local vq = tonumber(cfg.voiceQualityMode) or 1
             if vq < 0 or vq > 2 then vq = 1 end
             Config.voiceQualityMode = vq
+        end
+        if cfg.voiceNoiseGate ~= nil then
+            local ng = tonumber(cfg.voiceNoiseGate) or 2
+            if ng < 0 or ng > 3 then ng = 2 end
+            Config.voiceNoiseGate = ng
+        end
+        if cfg.voicePttMode ~= nil then
+            Config.voicePttMode = (tonumber(cfg.voicePttMode) == 1) and 1 or 0
         end
         if cfg.resultWaitAutoSkipSec ~= nil then
             local rs = math.floor((tonumber(cfg.resultWaitAutoSkipSec) or 30) + 0.5)
@@ -2088,6 +2110,8 @@ local function BuildOrResolveMarathonWidgets(wcg)
         refs.dialGuestPerf     = addDialTo(vb, refs.controls, "guestPerfMode", T("게스트 렉/통신 최적화"), 0, 0, 2, 4.0)
         refs.dialLowSpecPerf   = addDialTo(vb, refs.controls, "lowSpecPerfMode",T("로컬 저사양 경량 모드"), 0, 0, 2, 4.0)
         refs.dialVoiceQuality  = addDialTo(vb, refs.controls, "voiceQualityMode",T("마이크 음질 (저렉 HD)"), 0, 0, 2, 4.0)
+        refs.dialVoiceNoiseGate= addDialTo(vb, refs.controls, "voiceNoiseGate",  T("주변 잡음·말소리 차단"), 0, 0, 3, 4.0)
+        refs.dialVoicePtt      = addDialTo(vb, refs.controls, "voicePttMode",    T("V키 누르고 말하기 (PTT)"), 0, 0, 1, 4.0)
         refs.dialResultAutoSkip= addDialTo(vb, refs.controls, "resultAutoSkip", T("결과창 잠수 자동 스킵"), 0, 0, 3, 4.0)
         refs.dialLateJoinWarp  = addDialTo(vb, refs.controls, "lateJoinWarp",  T("난입 합류 위치"),  0, 0, 1, 4.0)
         refs.dialLateJoinSpawn = addDialTo(vb, refs.controls, "lateJoinSpawn", T("중도 난입 모드"),  0, 0, 2, 4.0)
@@ -2189,6 +2213,10 @@ local function FormatCustomDialLabel(dialObj)
         label = C.LOW_SPEC_PERF_LABELS[val] and T(C.LOW_SPEC_PERF_LABELS[val]) or tostring(val)
     elseif key == "voiceQualityMode" then
         label = C.VOICE_QUALITY_LABELS[val] and T(C.VOICE_QUALITY_LABELS[val]) or tostring(val)
+    elseif key == "voiceNoiseGate" then
+        label = C.VOICE_NOISE_GATE_LABELS[val] and T(C.VOICE_NOISE_GATE_LABELS[val]) or tostring(val)
+    elseif key == "voicePttMode" then
+        label = C.VOICE_PTT_LABELS[val] and T(C.VOICE_PTT_LABELS[val]) or tostring(val)
     elseif key == "resultAutoSkip" then
         label = C.RESULT_AUTO_SKIP_LABELS[val] and T(C.RESULT_AUTO_SKIP_LABELS[val]) or tostring(val)
     elseif key == "lateJoinWarp" then
@@ -2615,6 +2643,8 @@ local function SetupMarathonTabWidgets(wcg)
         setupDial(refs.dialGuestPerf, Config.guestPerfMode, 4, T("게스트 렉/통신 최적화"))
         setupDial(refs.dialLowSpecPerf, Config.lowSpecPerfMode, 4, T("로컬 저사양 경량 모드"))
         setupDial(refs.dialVoiceQuality, Config.voiceQualityMode, 4, T("마이크 음질 (저렉 HD)"))
+        setupDial(refs.dialVoiceNoiseGate, Config.voiceNoiseGate, 4, T("주변 잡음·말소리 차단"))
+        setupDial(refs.dialVoicePtt, Config.voicePttMode, 4, T("V키 누르고 말하기 (PTT)"))
         setupDial(refs.dialResultAutoSkip, ResultAutoSkipSecToIdx(Config.resultWaitAutoSkipSec), 4, T("결과창 잠수 자동 스킵"))
         setupDial(refs.dialLateJoinWarp, Config.lateJoinWarpMode, 4, T("난입 합류 위치"))
         setupDial(refs.dialLateJoinSpawn, Config.lateJoinSpawnMode, 4, T("중도 난입 모드"))
@@ -3220,6 +3250,22 @@ local function SyncDialToConfig(dialObj)
             MultiExpand.ApplyVoiceQualityMode(true)
         end
         Notify(T("마이크 음질: ") .. T(C.VOICE_QUALITY_LABELS[val] or tostring(val)), 0)
+    elseif key == "voiceNoiseGate" then
+        Config.voiceNoiseGate = val; changed = true
+        if MultiExpand and MultiExpand.ApplyVoiceFilterMode then
+            MultiExpand.ApplyVoiceFilterMode()
+        end
+        Notify(T("주변 잡음·말소리 차단: ") .. T(C.VOICE_NOISE_GATE_LABELS[val] or tostring(val)), 0)
+    elseif key == "voicePttMode" then
+        Config.voicePttMode = (val == 1) and 1 or 0; changed = true
+        if MultiExpand and MultiExpand.ApplyVoiceFilterMode then
+            MultiExpand.ApplyVoiceFilterMode()
+        end
+        if Config.voicePttMode == 1 then
+            Notify(T("V키 누르고 말하기: ON (게임 옵션 마이크는 상시/켜짐으로 두세요)"), 0)
+        else
+            Notify(T("V키 누르고 말하기: OFF (상시 마이크)"), 0)
+        end
     elseif key == "resultAutoSkip" then
         local sec = C.RESULT_AUTO_SKIP_VALS[val]
         if sec == nil then sec = 30 end
