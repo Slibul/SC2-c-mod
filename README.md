@@ -1,4 +1,4 @@
-# SC2 Custom Marathon & Multiplayer Expansion Mod v2.2.4
+# SC2 Custom Marathon & Multiplayer Expansion Mod v2.2.5
 
 그림자 복도 2 (**Shadow Corridor 2**, UE 5.8.3)용 UE4SS v4.0.0 기반 **커스텀 마라톤 · 스테이지 기믹 에디터 · 멀티플레이 확장 모드**입니다.
 
@@ -10,7 +10,7 @@
 
 ## 빠른 설치 (EXE 설치 프로그램 — 추천)
 
-1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.2.4_Setup.exe`** 를 다운로드합니다.
+1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.2.5_Setup.exe`** 를 다운로드합니다.
 2. EXE를 실행합니다.
    - Steam `ShadowCorridor2` 설치 경로를 자동으로 찾습니다(직접 찾아보기 가능).
    - **UE4SS v4.0.0**이 미설치된 경우 공식 `RE-UE4SS v4.0.0`을 자동 다운로드 및 설치합니다.
@@ -33,14 +33,16 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 ---
 
-## 주요 기능 (v2.2.4)
+## 주요 기능 (v2.2.5)
 
-### 0. 호스트·게스트 익스플로잇 방어 & 세이브 보호 실드 (`security_shield.lua`) + 저렉 HD 마이크 · 잡음 차단 · V키 PTT (`SC2_LobbyNative v119`)
-- **상시 세이브·PC 보호 (호스트 + 게스트 양방향)**:
-  - 원격 RPC를 통한 세이브 삭제(`DeleteGameInSlot`), 세이브/스토리 초기화(`ClearData` / `ResetStory_StartPrologue`), 타 슬롯 덮어쓰기, 재귀 RPC 반사 공격 차단 (호스트는 악성 게스트 즉시 격리하여 방 안 바닐라 게스트까지 보호).
-  - 원격 콘솔 명령(`ExecuteConsoleCommand`/`ServerExec`), 원격 URL 실행(`LaunchURL`), 원격 강제 종료(`QuitGame`), 업적·기록·키설정 변조 차단 (라디오·채팅·장신구/스킨·정상 곡옥 자동 세이브·호스트 맵 이동/퇴장 오탐 0%).
+### 0. 호스트·게스트 익스플로잇 방어 & 세이브·입력 보호 실드 (`security_shield.lua`) + 저렉 HD 마이크 · 잡음 차단 · V키 PTT (`SC2_LobbyNative v119`)
+- **상시 세이브·입력·PC 보호 (호스트 + 게스트 양방향 순수 방어)**:
+  - `Actor.Role` 기반 호스트·게스트 방향 판별로 `ServerSC2*`/`ClientSC2*` 양방향 방화벽 완전 동작.
+  - 원격 RPC를 통한 세이브 삭제(`DeleteGameInSlot`), 세이브/스토리 초기화(`ClearData` / `ResetStory_StartPrologue`), 빈 세이브 객체 덮어쓰기(`SaveGameToSlot` 콘텐츠 검사 + 세션 영구 잠금), 타 슬롯 덮어쓰기, 재귀 RPC 반사 공격 차단 (호스트는 악성 게스트 즉시 격리하여 방 안 바닐라 게스트까지 보호).
+  - **플레이어 입력·조작 하이재킹 양방향 차단**: 원격 `InpActEvt_*`/`InpAxisEvt_*` 스푸핑, `DisableInput`/`SetIgnoreMoveInput`/`LookInput`/`SetInputMode_*`/`SetCinematicMode`, `DisableControll`/`PlayerMobility` 잠금, 이동·시점·아이템 강제 사용/드롭·키맵핑 변조를 호스트·게스트 모두에서 차단 (호스트 부활 해제 등 정상 게임플레이 오탐 0%).
+  - 원격 콘솔 명령(`ExecuteConsoleCommand`/`ServerExec`), 원격 URL 실행(`LaunchURL`), 원격 강제 종료(`QuitGame`), 업적·기록·키설정 변조 차단.
   - **상세 차단 알림 및 기록**: 차단 시 정확한 RPC·함수·대상·인자·사유를 화면 알림 + `F1` 관리자 진단 창 + `Data\security_blocks.log`에 즉시 기록.
-  - **자동 세이브 백업**: 실행·방 생성·방 참가 시 `%LOCALAPPDATA%\ShadowCorridor2\Saved\SaveGames_ModBackup`에 `GVAS` 헤더 검증된 최근 10개 스냅샷 자동 보관.
+  - **자동 세이브 백업**: 실행·방 생성·방 참가 시 `%LOCALAPPDATA%\ShadowCorridor2\Saved\SaveGames_ModBackup`에 `GVAS` 헤더·용량 축소 검증된 최근 10개 스냅샷 자동 보관.
 - **저렉 디스코드급 HD 마이크 · 주변 잡음/말소리 차단 · V키 PTT (`SC2_LobbyNative v119`)**:
   - **음질 선택**: 기본 **`HD 저렉 (48kHz·40kbps VBR·복잡도 6·DTX·FEC)`** / `경량 HD (24kHz·32kbps)` / `OFF (바닐라 16kHz)` (바닐라 16kHz 수신자와 100% 호환).
   - **주변 잡음·말소리 차단 (`OFF / 약 / 중(기본) / 강`)**: 인코딩 직전 PCM에 100 Hz 저음 컷(HPF) + 이중 임계값 노이즈 게이트 + 250ms 말끝 유지 적용 (`CPU < 0.03ms`). 게이트 닫힘 시 패킷 0바이트 전송 및 배회자 소음 어그로도 동시 차단.

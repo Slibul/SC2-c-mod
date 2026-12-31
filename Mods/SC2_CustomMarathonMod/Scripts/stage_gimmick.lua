@@ -162,6 +162,8 @@ local State = {
     mashDiagLogged = false,
     rainBpSpawned = {},     -- [pawnAddr] = pawn (keep valid across Retry so SpawnRainBP never duplicates)
     activeRainZones = {},   -- { { mag, loc, radius } }
+    modSpawnedRainAreas = {}, -- { BP_RainCurseArea_C, ... } mod-spawned rain boxes for ClearWeather RainStop/RainRestart
+    lastClearWeatherActive = false, -- tracks BeClearWetherByCalta / StopRain transitions
     rainForcedLocal = false,
     spawnedActors = {},     -- { { actor, nonRep, cls, loc } } tracked for clean Retry teardown
     allDecorActors = {},    -- EVERY replicated StaticMeshActor spawned by SpawnReplicatedDecorMesh (zero orphan leaks!)
@@ -198,6 +200,9 @@ local State = {
     darkSanStartEpoch = -1,
     fogNormal = nil,            -- { ppv, matObj, isWide, weight, stack, zones={}, hostW, guestW={}, syncedPCs={} }
     fogShinsi = nil,            -- { ppv, matObj, isWide, weight, stack, zones={}, hostW, guestW={}, syncedPCs={} }
+    shinsiKegareLocal = false,  -- true when mod forced InKegare_AllMap=true on Host for Shinshi fog
+    shinsiKegareGuests = {},    -- [psAddr] = { pc, ps, active } remote Guest InKegare_AllMap enforcement
+    guestLightState = {},       -- [psAddr] = { lit, at, src } live Guest light tracking from SC2_SetPawnLights & SyncVar
     heightFog = nil,            -- { actor, comp, spawned, orig={...}, density, hostD, guestD={}, syncedPCs={} }
     ppDistFogObj = nil,
     ppShinsiMistObj = nil,
@@ -1515,6 +1520,24 @@ local function GetCachedPlayerControllers(maxAgeSec)
     return out
 end
 
+local ClearWeather = {}
+
+function ClearWeather.IsActive(gs)
+    if not Ctx.SafeIsValid(gs) then gs = Ctx.GetGameState() end
+    if not Ctx.SafeIsValid(gs) then return false end
+    local stopped = false
+    pcall(function()
+        if gs.StopingRain == true then
+            stopped = true
+        elseif (tonumber(gs.ClearWeaterTimer) or 0.0) > 0.05 then
+            stopped = true
+        elseif (tonumber(gs.StopRainTimer) or 0.0) > 0.05 then
+            stopped = true
+        end
+    end)
+    return stopped
+end
+
 local function ApplyRangeOrOffToActor(actor, kind, curLvl)
     if not Ctx.SafeIsValid(actor) then return end
     local fnStr = ""
@@ -1838,6 +1861,14 @@ local function ApplyRangeOrOffToActor(actor, kind, curLvl)
                 end
                 if actor.UpdateOverlaps then actor:UpdateOverlaps(true) end
             end)
+            if ClearWeather.IsActive(Ctx.GetGameState()) then
+                pcall(function()
+                    if actor.RainStop then actor:RainStop() end
+                    if Ctx.SafeIsValid(actor.AreaCollision) then actor.AreaCollision:SetCollisionEnabled(0) end
+                    if Ctx.SafeIsValid(actor.RainEffectCollision) then actor.RainEffectCollision:SetCollisionEnabled(0) end
+                end)
+                BroadcastActorEvent(actor, "RainStop", {}, {})
+            end
             if math.abs(r - 1.0) > 0.01 and (appliedExt or appliedRad) then
                 local acRef, rcRef = nil, nil
                 pcall(function() acRef = actor.AreaCollision end)
@@ -2467,16 +2498,214 @@ local function EnsurePlayersRainVisualBP(gi)
     end
 end
 
+function ClearWeather.StopMagatamaRain(mag, myEpoch)
+    if not Ctx.SafeIsValid(mag) then return end
+    local rinuCol = nil
+    pcall(function()
+        rinuCol = mag.RinuRainCollision
+        if mag.CaltaRainStop then mag:CaltaRainStop() end
+        if Ctx.SafeIsValid(rinuCol) then rinuCol:SetCollisionEnabled(0) end
+        local rbp = mag.RinuRainBP
+        if Ctx.SafeIsValid(rbp) then
+            if rbp.StopEffect then pcall(function() rbp:StopEffect() end) end
+            if rbp.DespawnActor then
+                pcall(function() rbp:DespawnActor() end)
+            else
+                DestroyActorSafe(rbp)
+            end
+            pcall(function() mag.RinuRainBP = nil end)
+        end
+    end)
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    local magRef, rinuRef = mag, rinuCol
+    local ep = myEpoch or State.levelEpoch
+    ForEachRemoteGuestPC(function(pc)
+        EnqueueGuestRpc(pc, function(qpc)
+            if Ctx.SafeIsValid(magRef) then
+                if Ctx.SafeIsValid(netLib) then
+                    pcall(function() qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { magRef }, { "StartEffectMagatamaRain", "true" }) end)
+                end
+                pcall(function() qpc:ClientSC2Call(magRef, FName("CaltaRainStop"), {}, {}) end)
+            end
+            if Ctx.SafeIsValid(rinuRef) then
+                pcall(function() qpc:ClientSC2Call(rinuRef, FName("SetCollisionEnabled"), {}, { "NoCollision" }) end)
+            end
+        end, ep, 1, false)
+    end)
+end
+
+function ClearWeather.RestartMagatamaRain(z, myEpoch)
+    if (not z) or (not Ctx.SafeIsValid(z.mag)) then return end
+    local mag = z.mag
+    local finalR = tonumber(z.radius) or 1500.0
+    local rinuCol = nil
+    pcall(function()
+        mag.StartEffectMagatamaRain = true
+        rinuCol = mag.RinuRainCollision
+        if Ctx.SafeIsValid(rinuCol) then
+            rinuCol:SetSphereRadius(finalR, true)
+        end
+        if mag.CaltaRainRestart then
+            mag:CaltaRainRestart()
+        elseif Ctx.SafeIsValid(rinuCol) then
+            rinuCol:SetCollisionEnabled(1)
+        end
+        if Ctx.SafeIsValid(rinuCol) and rinuCol.GetCollisionEnabled and (tonumber(rinuCol:GetCollisionEnabled()) or 0) == 0 then
+            rinuCol:SetCollisionEnabled(1)
+        end
+    end)
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    local radStr = string.format("%.1f", finalR)
+    local magRef, rinuRef = mag, rinuCol
+    local ep = myEpoch or State.levelEpoch
+    ForEachRemoteGuestPC(function(pc)
+        EnqueueGuestRpc(pc, function(qpc)
+            if Ctx.SafeIsValid(magRef) then
+                if Ctx.SafeIsValid(netLib) then
+                    pcall(function() qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { magRef }, { "StartEffectMagatamaRain", "true" }) end)
+                end
+            end
+            if Ctx.SafeIsValid(rinuRef) then
+                pcall(function() qpc:ClientSC2Call(rinuRef, FName("SetSphereRadius"), {}, { radStr, "true" }) end)
+            end
+            if Ctx.SafeIsValid(magRef) then
+                pcall(function() qpc:ClientSC2Call(magRef, FName("CaltaRainRestart"), {}, {}) end)
+            end
+            if Ctx.SafeIsValid(rinuRef) then
+                pcall(function() qpc:ClientSC2Call(rinuRef, FName("SetCollisionEnabled"), {}, { "QueryOnly" }) end)
+            end
+        end, ep, 2, false)
+    end)
+end
+
+function ClearWeather.ApplyState(gi, gs, isStopped, myEpoch)
+    State.rainBoxCache = {}
+    local ep = myEpoch or State.levelEpoch
+    -- Prune dead modSpawnedRainAreas
+    for i = #State.modSpawnedRainAreas, 1, -1 do
+        if not IsActorAlive(State.modSpawnedRainAreas[i]) then
+            table.remove(State.modSpawnedRainAreas, i)
+        end
+    end
+
+    if isStopped then
+        -- 1) Pause all Magatama rain-leak zones (BP_Magatama only binds Rain_Stop natively on Level 2!)
+        local magCnt = 0
+        for i = #State.activeRainZones, 1, -1 do
+            local z = State.activeRainZones[i]
+            if Ctx.SafeIsValid(z.mag) then
+                ClearWeather.StopMagatamaRain(z.mag, ep)
+                magCnt = magCnt + 1
+            else
+                table.remove(State.activeRainZones, i)
+            end
+        end
+        -- 2) Pause all tracked & mod-spawned BP_RainCurseArea_C (Host + Guests)
+        local seenRa, raCnt = {}, 0
+        local function stopOneRa(ra)
+            if not IsActorAlive(ra) then return end
+            local addr = ra:GetAddress()
+            if seenRa[addr] then return end
+            seenRa[addr] = true
+            raCnt = raCnt + 1
+            pcall(function()
+                if ra.RainStop then ra:RainStop() end
+                if Ctx.SafeIsValid(ra.AreaCollision) then ra.AreaCollision:SetCollisionEnabled(0) end
+                if Ctx.SafeIsValid(ra.RainEffectCollision) then ra.RainEffectCollision:SetCollisionEnabled(0) end
+            end)
+            BroadcastActorEvent(ra, "RainStop", {}, {}, ep)
+        end
+        for _, ra in ipairs(State.modSpawnedRainAreas) do stopOneRa(ra) end
+        for _, ra in ipairs(GetTrackedLiveZones("rain")) do stopOneRa(ra) end
+
+        -- 3) Clear Host rain curse & falling-rain visual immediately
+        local lp = GetLocalPawn(gi)
+        if IsActorAlive(lp) then
+            pcall(function()
+                if lp.OverlapRainArea then ClearTArraySafe(lp.OverlapRainArea) end
+                if lp.OverlapRainArea_RinuMagatama then ClearTArraySafe(lp.OverlapRainArea_RinuMagatama) end
+                if lp.OverlapRainArea_ForRainEffect then ClearTArraySafe(lp.OverlapRainArea_ForRainEffect) end
+                if lp.IsInRainEffectArea ~= nil then lp.IsInRainEffectArea = false end
+                local lps = lp.PlayerState
+                if Ctx.SafeIsValid(lps) then
+                    if lps.InKegare_Rain ~= nil then lps.InKegare_Rain = false end
+                    if lps.InKegare_Rain_RinuMagatama ~= nil then lps.InKegare_Rain_RinuMagatama = false end
+                end
+            end)
+        end
+        State.rainForcedLocal = false
+        State.rainAreaForcedLocal = false
+
+        -- 4) Clear remote ready Guests' rain curse & falling-rain visual immediately
+        if Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+            ForEachRemoteGuestPC(function(pc)
+                if GuestSync.IsPcReady(pc) then
+                    local gp, gps = nil, nil
+                    pcall(function() gp = pc:K2_GetPawn() end)
+                    if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+                    pcall(function() gps = pc.PlayerState end)
+                    if Ctx.SafeIsValid(gps) then
+                        GuestSync.SetGuestBool(pc, gps, "InKegare_Rain", false, ep)
+                        GuestSync.SetGuestBool(pc, gps, "InKegare_Rain_RinuMagatama", false, ep)
+                    end
+                    if IsActorAlive(gp) then
+                        GuestSync.SetGuestBool(pc, gp, "IsInRainEffectArea", false, ep)
+                    end
+                end
+            end)
+        end
+        State.guestRainForced = {}
+        if magCnt > 0 or raCnt > 0 then
+            LogAlwaysSafe("StageGimmick: ClearWeather ACTIVE -> paused %d Magatama rain-leaks & %d RainCurseAreas", magCnt, raCnt)
+        end
+    else
+        -- Clear Weather ended: resume mod-managed Magatama rain-leaks & mod-spawned RainCurseAreas when enRain ~= 0
+        if tonumber(M.GetSettings().enRain) == 0 then return end
+        local magCnt = 0
+        for i = #State.activeRainZones, 1, -1 do
+            local z = State.activeRainZones[i]
+            if Ctx.SafeIsValid(z.mag) then
+                ClearWeather.RestartMagatamaRain(z, ep)
+                magCnt = magCnt + 1
+            else
+                table.remove(State.activeRainZones, i)
+            end
+        end
+        local raCnt = 0
+        for _, ra in ipairs(State.modSpawnedRainAreas) do
+            if IsActorAlive(ra) then
+                raCnt = raCnt + 1
+                pcall(function()
+                    if ra.RainRestart then ra:RainRestart() end
+                    if Ctx.SafeIsValid(ra.AreaCollision) and ra.AreaCollision.GetCollisionEnabled and (tonumber(ra.AreaCollision:GetCollisionEnabled()) or 0) == 0 then
+                        ra.AreaCollision:SetCollisionEnabled(1)
+                    end
+                    if Ctx.SafeIsValid(ra.RainEffectCollision) and ra.RainEffectCollision.GetCollisionEnabled and (tonumber(ra.RainEffectCollision:GetCollisionEnabled()) or 0) == 0 then
+                        ra.RainEffectCollision:SetCollisionEnabled(1)
+                    end
+                end)
+                BroadcastActorEvent(ra, "RainRestart", {}, {}, ep)
+            end
+        end
+        if magCnt > 0 or raCnt > 0 then
+            LogAlwaysSafe("StageGimmick: ClearWeather ENDED -> resumed %d Magatama rain-leaks & %d mod RainCurseAreas", magCnt, raCnt)
+        end
+    end
+end
+
 local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
     if not magLoc then return false end
     local diff = 1
     pcall(function() diff = tonumber(gi.CurrentDificulty) or 1 end)
     local baseRadii = { [0] = 1500.0, [1] = 2000.0, [2] = 2500.0, [3] = 3000.0 }
     local finalR = math.max(400.0, math.min(5000.0, (baseRadii[diff] or 2000.0) * r))
+    local cwActive = ClearWeather.IsActive(gs)
     local activated = false
 
     -- Part A: Activate native Level 2 Magatama rain-leak on the picked-up BP_Magatama_C
     -- (RinuRainCollision -> InKegare_Rain_RinuMagatama curse + BP_Rinu_MagatamaAmamori dripping rain FX/SFX!)
+    -- If Clear Weather ("맑은 하늘을 기원하다") is active, still register the zone so it resumes when Clear Weather ends,
+    -- but keep collision disabled until Clear Weather expires!
     if Ctx.SafeIsValid(mag) then
         local mAddr = mag:GetAddress()
         State.processedActors[mAddr] = { epoch = State.levelEpoch, scale = r, off = false }
@@ -2485,13 +2714,17 @@ local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
             if Ctx.SafeIsValid(mag.RinuRainCollision) then
                 mag.RinuRainCollision:SetSphereRadius(finalR, true)
             end
-            if mag.CaltaRainRestart then
+            if cwActive then
+                if mag.CaltaRainStop then mag:CaltaRainStop() end
+                if Ctx.SafeIsValid(mag.RinuRainCollision) then mag.RinuRainCollision:SetCollisionEnabled(0) end
+            elseif mag.CaltaRainRestart then
                 mag:CaltaRainRestart()
             elseif Ctx.SafeIsValid(mag.RinuRainCollision) then
                 mag.RinuRainCollision:SetCollisionEnabled(1)
             end
         end)
         State.activeRainZones[#State.activeRainZones + 1] = { mag = mag, loc = magLoc, radius = finalR }
+        local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
         local radStr = string.format("%.1f", finalR)
         local rinuCol = nil
         pcall(function() rinuCol = mag.RinuRainCollision end)
@@ -2499,10 +2732,20 @@ local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
         local ep = State.levelEpoch
         ForEachRemoteGuestPC(function(pc)
             EnqueueGuestRpc(pc, function(qpc)
+                if Ctx.SafeIsValid(magRef) and Ctx.SafeIsValid(netLib) then
+                    pcall(function() qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { magRef }, { "StartEffectMagatamaRain", "true" }) end)
+                end
                 if Ctx.SafeIsValid(rinuRef) then
                     pcall(function() qpc:ClientSC2Call(rinuRef, FName("SetSphereRadius"), {}, { radStr, "true" }) end)
                 end
-                if Ctx.SafeIsValid(magRef) then
+                if cwActive then
+                    if Ctx.SafeIsValid(magRef) then
+                        pcall(function() qpc:ClientSC2Call(magRef, FName("CaltaRainStop"), {}, {}) end)
+                    end
+                    if Ctx.SafeIsValid(rinuRef) then
+                        pcall(function() qpc:ClientSC2Call(rinuRef, FName("SetCollisionEnabled"), {}, { "NoCollision" }) end)
+                    end
+                elseif Ctx.SafeIsValid(magRef) then
                     pcall(function() qpc:ClientSC2Call(magRef, FName("CaltaRainRestart"), {}, {}) end)
                 end
             end, ep, 2, false)
@@ -2520,6 +2763,7 @@ local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
     if Ctx.SafeIsValid(rainActor) then
         State.processedActors[rainActor:GetAddress()] = { epoch = State.levelEpoch, scale = r, off = false }
         TrackLiveZoneActor("rain", rainActor)
+        State.modSpawnedRainAreas[#State.modSpawnedRainAreas + 1] = rainActor
         local tsStr = string.format("%.1f", tileSize)
         pcall(function()
             rainActor:Setup(tileSize)
@@ -2529,12 +2773,25 @@ local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
             if Ctx.SafeIsValid(rainActor.RainEffectCollision) then
                 rainActor.RainEffectCollision:SetSphereRadius(tileSize * 2.5, true)
             end
+            if cwActive then
+                if rainActor.RainStop then rainActor:RainStop() end
+                if Ctx.SafeIsValid(rainActor.AreaCollision) then rainActor.AreaCollision:SetCollisionEnabled(0) end
+                if Ctx.SafeIsValid(rainActor.RainEffectCollision) then rainActor.RainEffectCollision:SetCollisionEnabled(0) end
+            end
         end)
         local myEpoch = State.levelEpoch
         for _, dMs in ipairs({ 250, 950 }) do
             DelayOnGameThread(dMs, function()
                 if State.levelEpoch == myEpoch and IsActorAlive(rainActor) then
                     BroadcastActorEvent(rainActor, "Setup", {}, { tsStr })
+                    if ClearWeather.IsActive(Ctx.GetGameState()) then
+                        pcall(function()
+                            if rainActor.RainStop then rainActor:RainStop() end
+                            if Ctx.SafeIsValid(rainActor.AreaCollision) then rainActor.AreaCollision:SetCollisionEnabled(0) end
+                            if Ctx.SafeIsValid(rainActor.RainEffectCollision) then rainActor.RainEffectCollision:SetCollisionEnabled(0) end
+                        end)
+                        BroadcastActorEvent(rainActor, "RainStop", {}, {}, myEpoch)
+                    end
                 end
             end)
         end
@@ -3132,10 +3389,27 @@ function DarkSan.ApplyLocalDamage(ps, dmg)
 end
 
 function DarkSan.Deactivate(pc, ps, isLocal, rec, immediateSoundStop)
+    local wasActive = true
     if rec then
         rec.darkSince = nil
-        if not rec.active then return end
+        wasActive = (rec.active == true)
         rec.active = false
+    end
+    if not wasActive then
+        -- Defensive clear if Server still holds stale Level4_DarkSANEffect=true
+        if Ctx.SafeIsValid(ps) then
+            local stale = false
+            pcall(function() stale = (ps.Level4_DarkSANEffect == true) end)
+            if stale then
+                if isLocal then
+                    pcall(function() ps.Level4_DarkSANEffect = false end)
+                elseif IsActorAlive(pc) then
+                    pcall(function() ps.Level4_DarkSANEffect = false end)
+                    DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", false, -1)
+                end
+            end
+        end
+        return
     end
     if isLocal then
         if Ctx.SafeIsValid(ps) then
@@ -3143,7 +3417,26 @@ function DarkSan.Deactivate(pc, ps, isLocal, rec, immediateSoundStop)
         end
         DarkSan.StopLocalSound(immediateSoundStop and 0.0 or 3.0)
     elseif IsActorAlive(pc) and Ctx.SafeIsValid(ps) then
-        DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", false)
+        pcall(function() if ps.Level4_DarkSANEffect ~= nil then ps.Level4_DarkSANEffect = false end end)
+        DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", false, -1)
+        -- Cleanly fade Guest's SANSound when no other SAN zone (Ghost/Bell) is active so SAN hum never lingers after lighting up!
+        local otherSan = false
+        pcall(function() otherSan = (ps.MapSANEffect == true) or (ps.InSANEffectiveZone == true) end)
+        if not otherSan then
+            local gp, sanComp = nil, nil
+            pcall(function() gp = pc:K2_GetPawn() end)
+            if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+            pcall(function() if Ctx.SafeIsValid(gp) then sanComp = gp.SANSound end end)
+            if Ctx.SafeIsValid(sanComp) then
+                local scRef = sanComp
+                local fadeStr = immediateSoundStop and "0.1" or "1.2"
+                EnqueueGuestRpc(pc, function(qpc)
+                    if Ctx.SafeIsValid(scRef) then
+                        pcall(function() qpc:ClientSC2Call(scRef, FName("FadeOut"), {}, { fadeStr, "0.0", "0" }) end)
+                    end
+                end, -1, 1, false)
+            end
+        end
     end
 end
 
@@ -3155,6 +3448,16 @@ function DarkSan.SuppressLevel4Guest(pc, ps, l4, myEpoch)
         if not Ctx.SafeIsValid(l4Ref) then return end
         pcall(function() qpc:ClientSC2Call(l4Ref, FName("GameOver"), {}, {}) end)
     end, myEpoch, 1)
+    local ghostSnd = nil
+    pcall(function() ghostSnd = l4.GhostSound end)
+    if Ctx.SafeIsValid(ghostSnd) then
+        local gsRef = ghostSnd
+        EnqueueGuestRpc(pc, function(qpc)
+            if Ctx.SafeIsValid(gsRef) then
+                pcall(function() qpc:ClientSC2Call(gsRef, FName("FadeOut"), {}, { "0.3", "0.0", "0" }) end)
+            end
+        end, myEpoch, 1)
+    end
     if Ctx.SafeIsValid(ps) then
         DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", false, myEpoch)
     end
@@ -3187,6 +3490,7 @@ function DarkSan.Reset(gs)
     end
     State.darkSanByPs = {}
     State.darkSanHidingPs = {}
+    State.guestLightState = {}
     State.darkSanHotaruyaLocs = nil
     State.darkSanHotaruyaEpoch = -1
     State.darkSanHotaruyaRetryAt = 0
@@ -3219,15 +3523,133 @@ function DarkSan.EnsureStartLoc(gs, myEpoch)
     return loc
 end
 
+DarkSan.PLAYER_LIGHT_NAMES = {
+    Light_Lighter = true,
+    HandLight = true,
+    Light_Candle = true,
+    Light_SoulLantern = true,
+    HandLight_Prologue = true,
+}
+
+function DarkSan.ParamToStr(p)
+    if p == nil then return "" end
+    local v = p
+    if type(p) == "userdata" then
+        local okG, g = pcall(function() return p:get() end)
+        if okG and g ~= nil then v = g end
+    end
+    if type(v) == "string" then return v end
+    if type(v) == "userdata" then
+        local okS, s = pcall(function() return v:ToString() end)
+        if okS and type(s) == "string" then return s end
+    end
+    return tostring(v or "")
+end
+
+function DarkSan.ReadTextArgs(TextArgsP)
+    local out = {}
+    if TextArgsP == nil then return out end
+    local arr = TextArgsP
+    if type(TextArgsP) == "userdata" then
+        local okG, g = pcall(function() return TextArgsP:get() end)
+        if okG and g ~= nil then arr = g end
+    end
+    if type(arr) == "table" then
+        for i = 1, #arr do out[i] = DarkSan.ParamToStr(arr[i]) end
+    elseif type(arr) == "userdata" and arr.ForEach then
+        pcall(function()
+            arr:ForEach(function(_, elem)
+                out[#out + 1] = DarkSan.ParamToStr(elem)
+            end)
+        end)
+    end
+    return out
+end
+
+function DarkSan.OnGuestLightEvent(pc, ps, lit, src)
+    if (not IsActorAlive(pc)) or (not Ctx.SafeIsValid(ps)) then return end
+    local psAddr = ps:GetAddress()
+    State.guestLightState[psAddr] = { lit = (lit == true), at = os.clock(), src = src or "" }
+    if lit == true then
+        local rec = State.darkSanByPs[psAddr]
+        if rec then
+            DarkSan.Deactivate(pc, ps, false, rec, false)
+        end
+    end
+end
+
+function DarkSan.HandleServerSC2Call(selfP, TargetP, FunctionNameP, ObjectArgsP, TextArgsP)
+    local pc = nil
+    pcall(function() pc = selfP:get() end)
+    if not IsActorAlive(pc) then return end
+    local isLoc = false
+    pcall(function() isLoc = (pc:IsLocalController() == true) end)
+    if isLoc then return end
+    local fnStr = DarkSan.ParamToStr(FunctionNameP)
+    if fnStr ~= "SC2_SetPawnLights" then return end
+    local ps = nil
+    pcall(function() ps = pc.PlayerState end)
+    if not Ctx.SafeIsValid(ps) then return end
+    local args = DarkSan.ReadTextArgs(TextArgsP)
+    local sawPlayerLight, anyLit = false, false
+    local i = 1
+    while i + 1 <= #args do
+        local cname, cval = args[i], args[i + 1]
+        if DarkSan.PLAYER_LIGHT_NAMES[cname] then
+            sawPlayerLight = true
+            local lv = cval:lower()
+            if lv == "1" or lv == "true" then
+                anyLit = true
+                break
+            end
+        end
+        i = i + 2
+    end
+    if sawPlayerLight then
+        DarkSan.OnGuestLightEvent(pc, ps, anyLit, "SetPawnLights")
+    end
+end
+
+function DarkSan.HandleServerSC2Item(selfP, KindP, TargetP, PlacedClassP, PlacedLocationP, ObjectArgsP, TextArgsP)
+    local pc = nil
+    pcall(function() pc = selfP:get() end)
+    if not IsActorAlive(pc) then return end
+    local isLoc = false
+    pcall(function() isLoc = (pc:IsLocalController() == true) end)
+    if isLoc then return end
+    if DarkSan.ParamToStr(KindP) ~= "SyncVar" then return end
+    local args = DarkSan.ReadTextArgs(TextArgsP)
+    local varName = args[1] or ""
+    if varName ~= "IsUsingLight" and varName ~= "IsUsingSoulLight" then return end
+    local ps = nil
+    pcall(function() ps = pc.PlayerState end)
+    if not Ctx.SafeIsValid(ps) then
+        pcall(function() ps = TargetP and TargetP:get() or nil end)
+    end
+    if not Ctx.SafeIsValid(ps) then return end
+    local vLow = (args[2] or ""):lower()
+    local isOn = (vLow == "true" or vLow == "1")
+    DarkSan.OnGuestLightEvent(pc, ps, isOn, varName)
+end
+
 function DarkSan.IsPawnLightVisible(pawn)
     if not IsActorAlive(pawn) then return false end
     local lit = false
     pcall(function()
         for _, compName in ipairs({ "Light_Lighter", "HandLight", "Light_Candle", "Light_SoulLantern", "HandLight_Prologue" }) do
             local lc = pawn[compName]
-            if Ctx.SafeIsValid(lc) and lc.IsVisible and lc:IsVisible() == true then
-                lit = true
-                return
+            if Ctx.SafeIsValid(lc) then
+                -- Check both IsVisible() AND raw bVisible (remote simulated proxies can have invisible 1st-person parents!)
+                local vis = false
+                if lc.IsVisible and lc:IsVisible() == true then
+                    vis = true
+                elseif lc.bVisible == true and lc.bHiddenInGame ~= true then
+                    vis = true
+                end
+                if vis then
+                    lit = true
+                    return
+                end
             end
         end
     end)
@@ -3473,6 +3895,12 @@ function DarkSan.Tick(gi)
                         if (not usingLight) and (not usingSoul) and DarkSan.IsPawnLightVisible(pawn) then
                             usingLight = true
                         end
+                        if (not isLoc) and (not usingLight) and (not usingSoul) then
+                            local gl = State.guestLightState[psAddr]
+                            if gl and gl.lit == true then
+                                usingLight = true
+                            end
+                        end
 
                         if souls > 0 then rec.everHadSouls = true end
                         if isDead then
@@ -3533,7 +3961,8 @@ function DarkSan.Tick(gi)
                         end
 
                         local isHidingOrBinded = (mob == 5) or (mob == 6) or isBinded or hasHidingBP or (hideEntry ~= nil)
-                        local soulLit = usingSoul and ((isLoc and souls > 0) or ((not isLoc) and ((not rec.everHadSouls) or souls > 0)))
+                        -- Note: vanilla SC2 never SC2_SyncToServer's ps.Souls, so trust usingSoul directly on remote Guests!
+                        local soulLit = usingSoul and ((not isLoc) or souls > 0)
                         local isDarkVulnerable = rec.leftStart
                             and (not isDead)
                             and (now >= (rec.deadGraceUntil or 0))
@@ -3948,6 +4377,9 @@ function Fog.ActivateMapWide(kind, gi, gs, loc, isStart, myEpoch)
     if not wasActive then
         PlayGlobal2DSound(gs, SFX_FOG_WIND_PATH, "sfxFogWindObj")
     end
+    if kind == "shinsi" then
+        Fog.UpdateShinsiKegare(gi, gs, myEpoch)
+    end
     return true
 end
 
@@ -3994,10 +4426,141 @@ function Fog.ComputeZoneWeight(zones, ploc)
     return bestW
 end
 
+function Fog.ClearShinsiKegare(gi)
+    local curLvl = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
+    -- Native Level 6 (9) and Level 10 (13) own InKegare_AllMap natively; never clobber!
+    if curLvl == 9 or curLvl == 13 then
+        State.shinsiKegareLocal = false
+        State.shinsiKegareGuests = {}
+        return
+    end
+    if State.shinsiKegareLocal then
+        State.shinsiKegareLocal = false
+        local lp = GetLocalPawn(gi)
+        if Ctx.SafeIsValid(lp) then
+            pcall(function()
+                local lps = lp.PlayerState
+                if Ctx.SafeIsValid(lps) and lps.InKegare_AllMap ~= nil then
+                    lps.InKegare_AllMap = false
+                end
+            end)
+        end
+    end
+    for _, rec in pairs(State.shinsiKegareGuests) do
+        if rec and rec.active and IsActorAlive(rec.pc) and Ctx.SafeIsValid(rec.ps) then
+            GuestSync.SetGuestBool(rec.pc, rec.ps, "InKegare_AllMap", false, -1)
+        end
+    end
+    State.shinsiKegareGuests = {}
+end
+
+function Fog.UpdateShinsiKegare(gi, gs, myEpoch)
+    if not Ctx.SafeIsValid(gi) then return end
+    local curLvl = tonumber(gi.CurrentLevel) or 0
+    if curLvl == 9 or curLvl == 13 then return end -- Vanilla Level 6 / Level 10 natively manages InKegare_AllMap
+
+    local fs = State.fogShinsi
+    local shinsiActive = (fs ~= nil and IsActorAlive(fs.ppv))
+    local isGoal = false
+    if Ctx.SafeIsValid(gs) then
+        pcall(function() isGoal = (gs.IsGoal == true) end)
+    end
+    if (not shinsiActive) or isGoal then
+        if State.shinsiKegareLocal or next(State.shinsiKegareGuests) ~= nil then
+            Fog.ClearShinsiKegare(gi)
+        end
+        return
+    end
+
+    -- 1) Host (Local Player): drive native PlayerState.InKegare_AllMap (identical to vanilla Level 6 Shinshi Mist!)
+    local lp = GetLocalPawn(gi)
+    local lps = nil
+    if Ctx.SafeIsValid(lp) then pcall(function() lps = lp.PlayerState end) end
+    local wantHost = false
+    if IsActorAlive(lp) and Ctx.SafeIsValid(lps) then
+        local pfn, isDead, isPGoal = "", false, false
+        pcall(function() pfn = lp:GetFullName() end)
+        pcall(function()
+            isDead = (lps.IsDead == true) or (lps.IsDead_waitingRevive == true) or (lps.IsDeadWaightTime == true)
+            isPGoal = (lps.IsGoal == true)
+        end)
+        if (not isDead) and (not isPGoal) and type(pfn) == "string" and (not pfn:find("Snail", 1, true)) then
+            local hostW = fs.isWide and (fs.weight or 1.0) or Fog.ComputeZoneWeight(fs.zones, GetActorLocSafe(lp))
+            if hostW >= 0.25 then wantHost = true end
+        end
+    end
+    if wantHost then
+        pcall(function()
+            if lps.InKegare_AllMap ~= true then lps.InKegare_AllMap = true end
+        end)
+        State.shinsiKegareLocal = true
+    elseif State.shinsiKegareLocal then
+        State.shinsiKegareLocal = false
+        if Ctx.SafeIsValid(lps) then
+            pcall(function()
+                if lps.InKegare_AllMap ~= nil then lps.InKegare_AllMap = false end
+            end)
+        end
+    end
+
+    -- 2) Remote Ready Vanilla Guests: drive InKegare_AllMap via SC2_SetBoolByName!
+    if Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+        local seen = {}
+        local pcs = GetCachedPlayerControllers(2.5)
+        if type(pcs) == "table" then
+            for _, pc in ipairs(pcs) do
+                if GuestSync.IsPcReady(pc) then
+                    local gp, gps = nil, nil
+                    pcall(function() gp = pc:K2_GetPawn() end)
+                    if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+                    pcall(function() gps = pc.PlayerState end)
+                    if Ctx.SafeIsValid(gps) then
+                        local psAddr = gps:GetAddress()
+                        seen[psAddr] = true
+                        local wantGuest = false
+                        if IsActorAlive(gp) then
+                            local gfn, gDead, gGoal = "", false, false
+                            pcall(function() gfn = gp:GetFullName() end)
+                            pcall(function()
+                                gDead = (gps.IsDead == true) or (gps.IsDead_waitingRevive == true) or (gps.IsDeadWaightTime == true)
+                                gGoal = (gps.IsGoal == true)
+                            end)
+                            if (not gDead) and (not gGoal) and type(gfn) == "string" and (not gfn:find("Snail", 1, true)) then
+                                local gW = fs.isWide and (fs.weight or 1.0) or Fog.ComputeZoneWeight(fs.zones, GetActorLocSafe(gp))
+                                if gW >= 0.25 then wantGuest = true end
+                            end
+                        end
+                        local rec = State.shinsiKegareGuests[psAddr]
+                        if wantGuest then
+                            if (not rec) or (not rec.active) then
+                                GuestSync.SetGuestBool(pc, gps, "InKegare_AllMap", true, myEpoch)
+                                State.shinsiKegareGuests[psAddr] = { pc = pc, ps = gps, active = true }
+                            else
+                                rec.pc, rec.ps = pc, gps
+                            end
+                        elseif rec and rec.active then
+                            GuestSync.SetGuestBool(pc, gps, "InKegare_AllMap", false, myEpoch)
+                            State.shinsiKegareGuests[psAddr] = nil
+                        end
+                    end
+                end
+            end
+        end
+        for psAddr in pairs(State.shinsiKegareGuests) do
+            if not seen[psAddr] then State.shinsiKegareGuests[psAddr] = nil end
+        end
+    end
+end
+
 function Fog.Tick(gi, gs, myEpoch)
     local fn = State.fogNormal
     local fs = State.fogShinsi
-    if (not fn) and (not fs) then return end
+    if (not fn) and (not fs) then
+        if State.shinsiKegareLocal or next(State.shinsiKegareGuests) ~= nil then
+            Fog.ClearShinsiKegare(gi)
+        end
+        return
+    end
     local hf = State.heightFog
     local lp = GetLocalPawn(gi)
     local lpLoc = IsActorAlive(lp) and GetActorLocSafe(lp) or nil
@@ -4045,6 +4608,7 @@ function Fog.Tick(gi, gs, myEpoch)
 
     updateOne("normal", fn)
     updateOne("shinsi", fs)
+    Fog.UpdateShinsiKegare(gi, gs, myEpoch)
 end
 
 function Fog.SyncLateJoiner(pc, myEpoch)
@@ -4064,6 +4628,18 @@ function Fog.SyncLateJoiner(pc, myEpoch)
                 local d = rec.isWide and (State.heightFog.density or 0.11) or (0.11 * w)
                 Fog.SyncHeightFogToGuest(pc, State.heightFog, d, myEpoch)
             end
+            if kind == "shinsi" and w >= 0.25 then
+                local giNow = Ctx.GetGameInstance()
+                local curLvl = Ctx.SafeIsValid(giNow) and (tonumber(giNow.CurrentLevel) or 0) or 0
+                if curLvl ~= 9 and curLvl ~= 13 then
+                    local gps = nil
+                    pcall(function() gps = pc.PlayerState end)
+                    if Ctx.SafeIsValid(gps) then
+                        GuestSync.SetGuestBool(pc, gps, "InKegare_AllMap", true, myEpoch)
+                        State.shinsiKegareGuests[gps:GetAddress()] = { pc = pc, ps = gps, active = true }
+                    end
+                end
+            end
             parts[#parts + 1] = (kind == "shinsi") and "shinsiFog" or "customFog"
         end
     end
@@ -4071,6 +4647,7 @@ function Fog.SyncLateJoiner(pc, myEpoch)
 end
 
 function Fog.Cleanup()
+    Fog.ClearShinsiKegare(Ctx.GetGameInstance())
     local removed = 0
     local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
     for _, kind in ipairs({ "normal", "shinsi" }) do
@@ -8930,6 +9507,10 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
         if Ctx.SafeIsValid(gps) then
             GuestSync.SetGuestBool(pc, gps, "InKegare_Rain", false, -1)
             GuestSync.SetGuestBool(pc, gps, "InKegare_Rain_RinuMagatama", false, -1)
+            local cLvlNow = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
+            if cLvlNow ~= 9 and cLvlNow ~= 13 then
+                GuestSync.SetGuestBool(pc, gps, "InKegare_AllMap", false, -1)
+            end
             GuestSync.SetGuestBool(pc, gps, "MapSANEffect", false, -1)
             GuestSync.SetGuestBool(pc, gps, "Level4_DarkSANEffect", false, -1)
         end
@@ -8962,6 +9543,10 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
                             if Ctx.SafeIsValid(ps) then
                                 if ps.InKegare_Rain ~= nil then ps.InKegare_Rain = false end
                                 if ps.InKegare_Rain_RinuMagatama ~= nil then ps.InKegare_Rain_RinuMagatama = false end
+                                local cLvlNow = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
+                                if cLvlNow ~= 9 and cLvlNow ~= 13 and ps.InKegare_AllMap ~= nil then
+                                    ps.InKegare_AllMap = false
+                                end
                                 if ps.MapSANEffect ~= nil then ps.MapSANEffect = false end
                                 if ps.Level4_DarkSANEffect ~= nil then ps.Level4_DarkSANEffect = false end
                             end
@@ -9034,7 +9619,12 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     State.startGimmickCatchupAt = 0
     State.kuonCache = { list = {}, at = 0, epoch = -1 }
     State.activeRainZones = {}
+    State.modSpawnedRainAreas = {}
+    State.lastClearWeatherActive = false
     State.rainForcedLocal = false
+    State.shinsiKegareLocal = false
+    State.shinsiKegareGuests = {}
+    State.guestLightState = {}
     State.spawnedActors = {}
     State.allDecorActors = {}
     State.spawnedFieldRecords = {}
@@ -9590,19 +10180,43 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
         end
     end
     if #State.activeRainZones > 0 then
+        local cwActive = ClearWeather.IsActive(gsNow)
+        local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
         for _, z in ipairs(State.activeRainZones) do
             local zRef = z
             if IsActorAlive(zRef.mag) then
                 EnqueueGuestRpc(pc, function(qpc)
                     if not IsActorAlive(zRef.mag) then return end
                     pcall(function()
+                        if Ctx.SafeIsValid(netLib) then
+                            qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { zRef.mag }, { "StartEffectMagatamaRain", "true" })
+                        end
                         local rinuCol = zRef.mag.RinuRainCollision
                         if Ctx.SafeIsValid(rinuCol) then
                             qpc:ClientSC2Call(rinuCol, FName("SetSphereRadius"), {}, { string.format("%.1f", zRef.radius or 800.0), "true" })
                         end
-                        qpc:ClientSC2Call(zRef.mag, FName("CaltaRainRestart"), {}, {})
+                        if cwActive then
+                            qpc:ClientSC2Call(zRef.mag, FName("CaltaRainStop"), {}, {})
+                            if Ctx.SafeIsValid(rinuCol) then
+                                qpc:ClientSC2Call(rinuCol, FName("SetCollisionEnabled"), {}, { "NoCollision" })
+                            end
+                        else
+                            qpc:ClientSC2Call(zRef.mag, FName("CaltaRainRestart"), {}, {})
+                        end
                     end)
                 end, myEpoch, 2, false)
+            end
+        end
+        if cwActive then
+            for _, ra in ipairs(State.modSpawnedRainAreas) do
+                if IsActorAlive(ra) then
+                    local raRef = ra
+                    EnqueueGuestRpc(pc, function(qpc)
+                        if IsActorAlive(raRef) then
+                            pcall(function() qpc:ClientSC2Call(raRef, FName("RainStop"), {}, {}) end)
+                        end
+                    end, myEpoch, 1, false)
+                end
             end
         end
         syncedParts[#syncedParts + 1] = string.format("rain=%d", #State.activeRainZones)
@@ -10484,6 +11098,28 @@ function M.RegisterHooks()
             end
         end
     end)
+
+    -- 3c. Track remote Guest light toggles in real-time (SC2_SetPawnLights & SyncVar IsUsingLight/IsUsingSoulLight)
+    --     so Level 4 Darkness SAN immediately stops the instant a Guest turns on their Lighter/HandLight/Candle/SoulLantern!
+    hookOnce("/Script/ShadowCorridor2.SC2PlayerController:ServerSC2Call", DarkSan.HandleServerSC2Call)
+    hookOnce("/Script/ShadowCorridor2.SC2PlayerController:ServerSC2Item", DarkSan.HandleServerSC2Item)
+
+    -- 3d. Clear Weather ("맑은 하늘을 기원하다" BeClearWetherByCalta / StopRain) instant pause/resume for added Level 2 rain!
+    local function onClearWeatherRpc(selfP)
+        local myEp = State.levelEpoch
+        DelayOnGameThread(60, function()
+            if State.levelEpoch ~= myEp then return end
+            local giNow = Ctx.GetGameInstance()
+            if not M.CanRun(giNow) then return end
+            local gsNow = Ctx.GetGameState()
+            if not Ctx.SafeIsValid(gsNow) then return end
+            local cwNow = ClearWeather.IsActive(gsNow)
+            State.lastClearWeatherActive = cwNow
+            ClearWeather.ApplyState(giNow, gsNow, cwNow, myEp)
+        end)
+    end
+    hookOnce("/Game/Resouce/GameState_ShadowCorridor2.GameState_ShadowCorridor2_C:BeClearWetherByCalta", onClearWeatherRpc)
+    hookOnce("/Game/Resouce/GameState_ShadowCorridor2.GameState_ShadowCorridor2_C:StopRain", onClearWeatherRpc)
 
     -- 4. Dynamic Actor BeginPlay/Setup hooks (Ghost, Bell, RainCurseArea, GardianPit, Vine)
     local dynamicHooks = {
@@ -11663,14 +12299,34 @@ local function EnforceCrossStageZones(gi)
     end
 
     -- 2) Level 2 Magatama Rain-Leak overlap guarantee (Host + ready Vanilla Guests!)
+    --    Respects Clear Weather ("맑은 하늘을 기원하다" / StopingRain / ClearWeaterTimer / StopRainTimer)!
+    local clearWeatherNow = ClearWeather.IsActive(gsNow)
+    if clearWeatherNow ~= State.lastClearWeatherActive then
+        State.lastClearWeatherActive = clearWeatherNow
+        ClearWeather.ApplyState(gi, gsNow, clearWeatherNow, State.levelEpoch)
+    end
     if #State.activeRainZones > 0 or State.rainForcedLocal or next(State.guestRainForced) ~= nil then
         for i = #State.activeRainZones, 1, -1 do
             if not Ctx.SafeIsValid(State.activeRainZones[i].mag) then
                 table.remove(State.activeRainZones, i)
             end
         end
+        local magRainOn = (not clearWeatherNow) and (tonumber(M.GetSettings().enRain) ~= 0)
+        if not magRainOn then
+            -- Ensure no stray RinuRainBP dripping FX remains alive during Clear Weather
+            for _, z in ipairs(State.activeRainZones) do
+                pcall(function()
+                    local rbp = z.mag.RinuRainBP
+                    if Ctx.SafeIsValid(rbp) then
+                        if rbp.StopEffect then rbp:StopEffect() end
+                        if rbp.DespawnActor then rbp:DespawnActor() else DestroyActorSafe(rbp) end
+                        z.mag.RinuRainBP = nil
+                    end
+                end)
+            end
+        end
         local localPawn = GetLocalPawn(gi)
-        local ploc = GetActorLocSafe(localPawn)
+        local ploc = magRainOn and GetActorLocSafe(localPawn) or nil
         local hitZone = nil
         if ploc then
             for _, z in ipairs(State.activeRainZones) do
@@ -11699,16 +12355,26 @@ local function EnforceCrossStageZones(gi)
                     end
                 end
             end)
-        elseif State.rainForcedLocal then
+        elseif State.rainForcedLocal or ((not magRainOn) and Ctx.SafeIsValid(localPS)) then
+            local needClear = State.rainForcedLocal
+            if not needClear then
+                pcall(function() needClear = (localPS.InKegare_Rain_RinuMagatama == true) end)
+            end
             State.rainForcedLocal = false
-            pcall(function()
-                if Ctx.SafeIsValid(localPS) and Ctx.SafeIsValid(localPawn) then
-                    local n = CountTArraySafe(localPawn.OverlapRainArea_RinuMagatama)
-                    if n == 0 then
-                        localPS.InKegare_Rain_RinuMagatama = false
+            if needClear then
+                pcall(function()
+                    if Ctx.SafeIsValid(localPS) then
+                        if not magRainOn then
+                            localPS.InKegare_Rain_RinuMagatama = false
+                        elseif Ctx.SafeIsValid(localPawn) then
+                            local n = CountTArraySafe(localPawn.OverlapRainArea_RinuMagatama)
+                            if n == 0 then
+                                localPS.InKegare_Rain_RinuMagatama = false
+                            end
+                        end
                     end
-                end
-            end)
+                end)
+            end
         end
 
         -- Remote ready Guests: enforce InKegare_Rain_RinuMagatama via SC2_SetBoolByName!
@@ -11727,7 +12393,7 @@ local function EnforceCrossStageZones(gi)
                             pcall(function() gfn = gp:GetFullName() end)
                             pcall(function() gDead = (gps.IsDead == true) or (gps.IsDead_waitingRevive == true) end)
                             local inMagRain = false
-                            if (#State.activeRainZones > 0) and (not gDead) and type(gfn) == "string" and (not gfn:find("Snail", 1, true)) then
+                            if magRainOn and (#State.activeRainZones > 0) and (not gDead) and type(gfn) == "string" and (not gfn:find("Snail", 1, true)) then
                                 local gloc = GetActorLocSafe(gp)
                                 if gloc then
                                     for _, z in ipairs(State.activeRainZones) do
@@ -11765,10 +12431,7 @@ local function EnforceCrossStageZones(gi)
     -- 2b) Map-Placed & Mod-Spawned RainCurseArea (BP_RainCurseArea_C) overlap guarantee (Host + ready Vanilla Guests!)
     local rainZones = GetTrackedLiveZones("rain")
     if #rainZones > 0 or State.rainAreaForcedLocal or next(State.guestRainForced) ~= nil then
-        local stopRain = false
-        if Ctx.SafeIsValid(gsNow) then
-            pcall(function() stopRain = (gsNow.StopingRain == true) end)
-        end
+        local stopRain = clearWeatherNow
         local enRainOn = (not stopRain) and (tonumber(M.GetSettings().enRain) ~= 0)
         local activeRainBoxes = {}
         if enRainOn and #rainZones > 0 then

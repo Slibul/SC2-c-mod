@@ -1,9 +1,11 @@
 -- =============================================================================
--- security_shield.lua — Save-Wipe + PC/Account Protection Shield (Host + Guest)
--- Shadow Corridor 2 (UE 5.8.3)
+-- security_shield.lua — Save-Wipe + Input-Hijack + PC/Account Protection Shield
+-- Shadow Corridor 2 (UE 5.8.3) — Purely Defensive (Host + Guest)
 --
 -- Scope:
---   - Save deletion / wipe / reset protection & automatic GVAS-verified backups
+--   - Save deletion / wipe / reset / blank-overwrite protection & GVAS backups
+--   - Player input / control hijack protection (Host & Guest cannot lock, spoof,
+--     or drive another player's movement, camera, actions, items, or UI input)
 --   - PC/Client direct threats: LaunchURL, ExecuteConsoleCommand, ConsoleCommand,
 --     ServerExec, QuitGame, QuitEditor
 --   - Account/Save tampering: Achievements, Clear/Record writes, KeyConfig, StorySave
@@ -81,6 +83,11 @@ local BLOCKED_WIPE_FN_EXACT = {
     -- GameInstance Save Wipe / Story Reset / Account & Record & KeyConfig Tampering
     ["cleardata"] = true,
     ["resetstory_startprologue"] = true,
+    ["resetstory"] = true,
+    ["loadgameslot"] = true,
+    ["loadsystamdata"] = true,
+    ["savesystem"] = true,
+    ["savegame"] = true,
     ["setclearlevel(debug)"] = true,
     ["set level clear data"] = true,
     ["set marason pause data"] = true,
@@ -92,6 +99,89 @@ local BLOCKED_WIPE_FN_EXACT = {
     ["sc2_setkeymappingtosave"] = true,
     ["sc2_filterstorysave"] = true,
     ["sc2_applyusersettings"] = true,
+
+    -- Player Input / Control / Camera / Item Hijack (Host & Guest Defense)
+    ["disableinput"] = true,
+    ["enableinput"] = true,
+    ["setignoremoveinput"] = true,
+    ["setignorelookinput"] = true,
+    ["resetignoremoveinput"] = true,
+    ["resetignorelookinput"] = true,
+    ["resetignoreinputflags"] = true,
+    ["clientignoremoveinput"] = true,
+    ["clientignorelookinput"] = true,
+    ["setcinematicmode"] = true,
+    ["setshowmousecursor"] = true,
+    ["setinputmode_uionly"] = true,
+    ["setinputmode_uionlyex"] = true,
+    ["setinputmode_gameonly"] = true,
+    ["setinputmode_gameandui"] = true,
+    ["setinputmode_gameanduiex"] = true,
+    ["flushpressedkeys"] = true,
+    ["addmovementinput"] = true,
+    ["consumemovementinputvector"] = true,
+    ["addcontrollerpitchinput"] = true,
+    ["addcontrolleryawinput"] = true,
+    ["addcontrollerrollinput"] = true,
+    ["addpitchinput"] = true,
+    ["addyawinput"] = true,
+    ["addrollinput"] = true,
+    ["setcontrolrotation"] = true,
+    ["clientsetrotation"] = true,
+    ["launchcharacter"] = true,
+    ["jump"] = true,
+    ["stopjumping"] = true,
+    ["crouch"] = true,
+    ["uncrouch"] = true,
+    ["possess"] = true,
+    ["unpossess"] = true,
+    ["disablecontroll/stopcamelashake"] = true,
+    ["switchcontrolltoui"] = true,
+    ["lockinput"] = true,
+    ["setblockingpause"] = true,
+    ["disablecaltamap"] = true,
+    ["disablecompas"] = true,
+    ["bindplayer"] = true,
+    ["allwaysoff"] = true,
+    ["useitem"] = true,
+    ["uselightitem"] = true,
+    ["useitemaiming"] = true,
+    ["subitem"] = true,
+    ["replaceitem"] = true,
+    ["drop overflow item"] = true,
+    ["itembuttonhold"] = true,
+    ["itemselect"] = true,
+    ["switchiteminventry_currentto0"] = true,
+    ["quickturn"] = true,
+    ["setmanualcrouch"] = true,
+    ["crouchchancel"] = true,
+    ["interacthold"] = true,
+    ["cliantinteractbrige"] = true,
+    ["lookattarget"] = true,
+    ["lookcompas"] = true,
+    ["dance"] = true,
+    ["cursorleft"] = true,
+    ["cursorright"] = true,
+    ["cursorup"] = true,
+    ["cursordown"] = true,
+    ["cursordeside"] = true,
+    ["cursorcancel"] = true,
+    ["disablemovement"] = true,
+    ["setmovementmode"] = true,
+    ["stopmovementimmediately"] = true,
+    ["setactortickenabled"] = true,
+    ["setcustomtimedilation"] = true,
+    ["clearallmappings"] = true,
+    ["removemappingcontext"] = true,
+    ["injectinputforaction"] = true,
+    ["injectinputvectorforaction"] = true,
+    ["clearactionmappings"] = true,
+    ["removeactionmapping"] = true,
+    ["removeaxismapping"] = true,
+    ["invertaxis"] = true,
+    ["invertaxiskey"] = true,
+    ["setmousesensitivity"] = true,
+    ["setbind"] = true,
 
     -- PC / Client Direct Threats (0% false positive: never sent via gameplay RPC)
     ["executeconsolecommand"] = true,
@@ -115,8 +205,30 @@ local BLOCKED_WIPE_FN_SUBSTRINGS = {
     "deletegame", "deletesave", "cleardata", "wipesave", "resetsave",
     "resetstory", "savegametoslot", "setclearlevel",
     "unlockachiv", "unlockachiev",
+    "inpactevt_", "inpaxisevt_", "inpkeyevt_",
+    "setinputmode_", "ignoremoveinput", "ignorelookinput",
     "consolecommand", "launchurl", "quitgame", "quiteditor", "serverexec",
     "sc2_callshared", "sc2_callonplayer", "sc2_callonpawncopies",
+}
+
+-- Sensitive input/control/options properties that remote RPCs must NOT lock or tamper with
+local BLOCKED_INPUT_MUT_PROPS = {
+    ["bblockinput"] = "always",
+    ["bignorelookinput"] = "always",
+    ["bignoremoveinput"] = "always",
+    ["ignorelookinput"] = "always",
+    ["ignoremoveinput"] = "always",
+    ["bshowmousecursor"] = "always",
+    ["interactanditem/disablecontrolled"] = "always",
+    ["option_keymapping"] = "always",
+    ["option_control"] = "always",
+    ["option_game"] = "always",
+    ["option_sound"] = "always",
+    ["option_graphic"] = "always",
+    -- Allow Host to UNFREEZE ("false") on revive/release, but NEVER lock ("true") or allow Guests to touch!
+    ["disablecontroll"] = "block_true_or_guest",
+    ["lookmovable/disablecontrolled"] = "block_true_or_guest",
+    ["playermobility"] = "allow_host_zero_only",
 }
 
 -- =============================================================================
@@ -220,6 +332,11 @@ end
 local function NeutralizeStrParam(param, replacement)
     if not param then return false end
     return pcall(function() param:set(replacement or "") end)
+end
+
+local function NeutralizeBoolParam(param, val)
+    if not param then return false end
+    return pcall(function() param:set(val == true) end)
 end
 
 local function GetPCDisplayName(pc)
@@ -413,7 +530,15 @@ function M.BackupSaves(reason, forceRun)
             local data = ReadBinaryFile(srcPath)
             if data and #data >= spec.minSize and data:sub(1, 4) == "GVAS" then
                 local prevSize = State.lastFileSizes[spec.name] or 0
-                local suspiciousShrink = inMulti and (prevSize >= 4096) and (#data < math.floor(prevSize * 0.25))
+                if prevSize == 0 then
+                    local existingMirror = ReadBinaryFile(State.backupDir .. "\\" .. spec.name)
+                    if existingMirror and #existingMirror >= spec.minSize and existingMirror:sub(1, 4) == "GVAS" then
+                        prevSize = #existingMirror
+                        State.lastFileSizes[spec.name] = prevSize
+                    end
+                end
+                local suspiciousShrink = ((prevSize >= 8192) and (#data < math.floor(prevSize * 0.35)))
+                    or (inMulti and (prevSize >= 4096) and (#data < math.floor(prevSize * 0.25)))
                 if not suspiciousShrink then
                     local h = HashBytes(data)
                     local mirrorPath = State.backupDir .. "\\" .. spec.name
@@ -511,7 +636,8 @@ local function IsSaveObjectStr(fullLower, clsLower)
     local s = fullLower .. " " .. clsLower
     if s:find("gameinstance", 1, true) then return true, "GameInstance" end
     if s:find("savegame", 1, true) or s:find("savedata", 1, true)
-        or s:find("leaderboardsave", 1, true) or s:find("systemdata", 1, true) then
+        or s:find("leaderboardsave", 1, true) or s:find("systemdata", 1, true)
+        or s:find("widget_resetstory", 1, true) then
         return true, "SaveGame"
     end
     if s:find("default__asyncactionhandlesavegame", 1, true)
@@ -519,20 +645,36 @@ local function IsSaveObjectStr(fullLower, clsLower)
         or s:find("default__sc2keyconfiglibrary", 1, true) then
         return true, "SaveLibCDO"
     end
+    if s:find("playerinput", 1, true)
+        or s:find("inputcomponent", 1, true)
+        or s:find("enhancedinput", 1, true) then
+        return true, "InputSys"
+    end
     return false, nil
 end
 
--- Strictly inspects ONLY save-wipe / save-reset / direct save-slot overwrite / RPC reflection
+-- Inspects save-wipe / save-reset / input-hijack / PC-threat / RPC-reflection RPCs (Host + Guest)
 local function EvaluateSaveWipeRpc(dir, rpcKind, pc, targetObj, fnStr, objArgsP, textArgsP)
     local fnLower = (fnStr or ""):lower()
 
-    -- 1. Save-wipe / save-reset / direct engine save-slot call / recursive RPC reflection
+    -- 1. Save-wipe / save-reset / input-hijack / PC-threat / recursive RPC reflection
     local badFn, fnReason = IsBlockedWipeFunctionName(fnLower)
     if badFn then
         return true, fnReason
     end
 
-    -- 2. Direct RPC targeting GameInstance or SaveGame object itself (never legitimately sent over RPC)
+    -- 1b. Conditional input-delay lock: DisableControll/GetControllDelay is only allowed from Host with <= 0.25s revive pulse
+    if fnLower == "disablecontroll/getcontrolldelay" then
+        if dir == "Server" then
+            return true, "guest_ctrl_delay"
+        end
+        local delayVal = tonumber(ToLuaStr(ReadHookTArrayElement(textArgsP, 1))) or 999.0
+        if delayVal > 0.25 then
+            return true, "host_ctrl_lock:" .. tostring(delayVal)
+        end
+    end
+
+    -- 2. Direct RPC targeting GameInstance, SaveGame, or ResetStory widget (never legitimately sent over RPC)
     if SafeIsValid(targetObj) then
         local tFullLow = SafeGetFullName(targetObj):lower()
         local tClsLow = SafeGetClassName(targetObj):lower()
@@ -542,13 +684,14 @@ local function EvaluateSaveWipeRpc(dir, rpcKind, pc, targetObj, fnStr, objArgsP,
         end
     end
 
-    -- 3. Property-mutation RPCs directly targeting GameInstance / SaveGame
+    -- 3. Property-mutation RPCs targeting GameInstance/SaveGame OR locking/tampering player input & controls
     if fnLower == "sc2_setvarfromtext"
         or fnLower == "sc2_setboolbyname"
         or fnLower == "sc2_setboolvar"
+        or fnLower == "sc2_setvaronself"
         or (rpcKind == "ServerSC2Item" and fnLower == "syncvar") then
         local mutObj = targetObj
-        if fnLower ~= "syncvar" then
+        if fnLower ~= "syncvar" and fnLower ~= "sc2_setvaronself" then
             local argObj = ReadHookTArrayElement(objArgsP, 1)
             if SafeIsValid(argObj) then mutObj = argObj end
         end
@@ -558,6 +701,20 @@ local function EvaluateSaveWipeRpc(dir, rpcKind, pc, targetObj, fnStr, objArgsP,
                 return true, "setvar_target_" .. mTag
             end
         end
+        local propName = ToLuaStr(ReadHookTArrayElement(textArgsP, 1)):lower()
+        local propVal = ToLuaStr(ReadHookTArrayElement(textArgsP, 2)):lower()
+        local rule = BLOCKED_INPUT_MUT_PROPS[propName]
+        if rule == "always" then
+            return true, "input_prop:" .. propName
+        elseif rule == "block_true_or_guest" then
+            if dir == "Server" or (propVal ~= "false" and propVal ~= "0") then
+                return true, "input_lock:" .. propName .. "=" .. propVal
+            end
+        elseif rule == "allow_host_zero_only" then
+            if dir == "Server" or (propVal ~= "0" and propVal ~= "newenumerator0") then
+                return true, "mobility_lock:" .. propVal
+            end
+        end
     end
 
     return false, nil
@@ -565,13 +722,33 @@ end
 
 -- =============================================================================
 -- Direction Detection & Depth Stack Helpers
+-- NOTE: Never call pc:HasAuthority() — AActor::HasAuthority() is C++ inline,
+-- NOT a UFunction, so pcall always failed and broke Host-side ServerSC2* checks!
+-- Always use UE5 reflected properties: actor.Role (ROLE_Authority == 3) and
+-- pc:IsLocalController() / pc.bIsLocalPlayerController.
 -- =============================================================================
+
+local function GetActorRoleSafe(actor)
+    if not SafeIsValid(actor) then return nil end
+    local ok, r = pcall(function() return tonumber(actor.Role) end)
+    if ok and r ~= nil then return r end
+    return nil
+end
+
+local function IsLocalPCSafe(pc)
+    if not SafeIsValid(pc) then return nil end
+    local ok, v = pcall(function() return pc:IsLocalController() == true end)
+    if ok then return v end
+    local ok2, v2 = pcall(function() return pc.bIsLocalPlayerController == true end)
+    if ok2 then return v2 end
+    return nil
+end
 
 local function IsIncomingFromRemoteHost(pc)
     if SafeIsValid(pc) then
-        local okAuth, hasAuth = pcall(function() return pc:HasAuthority() == true end)
-        if okAuth then
-            return (not hasAuth)
+        local role = GetActorRoleSafe(pc)
+        if role ~= nil then
+            return role < 3
         end
     end
     local multi = IsMultiplayerSafe()
@@ -585,12 +762,18 @@ end
 
 local function IsIncomingFromRemoteGuest(pc)
     if not SafeIsValid(pc) then return false end
-    local okA, hasAuth = pcall(function() return pc:HasAuthority() == true end)
-    local okL, isLocal = pcall(function() return pc:IsLocalController() == true end)
-    if okA and okL then
-        return hasAuth and (not isLocal)
+    local isLocal = IsLocalPCSafe(pc)
+    if isLocal == nil or isLocal == true then return false end
+    local role = GetActorRoleSafe(pc)
+    if role ~= nil then
+        return role == 3
     end
-    return false
+    if not IsMultiplayerSafe() then return false end
+    local isHost = false
+    pcall(function()
+        if Ctx and Ctx.IsRoomHost then isHost = Ctx.IsRoomHost() == true end
+    end)
+    return isHost
 end
 
 local function PushRemoteRpcDepth(isIncoming, dir, fnLower)
@@ -781,11 +964,23 @@ local function CheckGuestQuarantine(pc, rpcKind)
     return true
 end
 
--- Only block SaveGameToSlot / AsyncSaveGameToSlot during clear wipe conditions:
---   1. Active emergency save-freeze (after unexpected ClearData / ResetStory in MP or non-Title)
+local function GetEstablishedSaveSize(fileName)
+    local best = State.lastFileSizes[fileName] or 0
+    if ResolveSaveDirs() then
+        local d1 = State.saveDir and ReadBinaryFile(State.saveDir .. "\\" .. fileName) or nil
+        if d1 and #d1 > best and d1:sub(1, 4) == "GVAS" then best = #d1 end
+        local d2 = State.backupDir and ReadBinaryFile(State.backupDir .. "\\" .. fileName) or nil
+        if d2 and #d2 > best and d2:sub(1, 4) == "GVAS" then best = #d2 end
+    end
+    return best
+end
+
+-- Block SaveGameToSlot / AsyncSaveGameToSlot during clear wipe conditions:
+--   1. Active session save-freeze (after unexpected ClearData / ResetStory in MP or non-Title)
 --   2. Inside an RPC already blocked by Layer 2
 --   3. Cross-slot overwrite in MP (overwriting ShadowCorridor2_X where X ~= gi.CurrentSaveSlot)
--- Normal gameplay saves (SC2_MagatamaTaken, GoalLevel, ResultMenu, etc.) ALWAYS pass untouched!
+--   4. Blank/wiped SaveGame object overwriting an established (>=8KB) save outside Solo Title!
+-- Normal gameplay saves (SC2_MagatamaTaken, GoalLevel, ResultMenu, Options, etc.) ALWAYS pass untouched!
 local function ShouldBlockSaveWrite(saveObj, slotStr)
     if os.clock() < State.saveFreezeUntil then
         return true, "save_freeze"
@@ -796,8 +991,12 @@ local function ShouldBlockSaveWrite(saveObj, slotStr)
         return true, "blocked_rpc"
     end
 
-    if inRpc or IsMultiplayerSafe() then
-        local slotLow = (slotStr or ""):lower()
+    local inMulti = IsMultiplayerSafe()
+    local curLvl = GetCurrentLevelSafe()
+    local nonTitle = (curLvl ~= nil and curLvl ~= LEVEL_TITLE)
+    local slotLow = (slotStr or ""):lower()
+
+    if inRpc or inMulti then
         local mainSlotNum = slotLow:match("^shadowcorridor2_(%d+)$")
         if mainSlotNum then
             local gi = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
@@ -806,6 +1005,39 @@ local function ShouldBlockSaveWrite(saveObj, slotStr)
                 pcall(function() activeSlot = tonumber(gi.CurrentSaveSlot) end)
                 if activeSlot and activeSlot >= 1 and activeSlot <= 3 and tonumber(mainSlotNum) ~= activeSlot then
                     return true, string.format("cross_slot:%s(active=%d)", slotStr, activeSlot)
+                end
+            end
+        end
+    end
+
+    -- Content-based blank-save wipe guard (catches ClearData / CreateSaveGameObject blank overwrites even if inRpc==false!)
+    if (inRpc or inMulti or nonTitle) and SafeIsValid(saveObj) then
+        local mainSlotNum = slotLow:match("^shadowcorridor2_(%d+)$")
+        if mainSlotNum then
+            local fileName = "ShadowCorridor2_" .. mainSlotNum .. ".sav"
+            if GetEstablishedSaveSize(fileName) >= 8192 then
+                local finProl, playTime, magAmt, clr1 = nil, nil, nil, nil
+                pcall(function()
+                    finProl = (saveObj.FinishPrologue == true)
+                    playTime = tonumber(saveObj.Record_PlayTime)
+                    magAmt = tonumber(saveObj.Magatamas)
+                    clr1 = (saveObj.Clear_Level1 == true)
+                end)
+                if finProl == false and (playTime == nil or playTime <= 1.0) and (magAmt == nil or magAmt <= 0) and clr1 ~= true then
+                    State.saveFreezeUntil = math.max(State.saveFreezeUntil, os.clock() + 86400.0)
+                    return true, "blank_save_wipe"
+                end
+            end
+        elseif slotLow == "systemdata_1" then
+            if GetEstablishedSaveSize("SystemData_1.sav") >= 8192 then
+                local sysVer, langSet = nil, nil
+                pcall(function()
+                    sysVer = tonumber(saveObj.SystemDataVersion)
+                    langSet = (saveObj.LanguageSatOnTitle == true)
+                end)
+                if (sysVer ~= nil and sysVer <= 0) and langSet == false then
+                    State.saveFreezeUntil = math.max(State.saveFreezeUntil, os.clock() + 86400.0)
+                    return true, "blank_system_wipe"
                 end
             end
         end
@@ -860,9 +1092,10 @@ function M.RegisterHooks()
             PushRemoteRpcDepth(isInc, "Client", fnStr:lower())
             if not isInc then return end
 
-            local blocked, reason = EvaluateSaveWipeRpc("Client", "ClientRelayActorEvent", pc, nil, fnStr, ObjectArgsP, TextArgsP)
+            local actorCls = SafeGetObj(ActorClassP)
+            local blocked, reason = EvaluateSaveWipeRpc("Client", "ClientRelayActorEvent", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
             if blocked then
-                local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
+                local cFull = SafeGetFullName(actorCls)
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(ClassNameP)
                 NeutralizeNameParam(FunctionNameP)
@@ -881,9 +1114,10 @@ function M.RegisterHooks()
             PushRemoteRpcDepth(isInc, "Client", fnStr:lower())
             if not isInc then return end
 
-            local blocked, reason = EvaluateSaveWipeRpc("Client", "ClientSC2Spawn", pc, nil, fnStr, ObjectArgsP, TextArgsP)
+            local actorCls = SafeGetObj(ActorClassP)
+            local blocked, reason = EvaluateSaveWipeRpc("Client", "ClientSC2Spawn", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
             if blocked then
-                local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
+                local cFull = SafeGetFullName(actorCls)
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(SetupFunctionP)
                 RecordBlock("Client", "ClientSC2Spawn", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
@@ -982,9 +1216,10 @@ function M.RegisterHooks()
                 return
             end
 
-            local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerSC2RequestActorEvent", pc, nil, fnStr, ObjectArgsP, TextArgsP)
+            local actorCls = SafeGetObj(ActorClassP)
+            local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerSC2RequestActorEvent", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
             if blocked then
-                local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
+                local cFull = SafeGetFullName(actorCls)
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(FunctionNameP)
                 RecordBlock("Server", "ServerSC2RequestActorEvent", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
@@ -1009,9 +1244,10 @@ function M.RegisterHooks()
                 return
             end
 
-            local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerRelayPlacedEvent", pc, nil, fnStr, ObjectArgsP, TextArgsP)
+            local actorCls = SafeGetObj(ActorClassP)
+            local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerRelayPlacedEvent", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
             if blocked then
-                local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
+                local cFull = SafeGetFullName(actorCls)
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(ClassNameP)
                 NeutralizeNameParam(FunctionNameP)
@@ -1036,9 +1272,10 @@ function M.RegisterHooks()
                 return
             end
 
-            local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerSC2Spawn", pc, nil, fnStr, ObjectArgsP, TextArgsP)
+            local actorCls = SafeGetObj(ActorClassP)
+            local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerSC2Spawn", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
             if blocked then
-                local cFull = SafeGetFullName(SafeGetObj(ActorClassP))
+                local cFull = SafeGetFullName(actorCls)
                 NeutralizeObjParam(ActorClassP)
                 NeutralizeNameParam(SetupFunctionP)
                 RecordBlock("Server", "ServerSC2Spawn", pc, fnStr, cFull, reason, ObjectArgsP, TextArgsP)
@@ -1188,7 +1425,7 @@ function M.RegisterHooks()
         end
     )
 
-    -- 17 & 18. GameInstance_ShadowCorridor2_C:ClearData & ResetStory_StartPrologue (Emergency Save-Freeze failsafe)
+    -- 17 & 18. GameInstance_ShadowCorridor2_C:ClearData & ResetStory_StartPrologue (Session-Permanent Save-Freeze failsafe)
     local giBase = "/Game/Resouce/GameInstance_ShadowCorridor2.GameInstance_ShadowCorridor2_C:"
     for _, wipeFn in ipairs({ "ClearData", "ResetStory_StartPrologue" }) do
         R(giBase .. wipeFn, function()
@@ -1197,15 +1434,73 @@ function M.RegisterHooks()
             local curLvl = GetCurrentLevelSafe()
             local nonTitle = (curLvl ~= nil and curLvl ~= LEVEL_TITLE)
             if inRpc or inMulti or nonTitle then
-                State.saveFreezeUntil = os.clock() + 30.0
+                State.saveFreezeUntil = os.clock() + 86400.0
                 State.blockedCount = State.blockedCount + 1
-                LogSec("EMERGENCY SAVE-FREEZE (30s): GameInstance:%s triggered unexpectedly! [inRpc=%s, multi=%s, lvl=%s]",
+                LogSec("SESSION SAVE-FREEZE: GameInstance:%s triggered unexpectedly! [inRpc=%s, multi=%s, lvl=%s]",
                     wipeFn, tostring(inRpc), tostring(inMulti), tostring(curLvl))
+                AppendBlockRecord("Sink", wipeFn, "Remote", wipeFn, "GameInstance", "lvl=" .. tostring(curLvl), "session_save_freeze")
                 AlertUser("gi_" .. wipeFn,
-                    T("[보안 방어] 비정상적인 세이브 초기화(%s) 감지 -> 30초간 세이브 쓰기 차단!", wipeFn))
+                    T("[보안 방어] 비정상적인 세이브 초기화(%s) 감지 -> 재시작 전까지 세이브 덮어쓰기 영구 차단!", wipeFn))
             end
         end)
     end
+
+    -- 19..23. Direct Engine Input-Lock Hard Shields (Defense-in-Depth: ONLY block when called inside remote RPC!)
+    R("/Script/Engine.Actor:DisableInput", function(selfP, PlayerControllerP)
+        if not IsInsideRemoteRpc() then return end
+        NeutralizeObjParam(PlayerControllerP)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED Actor:DisableInput inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "DisableInput", "Remote", tostring(State.currentRpcFnLower), SafeGetFullName(SafeGetObj(selfP)), "", "remote_input_lock")
+        AlertUser("sink_disableinput", T("[보안 방어] 원격 입력 차단(DisableInput) 시도를 차단했습니다!"))
+    end)
+
+    R("/Script/Engine.Controller:SetIgnoreMoveInput", function(selfP, bNewMoveInputP)
+        if not IsInsideRemoteRpc() then return end
+        local val = false
+        pcall(function() val = bNewMoveInputP and (bNewMoveInputP:get() == true) or false end)
+        if not val then return end
+        NeutralizeBoolParam(bNewMoveInputP, false)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED Controller:SetIgnoreMoveInput(true) inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "SetIgnoreMoveInput", "Remote", tostring(State.currentRpcFnLower), "", "true", "remote_input_lock")
+        AlertUser("sink_ignmove", T("[보안 방어] 원격 이동 입력 차단 시도를 차단했습니다!"))
+    end)
+
+    R("/Script/Engine.Controller:SetIgnoreLookInput", function(selfP, bNewLookInputP)
+        if not IsInsideRemoteRpc() then return end
+        local val = false
+        pcall(function() val = bNewLookInputP and (bNewLookInputP:get() == true) or false end)
+        if not val then return end
+        NeutralizeBoolParam(bNewLookInputP, false)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED Controller:SetIgnoreLookInput(true) inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "SetIgnoreLookInput", "Remote", tostring(State.currentRpcFnLower), "", "true", "remote_input_lock")
+        AlertUser("sink_ignlook", T("[보안 방어] 원격 시점 입력 차단 시도를 차단했습니다!"))
+    end)
+
+    R("/Script/UMG.WidgetBlueprintLibrary:SetInputMode_UIOnlyEx", function(selfP, PlayerControllerP)
+        if not IsInsideRemoteRpc() then return end
+        NeutralizeObjParam(PlayerControllerP)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED SetInputMode_UIOnlyEx inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "SetInputMode_UIOnlyEx", "Remote", tostring(State.currentRpcFnLower), "", "", "remote_input_mode")
+        AlertUser("sink_uionly", T("[보안 방어] 원격 UI 입력 잠금 시도를 차단했습니다!"))
+    end)
+
+    R("/Script/Engine.PlayerController:SetCinematicMode", function(selfP, bInCinematicModeP, bHidePlayerP, bAffectsHUDP, bAffectsMovementP, bAffectsTurningP)
+        if not IsInsideRemoteRpc() then return end
+        local val = false
+        pcall(function() val = bInCinematicModeP and (bInCinematicModeP:get() == true) or false end)
+        if not val then return end
+        NeutralizeBoolParam(bInCinematicModeP, false)
+        NeutralizeBoolParam(bAffectsMovementP, false)
+        NeutralizeBoolParam(bAffectsTurningP, false)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED SetCinematicMode(true) inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "SetCinematicMode", "Remote", tostring(State.currentRpcFnLower), "", "true", "remote_cinematic_lock")
+        AlertUser("sink_cinematic", T("[보안 방어] 원격 시네마틱 입력 잠금 시도를 차단했습니다!"))
+    end)
 
     -- -------------------------------------------------------------------------
     -- Layer 1 Triggers: Auto-Backup before Joining / Hosting Lobby + Quarantine Reset
