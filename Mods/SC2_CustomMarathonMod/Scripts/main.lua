@@ -13,7 +13,7 @@ local StageGimmickMod = require("stage_gimmick")
 local SecurityShield = require("security_shield")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.2.1"
+local MOD_VERSION = "2.2.2"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -708,6 +708,10 @@ RT.WlsDialKeyByAddr = {}
 RT.WlsBtnKeyByAddr  = {}
 RT.LastWlsGimmickBtnPressed = false
 RT.LastWlsFocusBtnAddr = nil
+RT.ActiveOpt = nil -- cached open Widget_OptionMenu_C + Sound Settings injected voice dial refs
+RT.OptDialKeyByAddr = {}
+RT.LastOptDialStepAddr = nil
+RT.LastOptDialStepAt = 0
 RT.ActiveWCG = nil -- cached open Widget_CustomGame_C + child widget refs
 RT.DialKeyByAddr = {}
 RT.BtnKeyByAddr  = {}
@@ -2162,7 +2166,7 @@ end
 local function FormatCustomDialLabel(dialObj)
     if not SafeIsValid(dialObj) then return end
     local addr = dialObj:GetAddress()
-    local key = RT.DialKeyByAddr[addr] or RT.WlsDialKeyByAddr[addr]
+    local key = RT.DialKeyByAddr[addr] or RT.WlsDialKeyByAddr[addr] or RT.OptDialKeyByAddr[addr]
     if not key then return end
     local val = tonumber(dialObj.IntVal) or 0
     local label = nil
@@ -2270,6 +2274,9 @@ local function RefreshMarathonPanelUI(refs)
     syncDialTitle(refs.dialPresetSrc,     "프리셋 불러오기 기준")
     syncDialTitle(refs.dialGuestPerf,     "게스트 렉/통신 최적화")
     syncDialTitle(refs.dialLowSpecPerf,   "로컬 저사양 경량 모드")
+    syncDialTitle(refs.dialVoiceQuality,  "마이크 음질 (저렉 HD)")
+    syncDialTitle(refs.dialVoiceNoiseGate,"주변 잡음·말소리 차단")
+    syncDialTitle(refs.dialVoicePtt,      "V키 누르고 말하기 (PTT)")
     syncDialTitle(refs.dialResultAutoSkip,"결과창 잠수 자동 스킵")
     syncDialTitle(refs.dialLateJoinWarp,  "난입 합류 위치")
     syncDialTitle(refs.dialLateJoinSpawn, "중도 난입 모드")
@@ -2299,6 +2306,14 @@ local function RefreshMarathonPanelUI(refs)
     FormatCustomDialLabel(refs.dialPresetSrc)
     FormatCustomDialLabel(refs.dialGuestPerf)
     FormatCustomDialLabel(refs.dialLowSpecPerf)
+    pcall(function()
+        if SafeIsValid(refs.dialVoiceQuality)   then refs.dialVoiceQuality.IntVal   = Config.voiceQualityMode end
+        if SafeIsValid(refs.dialVoiceNoiseGate) then refs.dialVoiceNoiseGate.IntVal = Config.voiceNoiseGate end
+        if SafeIsValid(refs.dialVoicePtt)       then refs.dialVoicePtt.IntVal       = Config.voicePttMode end
+    end)
+    FormatCustomDialLabel(refs.dialVoiceQuality)
+    FormatCustomDialLabel(refs.dialVoiceNoiseGate)
+    FormatCustomDialLabel(refs.dialVoicePtt)
     FormatCustomDialLabel(refs.dialResultAutoSkip)
     FormatCustomDialLabel(refs.dialLateJoinWarp)
     FormatCustomDialLabel(refs.dialLateJoinSpawn)
@@ -3154,6 +3169,9 @@ local function SyncDialToConfig(dialObj)
         key = RT.WlsDialKeyByAddr[addr]
         isWlsDial = (key ~= nil)
     end
+    if not key then
+        key = RT.OptDialKeyByAddr[addr]
+    end
     if not key then return end
     local val = tonumber(dialObj.IntVal) or 0
     local changed = false
@@ -3304,7 +3322,208 @@ local function SyncDialToConfig(dialObj)
         if RT.ActiveWCG then
             RefreshMarathonPanelUI(RT.ActiveWCG)
         end
+        if RT.ActiveOpt and SafeIsValid(RT.ActiveOpt.opt) then
+            pcall(function()
+                if SafeIsValid(RT.ActiveOpt.dialVoicePtt) then
+                    RT.ActiveOpt.dialVoicePtt.IntVal = Config.voicePttMode
+                    FormatCustomDialLabel(RT.ActiveOpt.dialVoicePtt)
+                end
+                if SafeIsValid(RT.ActiveOpt.dialVoiceNoiseGate) then
+                    RT.ActiveOpt.dialVoiceNoiseGate.IntVal = Config.voiceNoiseGate
+                    FormatCustomDialLabel(RT.ActiveOpt.dialVoiceNoiseGate)
+                end
+                if SafeIsValid(RT.ActiveOpt.dialVoiceQuality) then
+                    RT.ActiveOpt.dialVoiceQuality.IntVal = Config.voiceQualityMode
+                    FormatCustomDialLabel(RT.ActiveOpt.dialVoiceQuality)
+                end
+            end)
+        end
     end
+end
+
+-- =============================================================================
+-- In-Game Sound Options (Widget_OptionMenu_C) Native Voice Dial Injection
+-- Injects V-Key PTT, Background Noise/Voice Gate, and HD Voice Quality directly
+-- into VerticalBox_SoundSettings with full mouse & keyboard/gamepad support!
+-- =============================================================================
+local OptSoundUI = {}
+
+function OptSoundUI.IsSoundTabActive(optMenu)
+    if not SafeIsValid(optMenu) then return false end
+    local vb = optMenu.VerticalBox_SoundSettings
+    local sw = optMenu.WidgetSwitcher_148
+    if not SafeIsValid(vb) or not SafeIsValid(sw) then return false end
+    local active = false
+    pcall(function()
+        local actW = sw:GetActiveWidget()
+        if not SafeIsValid(actW) then return end
+        local actAddr = actW:GetAddress()
+        local cur = vb
+        for _ = 1, 8 do
+            if not SafeIsValid(cur) then break end
+            if cur:GetAddress() == actAddr then
+                active = true
+                return
+            end
+            cur = cur:GetParent()
+        end
+    end)
+    return active
+end
+
+function OptSoundUI.RefreshDials(refs)
+    if not refs or not SafeIsValid(refs.opt) then return end
+    local function syncOne(d, titleKey, cfgVal)
+        if not SafeIsValid(d) then return end
+        pcall(function()
+            local lbl = T(titleKey)
+            d.IntVal = cfgVal
+            d.Text = FText(lbl)
+            if SafeIsValid(d.TextBlock_Title) then SetWidgetText(d.TextBlock_Title, lbl) end
+        end)
+        FormatCustomDialLabel(d)
+    end
+    syncOne(refs.dialVoicePtt,       "V키 누르고 말하기 (PTT)", Config.voicePttMode)
+    syncOne(refs.dialVoiceNoiseGate, "주변 잡음·말소리 차단",   Config.voiceNoiseGate)
+    syncOne(refs.dialVoiceQuality,   "마이크 음질 (저렉 HD)",   Config.voiceQualityMode)
+end
+
+function OptSoundUI.SyncTabButtons(optMenu)
+    if not SafeIsValid(optMenu) or not OptSoundUI.IsSoundTabActive(optMenu) then return end
+    local vb = optMenu.VerticalBox_SoundSettings
+    local ui = optMenu.UIManager
+    if not SafeIsValid(ui) then ui = GetUIManager() end
+    if not SafeIsValid(vb) or not SafeIsValid(ui) then return end
+    pcall(function()
+        local cnt = tonumber(vb:GetChildrenCount()) or 0
+        if cnt <= 0 then return end
+        local btns = {}
+        local curSel = ui.CurrentSelectButton
+        local curSelAddr = SafeIsValid(curSel) and curSel:GetAddress() or 0
+        local keepSel = nil
+        for i = 0, cnt - 1 do
+            local ch = vb:GetChildAt(i)
+            if SafeIsValid(ch) then
+                local vis = 0
+                pcall(function() vis = tonumber(ch:GetVisibility()) or 0 end)
+                if vis ~= 1 and vis ~= 2 then -- not Collapsed / Hidden
+                    btns[#btns + 1] = ch
+                    if curSelAddr ~= 0 and ch:GetAddress() == curSelAddr then
+                        keepSel = ch
+                    end
+                end
+            end
+        end
+        if #btns > 0 then
+            ui:ResetButtons(keepSel or btns[1], btns, -1)
+        end
+    end)
+end
+
+function OptSoundUI.StepDial(dial, isRight)
+    if not SafeIsValid(dial) then return end
+    local addr = dial:GetAddress()
+    if not RT.OptDialKeyByAddr[addr] then return end
+    local now = os.clock()
+    if RT.LastOptDialStepAddr == addr and (now - (RT.LastOptDialStepAt or 0)) < 0.08 then
+        return
+    end
+    RT.LastOptDialStepAddr = addr
+    RT.LastOptDialStepAt = now
+
+    local cur = tonumber(dial.IntVal) or 0
+    local lo  = tonumber(dial.DaialIntMin) or 0
+    local hi  = tonumber(dial.DaialIntMax) or 1
+    local nxt = isRight and (cur + 1) or (cur - 1)
+    if nxt > hi then nxt = lo elseif nxt < lo then nxt = hi end
+    dial.IntVal = nxt
+    pcall(function() dial:RefleshDaialText() end)
+    pcall(function()
+        local snd = dial.Sound_Hover
+        local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        if SafeIsValid(snd) and SafeIsValid(gsStatics) then
+            gsStatics:PlaySound2D(dial, snd, 1.0, 1.0, 0.0, nil, nil, true)
+        end
+    end)
+    SyncDialToConfig(dial)
+end
+
+function OptSoundUI.Setup(optMenu)
+    if not SafeIsValid(optMenu) then return end
+    local vb = optMenu.VerticalBox_SoundSettings
+    if not SafeIsValid(vb) then return end
+    local ui = optMenu.UIManager
+    if not SafeIsValid(ui) then ui = GetUIManager() end
+
+    if RT.ActiveOpt and RT.ActiveOpt.opt == optMenu and SafeIsValid(RT.ActiveOpt.dialVoicePtt) then
+        OptSoundUI.RefreshDials(RT.ActiveOpt)
+        OptSoundUI.SyncTabButtons(optMenu)
+        return
+    end
+
+    RT.OptDialKeyByAddr = {}
+    local dialClassPath = "/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C"
+
+    -- Copy exact alignment & compact padding from existing Sound dial so visuals match natively
+    local hAlign = 2
+    local padL, padT, padR, padB = 0.0, 4.0, 0.0, 0.0
+    pcall(function()
+        local refDial = optMenu.UMG_ButtonDaialBase_MicSensitive
+        if not SafeIsValid(refDial) then refDial = optMenu.UMG_ButtonDaialBase_Voice end
+        if SafeIsValid(refDial) and SafeIsValid(refDial.Slot) then
+            local sl = refDial.Slot
+            if sl.HorizontalAlignment ~= nil then hAlign = tonumber(sl.HorizontalAlignment) or 2 end
+            if sl.Padding then
+                padL = tonumber(sl.Padding.Left) or 0.0
+                padT = tonumber(sl.Padding.Top) or 4.0
+                padR = tonumber(sl.Padding.Right) or 0.0
+                padB = tonumber(sl.Padding.Bottom) or 0.0
+            end
+        end
+    end)
+
+    local function addSoundDial(key, titleKey, minV, maxV, initVal)
+        local d = CreateUserWidget(optMenu, dialClassPath)
+        if not SafeIsValid(d) then return nil end
+        local lbl = T(titleKey)
+        pcall(function()
+            d.DaialType = 0
+            d.DaialIntMin = minV
+            d.DaialIntMax = maxV
+            d.Text = FText(lbl)
+            if SafeIsValid(d.TextBlock_Title) then SetWidgetText(d.TextBlock_Title, lbl) end
+        end)
+        local vslot = vb:AddChildToVerticalBox(d)
+        if SafeIsValid(vslot) then
+            pcall(function()
+                vslot:SetHorizontalAlignment(hAlign)
+                vslot:SetPadding({ Left = padL, Top = padT, Right = padR, Bottom = padB })
+            end)
+        end
+        RT.OptDialKeyByAddr[d:GetAddress()] = key
+        pcall(function()
+            d:Setup(ui, nil, initVal or 0, false, 0, 0, 0, 0, 4, 0, 0, 0, 0, 1, 1, 0)
+            if SafeIsValid(d.TextBlock_Title) then SetWidgetText(d.TextBlock_Title, lbl) end
+        end)
+        FormatCustomDialLabel(d)
+        return d
+    end
+
+    local refs = {
+        opt = optMenu,
+        dialVoicePtt       = addSoundDial("voicePttMode",    "V키 누르고 말하기 (PTT)", 0, 1, Config.voicePttMode),
+        dialVoiceNoiseGate = addSoundDial("voiceNoiseGate",  "주변 잡음·말소리 차단",   0, 3, Config.voiceNoiseGate),
+        dialVoiceQuality   = addSoundDial("voiceQualityMode","마이크 음질 (저렉 HD)",   0, 2, Config.voiceQualityMode),
+    }
+    RT.ActiveOpt = refs
+    OptSoundUI.SyncTabButtons(optMenu)
+    DelayOnGameThread(40, function()
+        if SafeIsValid(optMenu) then
+            OptSoundUI.RefreshDials(refs)
+            OptSoundUI.SyncTabButtons(optMenu)
+        end
+    end)
+    Log("Injected Voice PTT / Noise Gate / HD Voice dials into Widget_OptionMenu Sound Settings!")
 end
 
 -- Widget_LevelSelect_C's vanilla DaialSelect / DisideButton / ScrollVertical interface events are empty stubs!
@@ -3942,6 +4161,46 @@ local function TryRegisterAllHooks()
         end
     )
 
+    -- 0c. Widget_OptionMenu_C: Inject V-Key PTT, Noise Gate & HD Voice dials into Sound Settings!
+    local optBase = "/Game/Widget/GamePlay/Menu/Widget_OptionMenu.Widget_OptionMenu_C:"
+    RegisterHookOnce(optBase .. "SetupUMG", function(self)
+        local optMenu = self:get()
+        if SafeIsValid(optMenu) then
+            OptSoundUI.Setup(optMenu)
+        end
+    end)
+    RegisterHookOnce(optBase .. "BndEvt__Widget_OptionMenu_Button_Tab_Sound_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature", function(self)
+        local optMenu = self:get()
+        if SafeIsValid(optMenu) then
+            OptSoundUI.Setup(optMenu)
+            DelayOnGameThread(30, function()
+                if SafeIsValid(optMenu) then OptSoundUI.SyncTabButtons(optMenu) end
+            end)
+        end
+    end)
+    for _, tabFn in ipairs({ "ChangeTabLeft", "ChangeTabRight" }) do
+        RegisterHookOnce(optBase .. tabFn, function(self)
+            local optMenu = self:get()
+            if SafeIsValid(optMenu) then
+                DelayOnGameThread(30, function()
+                    if SafeIsValid(optMenu) and OptSoundUI.IsSoundTabActive(optMenu) then
+                        OptSoundUI.Setup(optMenu)
+                        OptSoundUI.SyncTabButtons(optMenu)
+                    end
+                end)
+            end
+        end)
+    end
+    RegisterHookOnce(optBase .. "DaialSelect", function(self, CurrentDaialP, RightP)
+        local dial = nil
+        pcall(function() dial = CurrentDaialP and CurrentDaialP:get() or nil end)
+        if SafeIsValid(dial) and RT.OptDialKeyByAddr[dial:GetAddress()] then
+            local isRight = false
+            pcall(function() isRight = RightP and (RightP:get() == true) or false end)
+            OptSoundUI.StepDial(dial, isRight)
+        end
+    end)
+
     -- 0b. Widget_LevelSelect_C: SetupUMG + Extra tab click / Q-E fallback hooks (BP-Post)
     local wlsBase = "/Game/Widget/GamePlay/Menu/Widget_LevelSelect.Widget_LevelSelect_C:"
     RegisterHookOnce(wlsBase .. "SetupUMG", function(self)
@@ -4453,6 +4712,12 @@ local function TryRegisterAllHooks()
         local dial = self:get()
         if not SafeIsValid(dial) then return end
         local dAddr = dial:GetAddress()
+        if RT.OptDialKeyByAddr[dAddr] then
+            RT.LastOptDialStepAddr = dAddr
+            RT.LastOptDialStepAt = os.clock()
+            SyncDialToConfig(dial)
+            return
+        end
         if RT.DialKeyByAddr[dAddr] or RT.WlsDialKeyByAddr[dAddr] then
             SyncDialToConfig(dial)
             return
@@ -4487,17 +4752,25 @@ local function TryRegisterAllHooks()
         end
     end)
 
-    -- Direct mouse `<` / `>` click backup for WLS dials (deduped with Widget_LevelSelect:DaialSelect via 80ms guard)
+    -- Direct mouse `<` / `>` click backup for WLS & Option Sound dials (deduped via 80ms guard)
     RegisterHookOnce("/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C:BndEvt__UMG_ButtonDaialBase_Button_Daial_Left-_K2Node_ComponentBoundEvent_18_OnButtonClickedEvent__DelegateSignature", function(self)
         local dial = self:get()
-        if SafeIsValid(dial) and RT.WlsDialKeyByAddr[dial:GetAddress()] then
+        if not SafeIsValid(dial) then return end
+        local addr = dial:GetAddress()
+        if RT.WlsDialKeyByAddr[addr] then
             StepWlsDial(dial, false)
+        elseif RT.OptDialKeyByAddr[addr] then
+            OptSoundUI.StepDial(dial, false)
         end
     end)
     RegisterHookOnce("/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C:BndEvt__UMG_ButtonDaialBase_Button_Daial_Right+_K2Node_ComponentBoundEvent_19_OnButtonClickedEvent__DelegateSignature", function(self)
         local dial = self:get()
-        if SafeIsValid(dial) and RT.WlsDialKeyByAddr[dial:GetAddress()] then
+        if not SafeIsValid(dial) then return end
+        local addr = dial:GetAddress()
+        if RT.WlsDialKeyByAddr[addr] then
             StepWlsDial(dial, true)
+        elseif RT.OptDialKeyByAddr[addr] then
+            OptSoundUI.StepDial(dial, true)
         end
     end)
 
@@ -4506,7 +4779,7 @@ local function TryRegisterAllHooks()
         local dial = self:get()
         if not SafeIsValid(dial) then return end
         local dAddr = dial:GetAddress()
-        if RT.DialKeyByAddr[dAddr] or RT.WlsDialKeyByAddr[dAddr] then
+        if RT.DialKeyByAddr[dAddr] or RT.WlsDialKeyByAddr[dAddr] or RT.OptDialKeyByAddr[dAddr] then
             FormatCustomDialLabel(dial)
             return
         end
@@ -4966,6 +5239,7 @@ local WATCH_CLASSES = {
     { "/Game/BluePrints/Enemy/MainEnemy/Behavior/BTTask_SetPatrolPoint_GeneratedCorridor.BTTask_SetPatrolPoint_GeneratedCorridor_C", "/Game/BluePrints/Enemy/MainEnemy/Behavior/BTTask_SetPatrolPoint_GeneratedCorridor.BTTask_SetPatrolPoint_GeneratedCorridor_C:ReceiveExecuteAI" },
     { "/Game/BluePrints/Manager/BP_UIMAnager.BP_UIMAnager_C",                      "/Game/BluePrints/Manager/BP_UIMAnager.BP_UIMAnager_C:DisplayGameoverMenu" },
     { "/Game/Widget/GamePlay/Menu/Widget_LevelSelect.Widget_LevelSelect_C",        "/Game/Widget/GamePlay/Menu/Widget_LevelSelect.Widget_LevelSelect_C:SetupUMG" },
+    { "/Game/Widget/GamePlay/Menu/Widget_OptionMenu.Widget_OptionMenu_C",          "/Game/Widget/GamePlay/Menu/Widget_OptionMenu.Widget_OptionMenu_C:SetupUMG" },
     { "/Game/Widget/GamePlay/Menu/Widget_CustomGame.Widget_CustomGame_C",          "/Game/Widget/GamePlay/Menu/Widget_CustomGame.Widget_CustomGame_C:GameStart" },
     { "/Game/Widget/GamePlay/UMG_ButtonBase.UMG_ButtonBase_C",                     "/Game/Widget/GamePlay/UMG_ButtonBase.UMG_ButtonBase_C:OnClicked" },
     { "/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C",           "/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C:RefleshDaialText" },
@@ -4988,6 +5262,10 @@ local function QueueHookScan()
         local existingWcg = FindFirstOf("Widget_CustomGame_C")
         if SafeIsValid(existingWcg) and existingWcg:IsInViewport() and (not RT.ActiveWCG or RT.ActiveWCG.wcg ~= existingWcg) then
             SetupMarathonTabWidgets(existingWcg)
+        end
+        local existingOpt = FindFirstOf("Widget_OptionMenu_C")
+        if SafeIsValid(existingOpt) and existingOpt:IsInViewport() and (not RT.ActiveOpt or RT.ActiveOpt.opt ~= existingOpt) then
+            OptSoundUI.Setup(existingOpt)
         end
     end)
 end
@@ -5023,6 +5301,9 @@ local function OnModLanguageChanged()
     end
     if RT.ActiveWLS and SafeIsValid(RT.ActiveWLS.wls) then
         RefreshNormalStageGimmickUI(RT.ActiveWLS)
+    end
+    if RT.ActiveOpt and SafeIsValid(RT.ActiveOpt.opt) then
+        OptSoundUI.RefreshDials(RT.ActiveOpt)
     end
 end
 
@@ -5131,6 +5412,10 @@ ExecuteInGameThread(function()
     local existingWcg = FindFirstOf("Widget_CustomGame_C")
     if SafeIsValid(existingWcg) and existingWcg:IsInViewport() then
         SetupMarathonTabWidgets(existingWcg)
+    end
+    local existingOpt = FindFirstOf("Widget_OptionMenu_C")
+    if SafeIsValid(existingOpt) and existingOpt:IsInViewport() then
+        OptSoundUI.Setup(existingOpt)
     end
 end)
 

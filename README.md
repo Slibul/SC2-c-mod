@@ -1,4 +1,4 @@
-# SC2 Custom Marathon & Multiplayer Expansion Mod v2.2.1
+# SC2 Custom Marathon & Multiplayer Expansion Mod v2.2.2
 
 그림자 복도 2 (**Shadow Corridor 2**, UE 5.8.3)용 UE4SS v4.0.0 기반 **커스텀 마라톤 · 스테이지 기믹 에디터 · 멀티플레이 확장 모드**입니다.
 
@@ -10,7 +10,7 @@
 
 ## 빠른 설치 (EXE 설치 프로그램 — 추천)
 
-1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.2.1_Setup.exe`** 를 다운로드합니다.
+1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.2.2_Setup.exe`** 를 다운로드합니다.
 2. EXE를 실행합니다.
    - Steam `ShadowCorridor2` 설치 경로를 자동으로 찾습니다(직접 찾아보기 가능).
    - **UE4SS v4.0.0**이 미설치된 경우 공식 `RE-UE4SS v4.0.0`을 자동 다운로드 및 설치합니다.
@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 ---
 
-## 주요 기능 (v2.2.1)
+## 주요 기능 (v2.2.2)
 
 ### 0. 호스트·게스트 익스플로잇 방어 & 세이브 보호 실드 (`security_shield.lua`) + 저렉 HD 마이크 · 잡음 차단 · V키 PTT (`SC2_LobbyNative v116`)
 - **상시 세이브·PC 보호 (호스트 + 게스트 양방향)**:
@@ -44,6 +44,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
   - **음질 선택**: 기본 **`HD 저렉 (48kHz·40kbps VBR·복잡도 6·DTX·FEC)`** / `경량 HD (24kHz·32kbps)` / `OFF (바닐라 16kHz)` (바닐라 16kHz 수신자와 100% 호환).
   - **주변 잡음·말소리 차단 (`OFF / 약 / 중(기본) / 강`)**: 인코딩 직전 PCM에 100 Hz 저음 컷(HPF) + 이중 임계값 노이즈 게이트 + 250ms 말끝 유지 적용 (`CPU < 0.03ms`). 게이트 닫힘 시 패킷 0바이트 전송 및 배회자 소음 어그로도 동시 차단.
   - **V키 누르고 말하기 (PTT)**: Win32 직접 키 감지로 UMG 포커스 유실 없이 안정 작동 (180ms 말끝 유지, 미입력 시 패킷·배회자 소음 0).
+  - **게임 기본 옵션 → 사운드 설정 통합**: `V키 누르고 말하기 (PTT)`, `주변 잡음·말소리 차단`, `마이크 음질 (저렉 HD)` 3종을 인게임 **옵션 → 사운드 설정** 하단에도 네이티브 다이얼로 직접 추가 (커스텀 설정 탭과 실시간 동기화).
 
 ### 1. 커스텀 마라톤 & 멀티 전체 맵·모드 해금
 - 지정 코스 / 랜덤 코스 / 무한 엔드리스(`F8` 정산 종료)
