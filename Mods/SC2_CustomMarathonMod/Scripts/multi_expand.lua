@@ -3933,6 +3933,7 @@ function M.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loa
         local wasInStage = (ActiveStageSync ~= nil)
         ActiveStageSync = nil
         PendingBaseWaitCustomGame = nil
+        LJ.marathonRevive = nil
         HostLoadingGateReleased = false
         LastLoadingGateKeyByAddr = {}
         ReadyForCurrentStage = {}
@@ -4001,6 +4002,41 @@ function M.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loa
     end)
 
     local now = os.clock()
+    -- Snapshot any eliminated/Snail players BEFORE sublevel transitions on a Marathon next floor
+    -- (Vanilla Marathon GameMode==3 floors 2+, or Custom Marathon with carryover IsMarasonContinu==true)
+    local prevElimTargets = nil
+    local isMarathonNext = (not reviveToBase) and (not deadRestart) and (lvl >= 4)
+        and (((gm == 3) and (lvl >= 5)) or ((gm == Ctx.GAMEMODE_CUSTOM) and (isMarason == true)))
+    if isMarathonNext and Ctx.IsMultiplayer(gi) then
+        prevElimTargets = {}
+        local locPC, remPCs = GetAllControllers()
+        local allCheck = {}
+        if Ctx.SafeIsValid(locPC) then allCheck[#allCheck + 1] = locPC end
+        for _, rpc in ipairs(remPCs) do allCheck[#allCheck + 1] = rpc end
+        for _, cpc in ipairs(allCheck) do
+            if IsActorAlive(cpc) then
+                local cps, cpawn = nil, GetPCPawn(cpc)
+                pcall(function() cps = cpc.PlayerState end)
+                local elim = false
+                if Ctx.SafeIsValid(cps) then
+                    pcall(function()
+                        if (tonumber(cps.Life) or 0) <= 0
+                            or cps.IsDead_waitingRevive == true
+                            or cps.IsDeadWaightTime == true
+                            or (tonumber(cps.Health) or 0) <= 0.1 then
+                            elim = true
+                        end
+                    end)
+                end
+                if (not elim) and IsActorAlive(cpawn) and LJ.IsPawnSnail(cpawn) then
+                    elim = true
+                end
+                if elim then
+                    prevElimTargets[cpc:GetAddress()] = true
+                end
+            end
+        end
+    end
     -- Exact binary Flags bit layout (SC2_BroadcastLoadLevelStream 0x4ce4859..0x4ce4888):
     -- bit0=ReviveToBase(0x01), bit1=IsMarasonContinu(0x02), bit2=LoadScrean_Black(0x04), bit3=Dead_RestartLevel(0x08), bit5=bDeadbodyCalta(0x20)
     local flags = (reviveToBase and 0x01 or 0)
@@ -4127,6 +4163,21 @@ function M.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loa
     LateJoinTracked = {}
     LJ.spectatorAddrs = {}
     LastVoidRescueByAddr = {}
+    if isMarathonNext and Ctx.IsMultiplayer(gi) and ActiveStageSync then
+        LJ.marathonRevive = {
+            syncRef = ActiveStageSync,
+            lvl = lvl,
+            gm = gm,
+            armedAt = now,
+            targets = prevElimTargets or {},
+            revived = {},
+            attemptAt = {},
+            attempts = {},
+            notified = {},
+        }
+    else
+        LJ.marathonRevive = nil
+    end
     Ctx.Log("MultiExpand: Armed ActiveStageSync (lvl=%d, diff=%d, gm=%d, flags=0x%X, seed=%d, cgLen=%d)",
         ActiveStageSync.loadLevel, ActiveStageSync.difficulty, ActiveStageSync.gameMode,
         ActiveStageSync.flags or 0, ActiveStageSync.mapSeed, #ActiveStageSync.customgameText)
@@ -4148,7 +4199,18 @@ function M.OnHostStartLevel(gs, gi)
     ApplyPlayerPairNoBlock(true)
     DelayOnGameThread(400, function()
         pcall(ApplyPlayerPairNoBlock, true)
+        if LJ.marathonRevive then
+            pcall(LJ.RunMarathonFloorRevive, Ctx.GetGameInstance(), "StartLevel400ms")
+        end
     end)
+    if LJ.marathonRevive then
+        local syncSnap = ActiveStageSync
+        DelayOnGameThread(1900, function()
+            if ActiveStageSync == syncSnap and LJ.marathonRevive then
+                pcall(LJ.RunMarathonFloorRevive, Ctx.GetGameInstance(), "StartLevel1900ms")
+            end
+        end)
+    end
 end
 
 local NativeInitApplied = false
@@ -4162,8 +4224,9 @@ local function EnsureNativeHelperApplied()
         local noAutoLeave = M.ApplyPreventHostAutoLeave(Ctx.Config.multiExpandMode == 1)
         local cgFix, cgSites = M.ApplyFixCustomExport(true)
         local verMis = M.ApplyAllowVersionMismatch(Ctx.Config.allowVersionMismatch == 1)
-        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2], allowVerMismatch=%s)",
-            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites, tostring(verMis))
+        local vqOk, vqRate, vqBr, vqCplx = M.ApplyVoiceQualityMode(false)
+        Ctx.Log("MultiExpand: SC2_LobbyNative active! (ver=%d, maxLobbyPlayers=%d, applied=%s, disableHostMigration=%s, preventAutoLeave=%s, customExportFix=%s[%d/2], allowVerMismatch=%s, voiceHD=%s[%dHz/%dk/c%d])",
+            M.GetNativeVersion(), maxP, tostring(applied), tostring(noMig), tostring(noAutoLeave), tostring(cgFix), cgSites, tostring(verMis), tostring(vqOk), vqRate, math.floor((vqBr or 0) / 1000), vqCplx)
     end
 end
 
@@ -4196,6 +4259,147 @@ local function TickPreGameLobbyTitleSync(now)
         pcall(function() sub:SC2_LeaveLobby() end)
         ResetLobbyReopenState(true)
         Ctx.Log("MultiExpand: Cleaned up lingering Host EOS lobby on Title Screen (SC2_LeaveLobby)")
+    end
+end
+
+function LJ.RunMarathonFloorRevive(gi, reason)
+    local st = LJ.marathonRevive
+    if not st or not ActiveStageSync or st.syncRef ~= ActiveStageSync then return end
+    if not Ctx.SafeIsValid(gi) or not Ctx.IsRoomHost() or not Ctx.IsMultiplayer(gi) then return end
+    local now = os.clock()
+    if (now - (st.armedAt or 0)) > 28.0 then
+        LJ.marathonRevive = nil
+        return
+    end
+    local gs = Ctx.GetGameState()
+    if not Ctx.SafeIsValid(gs) then return end
+    local isGoal, stageTimer = false, 0.0
+    pcall(function()
+        isGoal = (gs.IsGoal == true)
+        stageTimer = tonumber(gs.StageTimer) or 0.0
+    end)
+    if isGoal or stageTimer > 18.0 then
+        if stageTimer > 18.0 then LJ.marathonRevive = nil end
+        return
+    end
+
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    local runLib = GetRunStateLib()
+    local locPC, remPCs = GetAllControllers()
+    local allPCs = {}
+    if Ctx.SafeIsValid(locPC) then allPCs[#allPCs + 1] = { pc = locPC, isLoc = true } end
+    for _, rpc in ipairs(remPCs) do allPCs[#allPCs + 1] = { pc = rpc, isLoc = false } end
+
+    for _, item in ipairs(allPCs) do
+        local pc, isLoc = item.pc, item.isLoc
+        if IsActorAlive(pc) then
+            local addr = pc:GetAddress()
+            if (not LateJoinTracked[addr]) and (not st.revived[addr]) then
+                local ready = isLoc or M.IsGuestReadyForStageRpcs(pc)
+                local ps, pawn = nil, GetPCPawn(pc)
+                pcall(function() ps = pc.PlayerState end)
+                if ready and Ctx.SafeIsValid(ps) then
+                    local life, hp, hpMax = 1, 100.0, 100.0
+                    local deadW, deadWait, totalDmg = false, false, 0.0
+                    pcall(function()
+                        life = tonumber(ps.Life) or 0
+                        hp = tonumber(ps.Health) or 0.0
+                        hpMax = tonumber(ps.HealthMax) or 100.0
+                        deadW = (ps.IsDead_waitingRevive == true)
+                        deadWait = (ps.IsDeadWaightTime == true)
+                        totalDmg = tonumber(ps.TotalDamageInLevel) or 0.0
+                    end)
+                    local isSnail = IsActorAlive(pawn) and LJ.IsPawnSnail(pawn) or false
+                    local stillBroken = (life <= 0) or deadW or deadWait or (hp <= 0.1) or isSnail
+                    local wasTarget = (st.targets[addr] == true)
+                    local freshFloorBroken = stillBroken and (stageTimer <= 10.0) and (totalDmg <= 0.01)
+
+                    if not stillBroken then
+                        if wasTarget or (st.attempts[addr] or 0) > 0 then
+                            st.revived[addr] = true
+                        end
+                    elseif (wasTarget or freshFloorBroken)
+                        and ((st.attempts[addr] or 0) < 3)
+                        and ((now - (st.attemptAt[addr] or 0)) >= 1.8) then
+                        st.attemptAt[addr] = now
+                        st.attempts[addr] = (st.attempts[addr] or 0) + 1
+                        local pname = GetPCName(pc)
+
+                        if isLoc then
+                            if isSnail and Ctx.SafeIsValid(runLib) then
+                                pcall(function() runLib:SC2_RunReset(gs) end)
+                                pawn = GetPCPawn(pc)
+                            end
+                            pcall(function()
+                                ps.IsDead_waitingRevive = false
+                                ps.IsDeadWaightTime = false
+                                ps.Muteki_Temp = false
+                                ps.NoLookedFromEnemy_Temp = false
+                                ps.Stamina = 1.0
+                                ps.KegareAmount = 0.0
+                                ps.SAN = 0.0
+                            end)
+                            if life <= 0 then
+                                pcall(function() ps:AddLifeCandle() end)
+                            end
+                            if hp < (hpMax - 0.5) then
+                                pcall(function() ps:HealHealth(999.0) end)
+                            end
+                            if IsActorAlive(pawn) then
+                                pcall(function()
+                                    pawn.DisableControll = false
+                                    if pawn.ResetCollision then pawn:ResetCollision() end
+                                end)
+                            end
+                            pcall(function()
+                                local ui = Ctx.SafeIsValid(gi.UIManager) and gi.UIManager or FindFirstOf("BP_UIMAnager_C")
+                                if Ctx.SafeIsValid(ui) then
+                                    if Ctx.SafeIsValid(ui.GamingUI) then ui.GamingUI:SetVisibility(3) end
+                                    if Ctx.SafeIsValid(ui.ResouseUI) then ui.ResouseUI:SetVisibility(3) end
+                                end
+                            end)
+                            st.revived[addr] = true
+                        else
+                            if isSnail and Ctx.SafeIsValid(runLib) then
+                                pcall(function() pc:ClientSC2Call(runLib, FName("SC2_RunReset"), { gs }, {}) end)
+                            end
+                            if Ctx.SafeIsValid(netLib) then
+                                for _, prop in ipairs({ "IsDead_waitingRevive", "IsDeadWaightTime", "Muteki_Temp", "NoLookedFromEnemy_Temp" }) do
+                                    pcall(function()
+                                        pc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { ps }, { prop, "false" })
+                                    end)
+                                end
+                            end
+                            pcall(function()
+                                ps.IsDead_waitingRevive = false
+                                ps.IsDeadWaightTime = false
+                                ps.Muteki_Temp = false
+                                ps.NoLookedFromEnemy_Temp = false
+                            end)
+                            if life <= 0 then
+                                pcall(function() pc:ClientSC2Call(ps, FName("AddLifeCandle"), {}, {}) end)
+                            end
+                            if hp < (hpMax - 0.5) then
+                                pcall(function() pc:ClientSC2Call(ps, FName("HealHealth"), {}, { "999.0" }) end)
+                            end
+                            if IsActorAlive(pawn) then
+                                if Ctx.SafeIsValid(netLib) then
+                                    pcall(function() pc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { pawn }, { "DisableControll", "false" }) end)
+                                end
+                                pcall(function() pc:ClientSC2Call(pawn, FName("ResetCollision"), {}, {}) end)
+                            end
+                        end
+
+                        if not st.notified[addr] then
+                            st.notified[addr] = true
+                            Ctx.Log("MultiExpand: Marathon next-floor auto-revive -> %s (isHost=%s, lvl=%d, gm=%d, prevLife=%d, prevHP=%.0f, deadW=%s, snail=%s, reason=%s)",
+                                pname, tostring(isLoc), st.lvl or 0, st.gm or 0, life, hp, tostring(deadW), tostring(isSnail), tostring(reason))
+                            Ctx.Notify(Ctx.T("마라톤 다음 층 부활: %s (촛불 1개 · 체력 회복)", pname), 0)
+                        end
+                    end
+                end
+            end
+        end
     end
 end
 
@@ -5284,6 +5488,9 @@ local function RunHostMonitorTick()
                 local gsWatch = Ctx.GetGameState()
                 LJ.EnforceMagatamaCapAndBroadcast(gi, gsWatch, "watchdog")
                 LJ.SyncMagatamaChallengeTimerIfNeeded(gi, gsWatch, now)
+                if LJ.marathonRevive then
+                    LJ.RunMarathonFloorRevive(gi, "watchdog")
+                end
             end
         end
         -- Client-side self-check for modded Guests ONLY right after a late-join/PostLogin load (bit 0x10 RPC):
@@ -9281,11 +9488,27 @@ function M.RegisterHooks()
     )
 
     -- Fix 5+ players pushed +600cm into solid walls by vanilla SC2_PlaceRemotePlayersAtStart!
+    -- Also trigger Marathon Next-Floor Auto-Revive for any eliminated/Snail player entering Floor 2+.
     Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2NetLibrary:SC2_PlaceRemotePlayersAtStart",
         function() end,
         function(self, WorldCtxP, StartActorP)
-            if Ctx.Config.multiExpandMode ~= 1 then return end
             if not Ctx.IsRoomHost() then return end
+
+            if ActiveStageSync and LJ.marathonRevive then
+                local syncSnap = ActiveStageSync
+                DelayOnGameThread(700, function()
+                    if ActiveStageSync == syncSnap then
+                        pcall(LJ.RunMarathonFloorRevive, Ctx.GetGameInstance(), "Start700ms")
+                    end
+                end)
+                DelayOnGameThread(2200, function()
+                    if ActiveStageSync == syncSnap then
+                        pcall(LJ.RunMarathonFloorRevive, Ctx.GetGameInstance(), "Start2200ms")
+                    end
+                end)
+            end
+
+            if Ctx.Config.multiExpandMode ~= 1 then return end
 
             if (not ActiveStageSync) and (not IsStageSublevelStillLoaded()) then
                 -- Base finished streaming in and placed players cleanly -> end BaseTransitionUntil grace early & ensure countdown is dead!
@@ -9462,6 +9685,62 @@ function M.IsGuestReadyForStageRpcs(pc)
         return false
     end
     return true
+end
+
+function M.ApplyVoiceQualityMode(reinitMic)
+    local mode = 1
+    if Ctx and Ctx.Config and Ctx.Config.voiceQualityMode ~= nil then
+        mode = math.floor((tonumber(Ctx.Config.voiceQualityMode) or 1) + 0.5)
+        if mode < 0 then mode = 0 elseif mode > 2 then mode = 2 end
+    end
+    local ok, rate, br, cplx = false, (mode == 1 and 48000 or (mode == 2 and 24000 or 16000)), (mode == 1 and 40000 or (mode == 2 and 32000 or 20000)), (mode == 1 and 6 or (mode == 2 and 5 or 1))
+    if type(SC2Native_SetVoiceQuality) == "function" then
+        local cOk, rOk, rRate, rBr, rCplx = pcall(SC2Native_SetVoiceQuality, mode)
+        if cOk and rOk then
+            ok = true
+            rate = tonumber(rRate) or rate
+            br   = tonumber(rBr)   or br
+            cplx = tonumber(rCplx) or cplx
+        end
+    end
+
+    -- Apply lightweight local voice CVars (low-latency jitter buffer + clean gentle noise gate)
+    pcall(function()
+        local gi = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+        local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        if Ctx and Ctx.SafeIsValid(gi) and Ctx.SafeIsValid(ksl) and ksl.ExecuteConsoleCommand then
+            if mode == 0 then
+                ksl:ExecuteConsoleCommand(gi, "voice.JitterBufferDelay 0.05", nil)
+                ksl:ExecuteConsoleCommand(gi, "voice.MicNoiseGateThreshold 0.001", nil)
+            else
+                ksl:ExecuteConsoleCommand(gi, "voice.JitterBufferDelay 0.04", nil)
+                ksl:ExecuteConsoleCommand(gi, "voice.MicNoiseGateThreshold 0.004", nil)
+            end
+        end
+    end)
+
+    -- If toggled live while mic is already open, cycle mic off/on cleanly so capture + Opus encoder recreate at new rate!
+    if reinitMic then
+        pcall(function()
+            local gi = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+            local vlib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2VoiceChatLibrary")
+            if Ctx and Ctx.SafeIsValid(gi) and Ctx.SafeIsValid(vlib)
+                and vlib.SC2_IsVoiceMicEnabled and vlib.SC2_SetVoiceMicEnabled
+                and vlib:SC2_IsVoiceMicEnabled(gi) == true then
+                vlib:SC2_SetVoiceMicEnabled(gi, false)
+                DelayOnGameThread(120, function()
+                    pcall(function()
+                        local gi2 = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+                        local vlib2 = StaticFindObject("/Script/ShadowCorridor2.Default__SC2VoiceChatLibrary")
+                        if Ctx and Ctx.SafeIsValid(gi2) and Ctx.SafeIsValid(vlib2) and vlib2.SC2_SetVoiceMicEnabled then
+                            vlib2:SC2_SetVoiceMicEnabled(gi2, true)
+                        end
+                    end)
+                end)
+            end
+        end)
+    end
+    return ok, rate, br, cplx
 end
 
 function M.Init(ctx)

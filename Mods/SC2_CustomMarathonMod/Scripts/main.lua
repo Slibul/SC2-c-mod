@@ -10,9 +10,10 @@ local StagePresetsMulti = require("stage_presets_multi")
 local MultiExpand = require("multi_expand")
 local AdminMode = require("admin_mode")
 local StageGimmickMod = require("stage_gimmick")
+local SecurityShield = require("security_shield")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.1.0"
+local MOD_VERSION = "2.2.0"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -244,6 +245,12 @@ C.LOW_SPEC_PERF_LABELS = {
     [2] = "최대 절약 (초저사양·75% 스케일)",
 }
 
+C.VOICE_QUALITY_LABELS = {
+    [0] = "OFF (바닐라 16kHz)",
+    [1] = "HD 저렉 (48kHz·40k·DTX)",
+    [2] = "경량 HD (24kHz·32k·DTX)",
+}
+
 C.RESULT_AUTO_SKIP_VALS = { [0] = 0, [1] = 15, [2] = 30, [3] = 60 }
 C.RESULT_AUTO_SKIP_LABELS = {
     [0] = "OFF (F6 수동)",
@@ -373,7 +380,8 @@ local function DefaultConfig()
         maxLobbyPlayers = 4,   -- Exact max player limit (2..64; default 4 vanilla, editable in config.json, Custom Tab 7, and F1 panel!)
         maxLobbyPlayersIdx = 0,-- Legacy fallback (0=4, 1=8, 2=12, 3=16)
         stageGimmickMode = 0,  -- legacy summary index (detailed settings live in customStageGimmick)
-        normalStageGimmickEnabled = 0, -- 0=OFF (vanilla), 1=ON (Normal MainGame stages use independent normalStageGimmick; NEVER Score Attack/Challenge/Marathon!)
+        normalStageGimmickEnabled = 0,   -- 0=OFF (vanilla), 1=ON (Normal MainGame uses normalStageGimmick; NEVER Score Attack!)
+        marathonStageGimmickEnabled = 0, -- 0=OFF (vanilla), 1=ON (normalStageGimmick), 2=ON (customStageGimmick) in Vanilla Marathon!
         customStageGimmick = StageGimmickMod.DefaultSettings(),
         normalStageGimmick = StageGimmickMod.DefaultSettings(),
         showTooltips = 1,      -- 0=OFF, 1=ON (periodic non-intrusive tips; toggle in F1 Admin Mode or Custom Tab 7)
@@ -384,6 +392,7 @@ local function DefaultConfig()
         customPresetSource = 0,   -- 0=Auto (Multi=MapGenerate_Multi, Solo=MapGenerate), 1=Always Multi, 2=Always Solo
         guestPerfMode = 1,        -- 0=OFF, 1=Balanced (30Hz/75m cull/100KBps), 2=Max Savings (25Hz/55m cull)
         lowSpecPerfMode = 0,      -- 0=OFF, 1=Medium (cull remote light shadows + Low GI/Shadow), 2=Ultra (min quality + 75% scale)
+        voiceQualityMode = 1,     -- 0=OFF (16kHz vanilla), 1=HD Low-Lag (48kHz/40kbps/Cplx6/DTX/FEC), 2=Light HD (24kHz/32kbps/Cplx5/DTX/FEC)
         resultWaitAutoSkipSec = 30, -- 0=OFF (manual F6), 15/30/60s auto-release stuck Result/Story wait (anti-AFK/troll)
         verboseLog = 0,           -- 0=OFF (errors/warnings & manual F1 dump only), 1=ON (full debug trace)
         applyStageOverrides = 0, -- 0=OFF (disabled; vanilla DataTables untouched), 1=ON (legacy)
@@ -539,6 +548,11 @@ I18n.Init(Config)
         if cfg.normalStageGimmickEnabled ~= nil then
             Config.normalStageGimmickEnabled = (tonumber(cfg.normalStageGimmickEnabled) == 1) and 1 or 0
         end
+        if cfg.marathonStageGimmickEnabled ~= nil then
+            local mg = math.floor(tonumber(cfg.marathonStageGimmickEnabled) or 0)
+            if mg < 0 or mg > 2 then mg = 0 end
+            Config.marathonStageGimmickEnabled = mg
+        end
         Config.customStageGimmick = StageGimmickMod.NormalizeSettings(cfg.customStageGimmick, cfg.stageGimmickMode)
         Config.normalStageGimmick = StageGimmickMod.NormalizeSettings(cfg.normalStageGimmick)
         if cfg.showTooltips ~= nil then
@@ -572,6 +586,11 @@ I18n.Init(Config)
             local lp = tonumber(cfg.lowSpecPerfMode) or 0
             if lp < 0 or lp > 2 then lp = 0 end
             Config.lowSpecPerfMode = lp
+        end
+        if cfg.voiceQualityMode ~= nil then
+            local vq = tonumber(cfg.voiceQualityMode) or 1
+            if vq < 0 or vq > 2 then vq = 1 end
+            Config.voiceQualityMode = vq
         end
         if cfg.resultWaitAutoSkipSec ~= nil then
             local rs = math.floor((tonumber(cfg.resultWaitAutoSkipSec) or 30) + 0.5)
@@ -1413,35 +1432,33 @@ local function RefreshMagatamaListCoopLabels(wcg, syncFloorVal)
     end)
 end
 
-local function LoadNormalStagePresetIntoWCG(wcg, forceMultiVanilla, jumpToBaseTab)
-    if not SafeIsValid(wcg) then return end
-    SyncAllStageDataTables()
-    local lvl, diff, useSeed, seed = GetSelectedStageDiffFromWCG(wcg)
-    local key = StagePresetKey(lvl, diff)
-    local isMultiView = (Config.stageOverrideScope == 2) or (Config.stageOverrideScope == 0 and IsMultiplayer(wcg))
-    local gi = GetGameInstance()
-    if not SafeIsValid(gi) then return end
+local function ShouldUseMultiPreset(ctx)
+    local srcMode = tonumber(Config.customPresetSource) or 0
+    if srcMode == 1 then return true end
+    if srcMode == 2 then return false end
+    return IsMultiplayer(ctx or GetGameInstance())
+end
 
-    local srcLabel
-    local dataToLoad = nil
-
-    if forceMultiVanilla then
-        srcLabel = T("멀티 기준 (MapGenerate_Multi)")
-        -- Priority 1: Live DataTable_MapGenerate_Multi (always reflects latest Steam game patches!)
+-- Reads live UDataTable row first (reflects latest Steam patches), falling back to pre-extracted Lua tables.
+-- When wantMulti is true, loads DataTable_MapGenerate_Multi and fills its empty ItemPribability from Solo defaults.
+local function ReadVanillaPresetRow(key, wantMulti)
+    local data = nil
+    local usedMulti = false
+    if wantMulti then
         local dtMulti = FindMapGenerateTable(true)
         if SafeIsValid(dtMulti) then
             local rowM = nil
             pcall(function() rowM = dtMulti:FindRow(key) end)
             if rowM then
-                dataToLoad = ReadMapGenerateData(rowM)
+                data = ReadMapGenerateData(rowM)
+                usedMulti = true
             end
         end
-        -- Priority 2: Pre-extracted StagePresetsMulti fallback
-        if (not dataToLoad) and StagePresetsMulti[key] then
-            dataToLoad = DeepCopy(StagePresetsMulti[key])
+        if (not data) and StagePresetsMulti[key] then
+            data = DeepCopy(StagePresetsMulti[key])
+            usedMulti = true
         end
-        -- DataTable_MapGenerate_Multi leaves ItemPribability empty (inherits Solo default item weights)
-        if dataToLoad and (not dataToLoad.ItemPribability or not next(dataToLoad.ItemPribability)) then
+        if data and (not data.ItemPribability or not next(data.ItemPribability)) then
             local soloFill = nil
             local dtSolo = FindMapGenerateTable(false)
             if SafeIsValid(dtSolo) then
@@ -1458,13 +1475,42 @@ local function LoadNormalStagePresetIntoWCG(wcg, forceMultiVanilla, jumpToBaseTa
                 soloFill = DeepCopy(StagePresets[key].ItemPribability)
             end
             if soloFill then
-                dataToLoad.ItemPribability = soloFill
+                data.ItemPribability = soloFill
             end
         end
-        if not dataToLoad and StagePresets[key] then
-            dataToLoad = DeepCopy(StagePresets[key])
-            srcLabel = T("바닐라 솔로 (폴백)")
+    end
+    if not data then
+        local dtSolo = FindMapGenerateTable(false)
+        if SafeIsValid(dtSolo) then
+            local rowS = nil
+            pcall(function() rowS = dtSolo:FindRow(key) end)
+            if rowS then
+                data = ReadMapGenerateData(rowS)
+            end
         end
+        if (not data) and StagePresets[key] then
+            data = DeepCopy(StagePresets[key])
+        end
+    end
+    return data, usedMulti
+end
+
+local function LoadNormalStagePresetIntoWCG(wcg, forceMultiVanilla, jumpToBaseTab, isAutoLoad)
+    if not SafeIsValid(wcg) then return false end
+    SyncAllStageDataTables()
+    local lvl, diff, useSeed, seed = GetSelectedStageDiffFromWCG(wcg)
+    local key = StagePresetKey(lvl, diff)
+    local isMultiView = (Config.stageOverrideScope == 2) or (Config.stageOverrideScope == 0 and IsMultiplayer(wcg))
+    local gi = GetGameInstance()
+    if not SafeIsValid(gi) then return false end
+
+    local srcLabel
+    local dataToLoad = nil
+
+    if forceMultiVanilla then
+        local usedMulti = false
+        dataToLoad, usedMulti = ReadVanillaPresetRow(key, true)
+        srcLabel = T(usedMulti and "멀티 기준 (MapGenerate_Multi)" or "바닐라 솔로 (폴백)")
     else
         local savedOv = GetOverrideForBucket(key, isMultiView)
         if Config.applyStageOverrides == 1 and type(savedOv) == "table" then
@@ -1493,12 +1539,42 @@ local function LoadNormalStagePresetIntoWCG(wcg, forceMultiVanilla, jumpToBaseTa
                 RT.LastWcgTabIndex = 0
             end)
         end
-        Notify(T("%s [%s] %s 불러옴 (곡옥 %d / 협동 %d)", StageName(lvl), DiffName(diff), srcLabel, magCnt, coopCnt), 0)
-        Log("Loaded preset into WCG UI: %s (%s, mags=%d, coop=%d, jump=%s)", key, srcLabel, magCnt, coopCnt, tostring(jumpToBaseTab == true))
+        if isAutoLoad then
+            Notify(T("멀티 테이블 자동 적용: %s [%s] (곡옥 %d / 협동 %d)", StageName(lvl), DiffName(diff), magCnt, coopCnt), 0)
+        else
+            Notify(T("%s [%s] %s 불러옴 (곡옥 %d / 협동 %d)", StageName(lvl), DiffName(diff), srcLabel, magCnt, coopCnt), 0)
+        end
+        Log("Loaded preset into WCG UI: %s (%s, mags=%d, coop=%d, jump=%s, auto=%s)",
+            key, srcLabel, magCnt, coopCnt, tostring(jumpToBaseTab == true), tostring(isAutoLoad == true))
+        return true
     else
-        Notify(T("프리셋 불러오기 실패: ") .. key, 0)
+        if not isAutoLoad then
+            Notify(T("프리셋 불러오기 실패: ") .. key, 0)
+        end
         Log("ERROR LoadNormalStagePresetIntoWCG(%s): %s", key, tostring(errLoad))
+        return false
     end
+end
+
+local function EnsureMultiPresetForAdminCustom(gi, lvl, diff)
+    if not SafeIsValid(gi) or not gi.CurrentCustomgameSeting then return false end
+    if not ShouldUseMultiPreset(gi) then return false end
+    if RT.AutoMultiPresetMode == "multi" then return false end -- preserve Host's manual Tab 0~6 edits!
+    local key = StagePresetKey(lvl, diff)
+    local data, usedMulti = ReadVanillaPresetRow(key, true)
+    if not data then return false end
+    local ok = pcall(function()
+        local cg = gi.CurrentCustomgameSeting
+        WriteMapGenerateData(cg[P.CG_MAP], data, true)
+        cg[P.CG_LVL] = lvl
+        cg[P.CG_DIFF] = diff
+    end)
+    if ok then
+        Log("AdminCustom: Auto-applied %s preset for %s (mags=%d, coop=%d)",
+            usedMulti and "MapGenerate_Multi" or "SoloFallback",
+            key, #(data.MagatamaSetting or {}), CountCoopGimmicksInData(data))
+    end
+    return ok
 end
 
 local function LaunchNormalStageTest(wcg)
@@ -1645,19 +1721,12 @@ local function ComputeFloorSpec(run, floorIdx, gi)
         -- 0: Fixed custom rules
         mg = DeepCopy(run.baseMapData)
     elseif run.ruleMode == 1 then
-        -- 1: Stage preset per stage & difficulty (Solo uses overrides; Multiplayer uses pure vanilla Multi presets!)
+        -- 1: Stage preset per stage & difficulty (uses LIVE DataTable_MapGenerate_Multi in Multiplayer / Always Multi!)
         local key = StagePresetKey(level, diff)
-        local isMulti = IsMultiplayer(gi)
+        local wantMulti = ShouldUseMultiPreset(gi)
         local data = nil
-        if isMulti then
-            if StagePresetsMulti[key] then
-                data = DeepCopy(StagePresetsMulti[key])
-                if (not data.ItemPribability or not next(data.ItemPribability)) and StagePresets[key] and StagePresets[key].ItemPribability then
-                    data.ItemPribability = DeepCopy(StagePresets[key].ItemPribability)
-                end
-            elseif StagePresets[key] then
-                data = DeepCopy(StagePresets[key])
-            end
+        if wantMulti then
+            data = ReadVanillaPresetRow(key, true)
         else
             data = GetEffectiveStagePresetData(key, false)
         end
@@ -2018,6 +2087,7 @@ local function BuildOrResolveMarathonWidgets(wcg)
         refs.dialPresetSrc     = addDialTo(vb, refs.controls, "customPresetSrc",T("프리셋 불러오기 기준"), 0, 0, 2, 4.0)
         refs.dialGuestPerf     = addDialTo(vb, refs.controls, "guestPerfMode", T("게스트 렉/통신 최적화"), 0, 0, 2, 4.0)
         refs.dialLowSpecPerf   = addDialTo(vb, refs.controls, "lowSpecPerfMode",T("로컬 저사양 경량 모드"), 0, 0, 2, 4.0)
+        refs.dialVoiceQuality  = addDialTo(vb, refs.controls, "voiceQualityMode",T("마이크 음질 (저렉 HD)"), 0, 0, 2, 4.0)
         refs.dialResultAutoSkip= addDialTo(vb, refs.controls, "resultAutoSkip", T("결과창 잠수 자동 스킵"), 0, 0, 3, 4.0)
         refs.dialLateJoinWarp  = addDialTo(vb, refs.controls, "lateJoinWarp",  T("난입 합류 위치"),  0, 0, 1, 4.0)
         refs.dialLateJoinSpawn = addDialTo(vb, refs.controls, "lateJoinSpawn", T("중도 난입 모드"),  0, 0, 2, 4.0)
@@ -2117,6 +2187,8 @@ local function FormatCustomDialLabel(dialObj)
         label = C.GUEST_PERF_LABELS[val] and T(C.GUEST_PERF_LABELS[val]) or tostring(val)
     elseif key == "lowSpecPerfMode" then
         label = C.LOW_SPEC_PERF_LABELS[val] and T(C.LOW_SPEC_PERF_LABELS[val]) or tostring(val)
+    elseif key == "voiceQualityMode" then
+        label = C.VOICE_QUALITY_LABELS[val] and T(C.VOICE_QUALITY_LABELS[val]) or tostring(val)
     elseif key == "resultAutoSkip" then
         label = C.RESULT_AUTO_SKIP_LABELS[val] and T(C.RESULT_AUTO_SKIP_LABELS[val]) or tostring(val)
     elseif key == "lateJoinWarp" then
@@ -2542,6 +2614,7 @@ local function SetupMarathonTabWidgets(wcg)
         setupDial(refs.dialPresetSrc, Config.customPresetSource, 4, T("프리셋 불러오기 기준"))
         setupDial(refs.dialGuestPerf, Config.guestPerfMode, 4, T("게스트 렉/통신 최적화"))
         setupDial(refs.dialLowSpecPerf, Config.lowSpecPerfMode, 4, T("로컬 저사양 경량 모드"))
+        setupDial(refs.dialVoiceQuality, Config.voiceQualityMode, 4, T("마이크 음질 (저렉 HD)"))
         setupDial(refs.dialResultAutoSkip, ResultAutoSkipSecToIdx(Config.resultWaitAutoSkipSec), 4, T("결과창 잠수 자동 스킵"))
         setupDial(refs.dialLateJoinWarp, Config.lateJoinWarpMode, 4, T("난입 합류 위치"))
         setupDial(refs.dialLateJoinSpawn, Config.lateJoinSpawnMode, 4, T("중도 난입 모드"))
@@ -3119,6 +3192,15 @@ local function SyncDialToConfig(dialObj)
         Config.autoTranslateChat = val; changed = true
     elseif key == "customPresetSrc" then
         Config.customPresetSource = val; changed = true
+        RT.AutoMultiPresetMode = nil
+        if RT.ActiveWCG and SafeIsValid(RT.ActiveWCG.wcg) then
+            local wantM = ShouldUseMultiPreset(GetGameInstance())
+            if wantM then
+                if LoadNormalStagePresetIntoWCG(RT.ActiveWCG.wcg, true, false, false) then
+                    RT.AutoMultiPresetMode = "multi"
+                end
+            end
+        end
     elseif key == "guestPerfMode" then
         Config.guestPerfMode = val; changed = true
         if MultiExpand then
@@ -3132,6 +3214,12 @@ local function SyncDialToConfig(dialObj)
             MultiExpand.ApplyLocalLowSpecPerfMode(true)
         end
         Notify(T("로컬 저사양 경량 모드: ") .. T(C.LOW_SPEC_PERF_LABELS[val] or tostring(val)), 0)
+    elseif key == "voiceQualityMode" then
+        Config.voiceQualityMode = val; changed = true
+        if MultiExpand and MultiExpand.ApplyVoiceQualityMode then
+            MultiExpand.ApplyVoiceQualityMode(true)
+        end
+        Notify(T("마이크 음질: ") .. T(C.VOICE_QUALITY_LABELS[val] or tostring(val)), 0)
     elseif key == "resultAutoSkip" then
         local sec = C.RESULT_AUTO_SKIP_VALS[val]
         if sec == nil then sec = 30 end
@@ -3790,6 +3878,8 @@ local function UnlockMultiplayerLevelSelect(wls)
 end
 
 local function TryRegisterAllHooks()
+    -- SecurityShield MUST register first so pre+post RPC firewall hooks attach ahead of all other hooks!
+    SecurityShield.RegisterHooks()
     MultiExpand.RegisterHooks()
     AdminMode.RegisterHooks()
     StageGimmickMod.RegisterHooks()
@@ -4020,6 +4110,16 @@ local function TryRegisterAllHooks()
             RT.LastWcgTabIndex = 0
             SetupMarathonTabWidgets(wcg)
             StageGimmickMod.UnlockCustomEnemyCaps(wcg, 60)
+            local gi = GetGameInstance()
+            local wantMulti = ShouldUseMultiPreset(gi)
+            if wantMulti and RT.AutoMultiPresetMode ~= "multi" then
+                if LoadNormalStagePresetIntoWCG(wcg, true, false, true) then
+                    RT.AutoMultiPresetMode = "multi"
+                end
+                StageGimmickMod.UnlockCustomEnemyCaps(wcg, 60)
+            elseif not wantMulti then
+                RT.AutoMultiPresetMode = "solo"
+            end
         end
     end)
 
@@ -4252,12 +4352,13 @@ local function TryRegisterAllHooks()
         local gi = GetGameInstance()
         if not SafeIsValid(wcg) or not SafeIsValid(gi) then return end
         StageGimmickMod.UnlockCustomEnemyCaps(wcg, 60)
-        local srcMode = tonumber(Config.customPresetSource) or 0
-        local wantMulti = (srcMode == 1) or (srcMode == 0 and IsMultiplayer(gi))
+        local wantMulti = ShouldUseMultiPreset(gi)
         if not wantMulti then return end
         applyingMultiPreset = true
         pcall(function()
-            LoadNormalStagePresetIntoWCG(wcg, true, false)
+            if LoadNormalStagePresetIntoWCG(wcg, true, false, false) then
+                RT.AutoMultiPresetMode = "multi"
+            end
         end)
         applyingMultiPreset = false
         StageGimmickMod.UnlockCustomEnemyCaps(wcg, 60)
@@ -4401,6 +4502,9 @@ local function TryRegisterAllHooks()
         local isMarason = IsMarasonContinuP and (IsMarasonContinuP:get() == true)
         local loadBlack = LoadBlackP and (LoadBlackP:get() == true)
         local isDeadRestart = DeadRestartP:get() == true
+        if lvl == LEVEL_TITLE then
+            RT.AutoMultiPresetMode = nil
+        end
         MultiExpand.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loadBlack, isDeadRestart)
         AdminMode.OnLevelChange(gi, lvl, gm)
         StageGimmickMod.OnLevelChange(gi, lvl, gm)
@@ -4542,6 +4646,15 @@ local function TryRegisterAllHooks()
         UpdateInGameFloorBadge()
     end)
 
+    local function EnsureMultiMarathonCarryoverAlive(snap, gi)
+        if type(snap) ~= "table" or not IsMultiplayer(gi) then return end
+        if (tonumber(snap.life) or 0) <= 0 then
+            snap.life = 1
+            snap.health = math.max(tonumber(snap.health) or 0, tonumber(snap.healthMax) or 100.0)
+            Log("Custom Marathon carryover revived eliminated local player for next floor (Life=1, HP=%.0f)", snap.health)
+        end
+    end
+
     local goalIntercepted = false
     local function InterceptGoalPreDisplay(gs, gi)
         RT.ActiveRun.transitioning = true
@@ -4551,6 +4664,7 @@ local function TryRegisterAllHooks()
             gi["Set Marason Pause Data"](gi, false)
             local snap = ReadPauseData(gi.MarasonPauseData)
             snap.time = RT.ActiveRun.cumulativeTime
+            EnsureMultiMarathonCarryoverAlive(snap, gi)
             RT.ActiveRun.carryover = snap
         end)
         -- Temporarily switch CurrentGameMode to unused enum value (4 = CharangeGame)
@@ -4580,7 +4694,14 @@ local function TryRegisterAllHooks()
             if tonumber(gi.CurrentGameMode) == GAMEMODE_CUSTOM and Config.multiCarryover == 1 then
                 pcall(function()
                     gi["Set Marason Pause Data"](gi, false)
-                    Log("Multiplayer Guest snapshotted MarasonPauseData for next Custom Marathon floor")
+                    local mp = gi.MarasonPauseData
+                    if mp and (tonumber(mp[P.MP_LIFE]) or 0) <= 0 then
+                        mp[P.MP_LIFE] = 1
+                        mp[P.MP_HP] = math.max(tonumber(mp[P.MP_HP]) or 0, tonumber(mp[P.MP_HPMAX]) or 100.0)
+                        Log("Multiplayer Guest carryover revived for next Custom Marathon floor (Life=1, HP=%.0f)", tonumber(mp[P.MP_HP]) or 100)
+                    else
+                        Log("Multiplayer Guest snapshotted MarasonPauseData for next Custom Marathon floor")
+                    end
                 end)
             end
             return
@@ -4601,6 +4722,7 @@ local function TryRegisterAllHooks()
                 gi["Set Marason Pause Data"](gi, false)
                 local snap = ReadPauseData(gi.MarasonPauseData)
                 snap.time = RT.ActiveRun.cumulativeTime
+                EnsureMultiMarathonCarryoverAlive(snap, gi)
                 RT.ActiveRun.carryover = snap
             end)
             pcall(function()
@@ -4858,6 +4980,19 @@ local function OnModLanguageChanged()
     end
 end
 
+SecurityShield.Init({
+    Log = Log,
+    LogAlways = LogAlways,
+    Notify = Notify,
+    T = T,
+    SafeIsValid = SafeIsValid,
+    GetGameInstance = GetGameInstance,
+    IsMultiplayer = IsMultiplayer,
+    IsRoomHost = IsRoomHost,
+    RegisterHookOnce = RegisterHookOnce,
+    LEVEL_TITLE = LEVEL_TITLE,
+})
+
 MultiExpand.Init({
     Config = Config,
     SaveConfig = SaveConfig,
@@ -4903,6 +5038,7 @@ StageGimmickMod.Init({
     RegisterHookOnce = RegisterHookOnce,
     GAMEMODE_MAIN = GAMEMODE_MAIN,
     GAMEMODE_CUSTOM = GAMEMODE_CUSTOM,
+    GAMEMODE_MARASON = GAMEMODE_MARASON,
     IsGuestReadyForStageRpcs = MultiExpand.IsGuestReadyForStageRpcs,
 })
 
@@ -4926,6 +5062,7 @@ AdminMode.Init({
     StageName = StageName,
     RegisterHookOnce = RegisterHookOnce,
     SyncGameStateSeedForCustomLoad = SyncGameStateSeedForCustomLoad,
+    EnsureMultiPresetForAdminCustom = EnsureMultiPresetForAdminCustom,
     MultiExpand = MultiExpand,
     StageGimmick = StageGimmickMod,
     LEVEL_BASE1 = LEVEL_BASE1,

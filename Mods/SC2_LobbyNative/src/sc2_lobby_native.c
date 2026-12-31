@@ -84,6 +84,7 @@ typedef void      (*Fn_QuerySetStr)(void* querySettings, uint64_t keyFName, cons
 typedef void      (*Fn_QuerySetInt)(void* querySettings, uint64_t keyFName, const int32_t* val, uint8_t cmpOp);
 typedef uint8_t   (*Fn_FindSessions)(void* sessions, const void* searchingPlayerNetId, SharedPtr* searchSettingsRef);
 typedef int32_t   (*Fn_SettingsGetInt)(const void* sessionSettings, uint64_t keyFName, int32_t defaultVal);
+typedef int       (*Fn_OpusEncoderCtl)(void* opusEnc, int request, int value);
 
 static int                       g_ScanState = 0; /* 0=not scanned, 1=ok, -1=failed */
 static int                       g_MapSyncReady = 0;
@@ -92,6 +93,14 @@ static int                       g_AutoLeaveGuardReady = 0;
 static int                       g_CustomExportFixReady = 0;
 static int                       g_NetCompatReady = 0;
 static int                       g_AllLobbiesReady = 0;
+static int                       g_VoiceQualityReady = 0;
+static volatile int32_t          g_VoiceQualityMode = 0;
+static int                       g_OpusCtlPatched = 0;
+static uint8_t*                  g_OpusCtlBlockAddr = NULL;
+static uint8_t                   g_OpusCtlOrigBytes[74];
+static Fn_OpusEncoderCtl         g_FnOpusEncoderCtl = NULL;
+static uint8_t*                  g_VoiceRateInitPtr = NULL;
+static int32_t*                  g_VoiceRateValPtr = NULL;
 static Fn_OperatorNew            g_FnOperatorNew = NULL;
 static void*                     g_SearchRefCtrlVtbl = NULL;
 static void*                     g_SearchVtbl = NULL;
@@ -735,6 +744,68 @@ static int ScanSC2Binary(void) {
         cur = hit + 1;
     }
 
+    /* 11d. Scan FVoiceEncoderOpus::Init 74-byte opus_encoder_ctl block & UVOIPStatics::GetVoiceSampleRate cache:
+     *   AOB1 (74B): 48 8b 4b 20  ba a6 0f 00 00  41 b8 01 00 00 00  e8 ?? ?? ?? ??  (OPUS_SET_VBR=1)
+     *               48 8b 4b 20  45 33 c0  ba b4 0f 00 00  e8 ?? ?? ?? ??           (OPUS_SET_VBR_CONSTRAINT=0)
+     *               48 8b 4b 20  ba aa 0f 00 00  41 b8 01 00 00 00  e8 ?? ?? ?? ??  (OPUS_SET_COMPLEXITY=1)
+     *               48 8b 4b 20  45 33 c0  ba ac 0f 00 00  e8 ?? ?? ?? ??           (OPUS_SET_INBAND_FEC=0) */
+    cur = textStart;
+    while (cur + 74 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 74));
+        if (!hit) break;
+        if (hit[1] == 0x8b && hit[2] == 0x4b && hit[3] == 0x20 &&
+            hit[4] == 0xba && hit[5] == 0xa6 && hit[6] == 0x0f && hit[7] == 0x00 && hit[8] == 0x00 &&
+            hit[9] == 0x41 && hit[10] == 0xb8 && hit[11] == 0x01 && hit[12] == 0x00 && hit[13] == 0x00 && hit[14] == 0x00 &&
+            hit[15] == 0xe8 &&
+            hit[20] == 0x48 && hit[21] == 0x8b && hit[22] == 0x4b && hit[23] == 0x20 &&
+            hit[24] == 0x45 && hit[25] == 0x33 && hit[26] == 0xc0 &&
+            hit[27] == 0xba && hit[28] == 0xb4 && hit[29] == 0x0f && hit[30] == 0x00 && hit[31] == 0x00 &&
+            hit[32] == 0xe8 &&
+            hit[37] == 0x48 && hit[38] == 0x8b && hit[39] == 0x4b && hit[40] == 0x20 &&
+            hit[41] == 0xba && hit[42] == 0xaa && hit[43] == 0x0f && hit[44] == 0x00 && hit[45] == 0x00 &&
+            hit[46] == 0x41 && hit[47] == 0xb8 && hit[48] == 0x01 && hit[49] == 0x00 && hit[50] == 0x00 && hit[51] == 0x00 &&
+            hit[52] == 0xe8 &&
+            hit[57] == 0x48 && hit[58] == 0x8b && hit[59] == 0x4b && hit[60] == 0x20 &&
+            hit[61] == 0x45 && hit[62] == 0x33 && hit[63] == 0xc0 &&
+            hit[64] == 0xba && hit[65] == 0xac && hit[66] == 0x0f && hit[67] == 0x00 && hit[68] == 0x00 &&
+            hit[69] == 0xe8) {
+            g_OpusCtlBlockAddr = (uint8_t*)hit;
+            memcpy(g_OpusCtlOrigBytes, hit, 74);
+            g_FnOpusEncoderCtl = (Fn_OpusEncoderCtl)ResolveRel32(hit + 15, 5);
+            break;
+        }
+        cur = hit + 1;
+    }
+
+    /*   AOB2 (24B): UVOIPStatics::GetVoiceSampleRate cached init flag & int32 sample rate:
+     *               48 83 ec 48  80 3d [dInit] 00  74 0b  8b 05 [dVal]  48 83 c4 48  c3 */
+    cur = textStart;
+    while (cur + 24 < textEnd) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, 0x48, (size_t)(textEnd - cur - 24));
+        if (!hit) break;
+        if (hit[1] == 0x83 && hit[2] == 0xec && hit[3] == 0x48 &&
+            hit[4] == 0x80 && hit[5] == 0x3d && hit[10] == 0x00 &&
+            hit[11] == 0x74 && hit[12] == 0x0b &&
+            hit[13] == 0x8b && hit[14] == 0x05 &&
+            hit[19] == 0x48 && hit[20] == 0x83 && hit[21] == 0xc4 && hit[22] == 0x48 && hit[23] == 0xc3) {
+            int32_t dInit = 0, dVal = 0;
+            memcpy(&dInit, hit + 6, 4);
+            memcpy(&dVal, hit + 15, 4);
+            uint8_t* pInit = (uint8_t*)(hit + 11 + (intptr_t)dInit);
+            int32_t* pVal  = (int32_t*)(hit + 19 + (intptr_t)dVal);
+            if ((uintptr_t)pVal == (uintptr_t)pInit + 4) {
+                g_VoiceRateInitPtr = pInit;
+                g_VoiceRateValPtr  = pVal;
+                break;
+            }
+        }
+        cur = hit + 1;
+    }
+
+    if (g_OpusCtlBlockAddr && g_FnOpusEncoderCtl && g_VoiceRateInitPtr && g_VoiceRateValPtr) {
+        g_VoiceQualityReady = 1;
+    }
+
     if (g_FnGetMapSeedSub && g_FnFNameWStr && g_FnFindProp && g_FnFree) {
         g_MapSyncReady = 1;
     }
@@ -882,6 +953,79 @@ static int DoSetFixCustomExport(int enable, int* outPatchedCount) {
     }
     if (outPatchedCount) *outPatchedCount = count;
     return (count == 2) ? 1 : 0;
+}
+
+static void OnOpusEncoderInit(void* opusEnc) {
+    if (!opusEnc || !g_FnOpusEncoderCtl) return;
+    int32_t mode = g_VoiceQualityMode;
+    g_FnOpusEncoderCtl(opusEnc, 4006 /* OPUS_SET_VBR */, 1);
+    g_FnOpusEncoderCtl(opusEnc, 4020 /* OPUS_SET_VBR_CONSTRAINT */, 0);
+    if (mode == 1) {
+        /* Mode 1: HD Low-Lag (Discord-grade 48kHz / 40kbps VBR / Cplx 6 / DTX / FEC / Voice) */
+        g_FnOpusEncoderCtl(opusEnc, 4010 /* OPUS_SET_COMPLEXITY */, 6);
+        g_FnOpusEncoderCtl(opusEnc, 4002 /* OPUS_SET_BITRATE */, 40000);
+        g_FnOpusEncoderCtl(opusEnc, 4012 /* OPUS_SET_INBAND_FEC */, 1);
+        g_FnOpusEncoderCtl(opusEnc, 4014 /* OPUS_SET_PACKET_LOSS_PERC */, 5);
+        g_FnOpusEncoderCtl(opusEnc, 4016 /* OPUS_SET_DTX */, 1);
+        g_FnOpusEncoderCtl(opusEnc, 4024 /* OPUS_SET_SIGNAL */, 3001 /* OPUS_SIGNAL_VOICE */);
+        g_FnOpusEncoderCtl(opusEnc, 4004 /* OPUS_SET_MAX_BANDWIDTH */, 1105 /* OPUS_BANDWIDTH_FULLBAND */);
+    } else if (mode == 2) {
+        /* Mode 2: Lightweight HD (24kHz / 32kbps VBR / Cplx 5 / DTX / FEC / Voice) */
+        g_FnOpusEncoderCtl(opusEnc, 4010 /* OPUS_SET_COMPLEXITY */, 5);
+        g_FnOpusEncoderCtl(opusEnc, 4002 /* OPUS_SET_BITRATE */, 32000);
+        g_FnOpusEncoderCtl(opusEnc, 4012 /* OPUS_SET_INBAND_FEC */, 1);
+        g_FnOpusEncoderCtl(opusEnc, 4014 /* OPUS_SET_PACKET_LOSS_PERC */, 5);
+        g_FnOpusEncoderCtl(opusEnc, 4016 /* OPUS_SET_DTX */, 1);
+        g_FnOpusEncoderCtl(opusEnc, 4024 /* OPUS_SET_SIGNAL */, 3001 /* OPUS_SIGNAL_VOICE */);
+        g_FnOpusEncoderCtl(opusEnc, 4004 /* OPUS_SET_MAX_BANDWIDTH */, 1104 /* OPUS_BANDWIDTH_SUPERWIDEBAND */);
+    } else {
+        g_FnOpusEncoderCtl(opusEnc, 4010 /* OPUS_SET_COMPLEXITY */, 1);
+        g_FnOpusEncoderCtl(opusEnc, 4012 /* OPUS_SET_INBAND_FEC */, 0);
+    }
+}
+
+static int DoSetVoiceQuality(int mode, int* outRate, int* outBitrate, int* outCplx) {
+    if (mode < 0 || mode > 2) mode = 1;
+    int rate = (mode == 1) ? 48000 : ((mode == 2) ? 24000 : 16000);
+    int br   = (mode == 1) ? 40000 : ((mode == 2) ? 32000 : 20000);
+    int cplx = (mode == 1) ? 6     : ((mode == 2) ? 5     : 1);
+    if (outRate)    *outRate = rate;
+    if (outBitrate) *outBitrate = br;
+    if (outCplx)    *outCplx = cplx;
+
+    if (!ScanSC2Binary() || !g_VoiceQualityReady) return 0;
+
+    g_VoiceQualityMode = mode;
+
+    /* 1. Update UVOIPStatics::GetVoiceSampleRate() cache (applies to Capture, Encoder, Decoder, SoundWave & Radio DSP) */
+    *g_VoiceRateValPtr  = rate;
+    *g_VoiceRateInitPtr = 1;
+
+    /* 2. Patch (or restore for mode=0) the 74-byte opus_encoder_ctl block in FVoiceEncoderOpus::Init */
+    uint8_t patch[74];
+    if (mode == 0) {
+        if (!g_OpusCtlPatched) return 1;
+        memcpy(patch, g_OpusCtlOrigBytes, 74);
+    } else {
+        memset(patch, 0x90, 74);
+        /* mov rcx, [rbx+0x20]; mov rax, imm64(&OnOpusEncoderInit); call rax */
+        patch[0] = 0x48; patch[1] = 0x8b; patch[2] = 0x4b; patch[3] = 0x20;
+        patch[4] = 0x48; patch[5] = 0xb8;
+        uintptr_t fnAddr = (uintptr_t)&OnOpusEncoderInit;
+        memcpy(patch + 6, &fnAddr, 8);
+        patch[14] = 0xff; patch[15] = 0xd0;
+    }
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(g_OpusCtlBlockAddr, 74, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return 0;
+    }
+    memcpy(g_OpusCtlBlockAddr, patch, 74);
+    DWORD dummy = 0;
+    VirtualProtect(g_OpusCtlBlockAddr, 74, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), g_OpusCtlBlockAddr, 74);
+    g_OpusCtlPatched = (mode != 0) ? 1 : 0;
+    return 1;
 }
 
 static int DoClearHadGuestJoin(uintptr_t subAddr) {
@@ -2379,7 +2523,8 @@ static size_t PopLuaStringCopy(const void* lua, int32_t idx, char* outBuf, size_
 static int Lua_GetVersion(const void* lua) {
     int64_t ver = 0;
     if (ScanSC2Binary()) {
-        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady) ver = 114;
+        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady) ver = 115;
+        else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady) ver = 114;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady) ver = 112;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady) ver = 110;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady) ver = 108;
@@ -2389,6 +2534,20 @@ static int Lua_GetVersion(const void* lua) {
     }
     pLuaSetInt(lua, ver);
     return 1;
+}
+
+static int Lua_SetVoiceQuality(const void* lua) {
+    int mode = 1;
+    if (pLuaGetStack(lua) >= 1) {
+        mode = (int)pLuaGetInt(lua, 1);
+    }
+    int rate = 16000, br = 20000, cplx = 1;
+    int ok = DoSetVoiceQuality(mode, &rate, &br, &cplx);
+    pLuaSetBool(lua, (uint8_t)(ok ? 1 : 0));
+    pLuaSetInt(lua, (int64_t)rate);
+    pLuaSetInt(lua, (int64_t)br);
+    pLuaSetInt(lua, (int64_t)cplx);
+    return 4;
 }
 
 static int Lua_StartAllLobbiesQuery(const void* lua) {
@@ -2743,6 +2902,7 @@ static void RegisterAllLuaGlobals(const void* lua, const void* main_lua) {
     const void* target = lua ? lua : main_lua;
     if (!target) return;
     RegOne(target, "SC2Native_GetVersion",              Lua_GetVersion);
+    RegOne(target, "SC2Native_SetVoiceQuality",         Lua_SetVoiceQuality);
     RegOne(target, "SC2Native_StartAllLobbiesQuery",    Lua_StartAllLobbiesQuery);
     RegOne(target, "SC2Native_PollAllLobbiesQuery",     Lua_PollAllLobbiesQuery);
     RegOne(target, "SC2Native_SetAllowVersionMismatch", Lua_SetAllowVersionMismatch);
@@ -2784,17 +2944,19 @@ __declspec(dllexport) void* start_mod(void) {
     }
     ScanSC2Binary();
     DoSetFixCustomExport(1, NULL);
+    DoSetVoiceQuality(1, NULL, NULL, NULL);
     memset(g_ModStorage, 0, sizeof(g_ModStorage));
     pModCtor(g_ModStorage);
     g_ModConstructed = 1;
     pRegOnLuaStart5(g_ModStorage, MyOnLuaStart5);
     pRegOnLuaStart6(g_ModStorage, MyOnLuaStart6);
-    OutputDebugStringA("[SC2_LobbyNative] v114 start_mod complete; CustomExportFix applied & NetCompat + AllLobbies + RoomGameStarted + multi-lang translator registered!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v115 start_mod complete; CustomExportFix + HD Low-Lag Voice(48kHz/40k/Cplx6/DTX/FEC) + NetCompat + AllLobbies registered!\n");
     return (void*)g_ModStorage;
 }
 
 __declspec(dllexport) void uninstall_mod(void* mod) {
     DoSetAllowVersionMismatch(0);
+    DoSetVoiceQuality(0, NULL, NULL, NULL);
     ReleaseAllLobbiesSearch();
     StopTranslatorWorker();
     if (mod && g_ModConstructed && pModDtor) {
@@ -2811,6 +2973,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     (void)hInst; (void)reserved;
     if (reason == DLL_PROCESS_DETACH) {
         DoSetAllowVersionMismatch(0);
+        DoSetVoiceQuality(0, NULL, NULL, NULL);
     }
     return TRUE;
 }

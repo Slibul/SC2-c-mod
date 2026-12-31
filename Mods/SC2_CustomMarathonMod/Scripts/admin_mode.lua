@@ -263,6 +263,11 @@ local function LoadSelectedAdminMap(gi)
         pcall(Ctx.MultiExpand.DismissAllResultWidgetsAndStoryWaits, Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost())
     end
 
+    -- Auto-apply live DataTable_MapGenerate_Multi when launching CustomGame in Multiplayer (vanilla guest safe!)
+    if targetGm == Ctx.GAMEMODE_CUSTOM and type(Ctx.EnsureMultiPresetForAdminCustom) == "function" then
+        pcall(Ctx.EnsureMultiPresetForAdminCustom, gi, entry.lvl, diff)
+    end
+
     -- Capture zero-omission CustomGameSetting when loading CustomGame via F1 Admin Panel!
     if targetGm == Ctx.GAMEMODE_CUSTOM and Ctx.MultiExpand and Ctx.MultiExpand.CapturePendingCustomGame then
         pcall(Ctx.MultiExpand.CapturePendingCustomGame, gi.CurrentCustomgameSeting, entry.lvl, diff)

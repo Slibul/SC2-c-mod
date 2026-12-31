@@ -53,13 +53,14 @@ local RANGE_SCALES = {
     [11] = 3.00,
 }
 
--- Ordered list of the 9 per-stage gimmicks for UI dials, summary, and level mapping
+-- Ordered list of the 10 per-stage gimmicks for UI dials, summary, and level mapping
 -- maxVal = 2 supports 0=OFF, 1=기본(해당 스테이지만), 2=추가(모든 스테이지 발동/구역 배치)
 local GIMMICK_DEFS = {
     { key = "enBell",        dialKey = "sgBell",        lvl = 4,  maxVal = 2, stage = "1장 이계의 학사",   label = "1장 학사: 학교 종소리",        short = "종소리",   param = "범위 배율 · 곡옥 추가" },
     { key = "enRain",        dialKey = "sgRain",        lvl = 5,  maxVal = 2, stage = "2장 장마의 복도",   label = "2장 장마: 저주 비·우천수",     short = "저주비",   param = "범위 배율 · 곡옥 추가" },
     { key = "enShadow",      dialKey = "sgShadow",      lvl = 6,  maxVal = 2, stage = "3장 수국의 골목",   label = "3장 수국: 그림자 주기 난입",   short = "그림자",   param = "시간 주기+경고음 · 파도당 수량(1~25)" },
     { key = "enGhost",       dialKey = "sgGhost",       lvl = 7,  maxVal = 2, stage = "4장 영혼이 머무는 곳", label = "4장 영혼: 유령 비명",        short = "유령",     param = "범위 · 동시 생성 · 곡옥 추가" },
+    { key = "enDarkSan",     dialKey = "sgDarkSan",     lvl = 7,  maxVal = 2, stage = "4장 영혼이 머무는 곳", label = "4장 영혼: 어둠 착란·데미지", short = "어둠착란", param = "소등 시 착란·지속 데미지 (난이도 연동)" },
     { key = "enGardian",     dialKey = "sgGardian",     lvl = 8,  maxVal = 2, stage = "5장 제사장",        label = "5장 제사장: 기계인형",         short = "기계인형", param = "수량(60) · 상한(60) · 곡옥 추가" },
     { key = "enGlass",       dialKey = "sgGlass",       lvl = 10, maxVal = 2, stage = "7장 유리의 누각",   label = "7장 유리: 유리 지대",          short = "유리지대", param = "범위(판정+이펙트) · 동시 · 곡옥 추가" },
     { key = "enMashroom",    dialKey = "sgMashroom",    lvl = 11, maxVal = 2, stage = "8장 숲의 마을",     label = "8장 숲: 포자 버섯 지대",       short = "포자버섯", param = "범위(판정+포자) · 동시 · 곡옥 추가" },
@@ -117,6 +118,7 @@ local NS_VINE_BURST_PATH  = "/Game/Effects/NS_HiganbanaBurst.NS_HiganbanaBurst"
 local SFX_SC1_VINE_PATH   = "/Game/Sounds/SE/Other/SC1_VineEffect.SC1_VineEffect"
 local SFX_L3_SIREN_PATH   = "/Game/Sounds/SE/Other/Siren.Siren"
 local SFX_L3_END_PATH     = "/Game/Sounds/SE/Other/Electoro_Down.Electoro_Down"
+local SFX_L4_GHOST_CUE    = "/Game/Sounds/SE/Other/Level4_Ghost_Cue.Level4_Ghost_Cue"
 local SFX_L5_GARDIAN_PATH = "/Game/Sounds/SE/Enemy/Level5_Gardian/Gardian_Switch.Gardian_Switch"
 local SFX_L7_GLASS_PATH   = "/Game/Sounds/SE/Other/Level7_GlasFealdBurst.Level7_GlasFealdBurst"
 local SFX_L8_MASH_PATH    = "/Game/Sounds/SE/Interact/Light/Light_Mashoroom_Meta.Light_Mashoroom_Meta"
@@ -128,6 +130,9 @@ local SM_MASHROOM_PATH    = "/Game/Mesh/Props/Mashroom_Expload.Mashroom_Expload"
 local MAT_MASHROOM_PATH   = "/Game/Materials/M_SP_SnailMashroom.M_SP_SnailMashroom"
 local MAT_WALL_MASH_PATH  = "/Game/Materials/M_Level7_WallMashroom.M_Level7_WallMashroom"
 local EXPLOAD_MASH_PATH   = "/Game/BluePrints/MapSpawnSet/Traps/BP_ExploadMashroom.BP_ExploadMashroom_C"
+local PP_DIST_FOG_PATH    = "/Game/Materials/PostProcess/PostprocessMaterial_DistanceFog.PostprocessMaterial_DistanceFog"
+local PP_SHINSI_MIST_PATH = "/Game/Materials/PostProcess/PostprocessMaterial_ShadowOfShinsiMist.PostprocessMaterial_ShadowOfShinsiMist"
+local SFX_FOG_WIND_PATH   = "/Game/Sounds/Enviroment/Wind_Cave_Meta.Wind_Cave_Meta"
 
 local State = {
     inHook = false,
@@ -162,6 +167,8 @@ local State = {
     allDecorActors = {},    -- EVERY replicated StaticMeshActor spawned by SpawnReplicatedDecorMesh (zero orphan leaks!)
     spawnedFieldRecords = {}, -- { { cls, loc, kind } } for guaranteed Guest Despawn even after sublevel unload
     exploadMashPlacedEpoch = -1,
+    exploadMashSpawnDoneEpoch = -1,
+    destroyedAddrs = {},      -- [addr] = os.clock() (tracks K2_DestroyActor calls before UE5 GC collects them)
     capturedTransitions = {}, -- [idx] = { X, Y, Z, yaw, src } snapshotted right before BP_MapGenerateManager:CleanupVals clears MapArearState!
     capturedTransitionsEpoch = -1,
     capturedAreaSpec = nil,   -- { tiles, size, origin }
@@ -175,7 +182,29 @@ local State = {
     nonCdoAddrs = {},           -- [addr] = true (eliminates repeated GetFullName C++ FString allocations!)
     cdoAddrs = {},              -- [addr] = true
     stageStartClock = 0,
-    guestRpcQueues = {},        -- [pcAddr] = { pc, items = { { fn, epoch, cost } }, head = 1 } (paced anti-overflow Guest queue!)
+    stageStartedEpoch = -1,
+    guestRpcQueues = {},        -- [pcAddr] = { pc, hi = {}, hiHead = 1, lo = {}, loHead = 1 } (2-lane priority anti-overflow Guest queue!)
+    guestPrewarmed = {},        -- [pcAddr] = levelEpoch (cross-stage class/MPC/sound FNetGUIDCache pre-warmed)
+    guestPrewarmReadyAt = {},   -- [pcAddr] = os.clock() ready timestamp after pre-warm
+    guestInitialSynced = {},    -- [pcAddr] = levelEpoch (initial party Guests caught up after loading gate opens)
+    guestSeenFields = {},       -- [pcAddr] = { [kind:x,y,z] = true } (prevents duplicate field/bell/ghost spawns per Guest)
+    guestVineSpawnedLocs = {},  -- [pcAddr] = { { X, Y, Z }, ... } (every non-replicated BP_Higurashi_Vine_C spawned on Guest)
+    guestVineFlowers = {},      -- { StaticMeshActor, ... } replicated Higanbana flowers for late-joiner visibility sync
+    glassGuestEnforced = {},    -- [pcAddr.."_"..fieldAddr] = { stage, at } (2-stage Guest collision-pulse BeginOverlap trigger)
+    glassFieldBornAt = {},      -- [fieldAddr] = os.clock() spawn time (so Stage 2 Guest pulse fires AFTER 3s Radius timeline!)
+    hostGlassRetryAt = 0,       -- throttles Host Glass overlap re-enforcement retries
+    rainBoxCache = {},          -- [addr] = { ra, ac, cx, cy, cz, ex, ey, ez, ext } cached static RainCurseArea boxes (ZERO 752-actor C++ loop per tick!)
+    darkSanStartLoc = nil,      -- cached Player Start Actor location (true Start Room BaseArea immunity for remote Guests!)
+    darkSanStartEpoch = -1,
+    fogNormal = nil,            -- { ppv, matObj, isWide, weight, stack, zones={}, hostW, guestW={}, syncedPCs={} }
+    fogShinsi = nil,            -- { ppv, matObj, isWide, weight, stack, zones={}, hostW, guestW={}, syncedPCs={} }
+    heightFog = nil,            -- { actor, comp, spawned, orig={...}, density, hostD, guestD={}, syncedPCs={} }
+    ppDistFogObj = nil,
+    ppShinsiMistObj = nil,
+    sfxFogWindObj = nil,
+    mapSanForced = {},          -- [psAddr] = { pc, ps, isLocal, active } unified MapSANEffect state across Ghosts & Bells
+    guestRainForced = {},       -- [psAddr] = { pc, ps, rain, mag } remote Guest InKegare_Rain / RinuMagatama enforcement
+    darkSanL4SuppressedPCs = {}, -- [pcAddr] = levelEpoch (Level 4 enDarkSan==0 Guest suppression tracking)
     removedVanillaExpload = {}, -- { { cls, loc } } Level 8 vanilla hubs removed when enExploadMash==0
     decorHostActor = nil,   -- visible non-replicated StaticMeshActor (bHidden=false!) owning all decor HISMs
     glassCrystalMap = {},   -- [fieldAddr] = { crystalActor, ... } (Vanilla-Guest replicated subset)
@@ -229,6 +258,7 @@ local State = {
     sfxVineObj = nil,
     sfxSirenObj = nil,
     sfxElecDownObj = nil,
+    sfxL4GhostCueObj = nil,
     sfxGardianObj = nil,
     sfxGlassObj = nil,
     sfxMashObj = nil,
@@ -249,6 +279,16 @@ local State = {
     l3WaveShadows = {},
     l3MapGimicCur = 0.0,
     l3MapGimicTarget = 0.0,
+    darkSanSoundComp = nil,
+    darkSanByPs = {},
+    darkSanHidingPs = {},
+    darkSanHotaruyaLocs = nil,
+    darkSanHotaruyaEpoch = -1,
+    darkSanHotaruyaRetryAt = 0,
+    darkSanL4Actor = nil,
+    darkSanL4Epoch = -1,
+    darkSanL4HostStopped = false,
+    darkSanDiagLogged = false,
 }
 
 local function LogAlwaysSafe(fmt, ...)
@@ -268,6 +308,7 @@ function M.DefaultSettings()
         enRain           = 1,
         enShadow         = 1,
         enGhost          = 1,
+        enDarkSan        = 1, -- 0=OFF, 1=기본(4장 영혼이 머무는 곳만), 2=추가(전 스테이지 소등 시 착란·데미지)
         enGardian        = 1,
         enGlass          = 1,
         enMashroom       = 1,
@@ -284,6 +325,8 @@ function M.DefaultSettings()
         globalGlass      = 0, -- 0=OFF (범위 배율), 1=발동 시 맵 전역, 2=시작부터 맵 전역 (상시)
         globalMashroom   = 0, -- 0=OFF (범위 배율), 1=발동 시 맵 전역, 2=시작부터 맵 전역 (상시)
         globalVine       = 0, -- 0=OFF (곡옥 발동 시), 1=시작부터 맵 전역 (상시)
+        enCustomFog      = 0, -- 자작 기믹: 0=OFF, 1=곡옥 지대(지역), 2=곡옥 발동(맵 전역), 3=시작부터 맵 전역(상시)
+        enShinsiFog      = 0, -- 자작 기믹(신자의 안개): 0=OFF, 1=곡옥 지대(지역), 2=곡옥 발동(맵 전역), 3=시작부터 맵 전역(상시)
     }
     for _, vdef in ipairs(VINE_AI_DEFS) do
         d[vdef.key] = vdef.default
@@ -324,6 +367,8 @@ function M.NormalizeSettings(tbl, legacyMode)
         out.globalGlass      = ClampInt(tbl.globalGlass, 0, 2, 0)
         out.globalMashroom   = ClampInt(tbl.globalMashroom, 0, 2, 0)
         out.globalVine       = ClampInt(tbl.globalVine, 0, 1, 0)
+        out.enCustomFog      = ClampInt(tbl.enCustomFog, 0, 3, 0)
+        out.enShinsiFog      = ClampInt(tbl.enShinsiFog, 0, 3, 0)
         for _, vdef in ipairs(VINE_AI_DEFS) do
             out[vdef.key] = ClampInt(tbl[vdef.key], 0, 1, vdef.default)
         end
@@ -345,8 +390,12 @@ local function ResolveIsNormalTarget(target)
     if Ctx and Ctx.SafeIsValid(gi) and Ctx.GAMEMODE_MAIN ~= nil then
         local gm = tonumber(gi.CurrentGameMode)
         local lvl = tonumber(gi.CurrentLevel) or 0
-        if gm == Ctx.GAMEMODE_MAIN and lvl >= 4 then
-            return true
+        if lvl >= 4 then
+            if gm == Ctx.GAMEMODE_MAIN then
+                return true
+            elseif Ctx.GAMEMODE_MARASON ~= nil and gm == Ctx.GAMEMODE_MARASON then
+                return (tonumber(Ctx.Config and Ctx.Config.marathonStageGimmickEnabled) or 0) == 1
+            end
         end
     end
     return false
@@ -453,6 +502,8 @@ function M.IsModified(target)
         or (s.fieldSpawnCount > 1)
         or (s.exploadMashCount ~= 0)
         or (CountMapWideEnabled(target) > 0)
+        or (ClampInt(s.enCustomFog, 0, 3, 0) > 0)
+        or (ClampInt(s.enShinsiFog, 0, 3, 0) > 0)
         or vineAiDiff
 end
 
@@ -492,6 +543,14 @@ function M.GetShortSummary(target)
     end
     if s.exploadMashCount > 0 then
         parts[#parts + 1] = T("폭발버섯%d", s.exploadMashCount)
+    end
+    local cf = ClampInt(s.enCustomFog, 0, 3, 0)
+    if cf > 0 then
+        parts[#parts + 1] = (cf == 1) and T("일반안개(지대)") or ((cf == 3) and T("일반안개(상시)") or T("일반안개(전역)"))
+    end
+    local sf = ClampInt(s.enShinsiFog, 0, 3, 0)
+    if sf > 0 then
+        parts[#parts + 1] = (sf == 1) and T("신자안개(지대)") or ((sf == 3) and T("신자안개(상시)") or T("신자안개(전역)"))
     end
     return table.concat(parts, " · ")
 end
@@ -561,6 +620,10 @@ function M.SetAllGimmicksMode(val, target)
             s[def.key] = 1
         end
     end
+    if val == 0 then
+        s.enCustomFog = 0
+        s.enShinsiFog = 0
+    end
     if Ctx and type(Ctx.SaveConfig) == "function" then pcall(Ctx.SaveConfig) end
     return s
 end
@@ -576,6 +639,7 @@ function M.ResetToDefaults(target)
         if isNormal then
             Ctx.Config.normalStageGimmick = def
             Ctx.Config.normalStageGimmickEnabled = 0
+            Ctx.Config.marathonStageGimmickEnabled = 0
         else
             Ctx.Config.customStageGimmick = def
             Ctx.Config.stageGimmickMode = 0
@@ -602,19 +666,25 @@ end
 
 function M.CanRun(gi)
     if not Ctx or not Ctx.SafeIsValid(gi) then return false end
-    -- Allow Custom Game (using customStageGimmick) OR Normal MainGame when normalStageGimmickEnabled == 1 (using normalStageGimmick).
-    -- Strictly NEVER runs in Magatama Challenge (1), Vanilla Marathon (3), Challenge (4), Score Attack, or Boss stages!
+    -- Allow Custom Game (customStageGimmick), Normal MainGame (normalStageGimmick when normalStageGimmickEnabled == 1),
+    -- OR Vanilla Marathon (GAMEMODE_MARASON == 3 when marathonStageGimmickEnabled == 1[normal] or 2[custom]).
+    -- Strictly NEVER runs in Magatama Challenge (1), Challenge (4), Score Attack, or Boss stages!
     local curGm = tonumber(gi.CurrentGameMode) or 0
     local isCustom = (curGm == Ctx.GAMEMODE_CUSTOM)
     local isNormalEnabled = (Ctx.GAMEMODE_MAIN ~= nil)
         and (curGm == Ctx.GAMEMODE_MAIN)
         and (tonumber(Ctx.Config and Ctx.Config.normalStageGimmickEnabled) == 1)
-    if (not isCustom) and (not isNormalEnabled) then return false end
+    local marMode = tonumber(Ctx.Config and Ctx.Config.marathonStageGimmickEnabled) or 0
+    local isMarathonEnabled = (Ctx.GAMEMODE_MARASON ~= nil)
+        and (curGm == Ctx.GAMEMODE_MARASON)
+        and (marMode == 1 or marMode == 2)
+    if (not isCustom) and (not isNormalEnabled) and (not isMarathonEnabled) then return false end
     local curLvl = tonumber(gi.CurrentLevel) or 0
     if curLvl < 4 or curLvl == 9 or curLvl == 13 or curLvl == 14 or curLvl == 17 then
         return false
     end
-    if not M.IsModified(isNormalEnabled) then return false end
+    local useNormalSet = isNormalEnabled or (isMarathonEnabled and marMode == 1)
+    if not M.IsModified(useNormalSet) then return false end
     if IsScoreAttackActive(gi) then return false end
     if Ctx.IsMultiplayer(gi) and (not Ctx.IsRoomHost()) then return false end
     return true
@@ -647,6 +717,15 @@ local function CountTArraySafe(arr)
     local c = 0
     pcall(function() arr:ForEach(function() c = c + 1 end) end)
     return c
+end
+
+-- Native UE4SS TArray clear (KismetArrayLibrary:Array_Clear is a CustomThunk wildcard that silently fails from Lua!)
+local function ClearTArraySafe(arr)
+    if not arr then return false end
+    local ok = pcall(function()
+        if arr.Empty then arr:Empty() end
+    end)
+    return ok
 end
 
 local function GetActorLocSafe(actor)
@@ -782,21 +861,36 @@ end
 -- =============================================================================
 local function IsUObjectLive(obj)
     if not Ctx or not Ctx.SafeIsValid(obj) then return false end
-    local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
-    if Ctx.SafeIsValid(ksl) then
-        local okK, v = pcall(function() return ksl:IsValid(obj) end)
-        if okK and not v then return false end
-    end
+    local okB, bd = pcall(function()
+        if obj.IsBeingDestroyed then return obj:IsBeingDestroyed() end
+        return false
+    end)
+    if okB and bd == true then return false end
     return true
 end
 
 local function IsActorAlive(a)
-    if not IsUObjectLive(a) then return false end
-    local okD, beingDest = pcall(function()
+    if not Ctx or not Ctx.SafeIsValid(a) then return false end
+    local okAddr, addr = pcall(function() return a:GetAddress() end)
+    if okAddr and addr and State.destroyedAddrs[addr] then return false end
+    -- Read raw UProperty bitfield FIRST (UE5 ProcessEvent skips Garbage actors and returns false from IsActorBeingDestroyed!)
+    local okProp, propDest = pcall(function() return a.bActorIsBeingDestroyed == true end)
+    if okProp and propDest == true then return false end
+    local okFn, fnDest = pcall(function()
         if a.IsActorBeingDestroyed then return a:IsActorBeingDestroyed() end
-        return a.bActorIsBeingDestroyed == true
+        return false
     end)
-    if okD and beingDest == true then return false end
+    if okFn and fnDest == true then return false end
+    return true
+end
+
+local function DestroyActorSafe(a)
+    if not Ctx or not Ctx.SafeIsValid(a) then return false end
+    local okAddr, addr = pcall(function() return a:GetAddress() end)
+    if okAddr and addr then
+        State.destroyedAddrs[addr] = os.clock()
+    end
+    pcall(function() a:K2_DestroyActor() end)
     return true
 end
 
@@ -828,75 +922,202 @@ local function ForEachRemoteGuestPC(fn, includeLoading)
     end
 end
 
--- Paced per-Guest reliable RPC queue: guarantees <= 8 reliable RPCs per 120ms per Guest (~66/s),
--- completely eliminating UE5 UNetConnection::OutReliable 256-slot buffer overflows & late-join crashes!
-local function EnqueueGuestRpc(pc, fn, optEpoch, optCost)
+-- 2-Lane Priority Paced per-Guest reliable RPC queue:
+--   hi lane = gameplay effects, sounds, MPC scalars, cleanup (ALWAYS drained first!)
+--   lo lane = decorative vine/pumpkin/crystal/Niagara streams (drained only when hi is empty)
+--   optEpoch == -1 marks epoch-immune cleanup RPCs so stage/Base transitions never drop pending Guest teardown!
+-- Guarantees <= 10 reliable RPC cost per 100ms per Guest, preventing UNetConnection::OutReliable 256-slot overflows!
+local function EnqueueGuestRpc(pc, fn, optEpoch, optCost, optLowPriority)
     if not IsActorAlive(pc) or type(fn) ~= "function" then return false end
     local addr = pc:GetAddress()
     local q = State.guestRpcQueues[addr]
     if not q then
-        q = { pc = pc, items = {}, head = 1 }
+        q = { pc = pc, hi = {}, hiHead = 1, lo = {}, loHead = 1 }
         State.guestRpcQueues[addr] = q
     else
         q.pc = pc
     end
-    local pending = #q.items - q.head + 1
-    if pending >= 420 then return false end
-    q.items[#q.items + 1] = {
-        fn = fn,
-        epoch = optEpoch or State.levelEpoch,
-        cost = math.max(1, tonumber(optCost) or 1),
-    }
+    local ep = (optEpoch ~= nil) and optEpoch or State.levelEpoch
+    local cost = math.max(1, tonumber(optCost) or 1)
+    if optLowPriority == true then
+        local pendingLo = #q.lo - q.loHead + 1
+        if pendingLo >= 500 then return false end
+        q.lo[#q.lo + 1] = { fn = fn, epoch = ep, cost = cost }
+    else
+        local pendingHi = #q.hi - q.hiHead + 1
+        if pendingHi >= 450 then return false end
+        q.hi[#q.hi + 1] = { fn = fn, epoch = ep, cost = cost }
+    end
     return true
 end
 
 local function FlushGuestRpcQueues()
     if next(State.guestRpcQueues) == nil then return end
     local curEpoch = State.levelEpoch
-    local MAX_COST_PER_TICK = 8
+    local MAX_COST_PER_TICK = 10
     for addr, q in pairs(State.guestRpcQueues) do
         if not IsActorAlive(q.pc) then
             State.guestRpcQueues[addr] = nil
         else
             local spent = 0
-            local items = q.items
-            local total = #items
-            while q.head <= total do
-                local item = items[q.head]
-                if item.epoch ~= curEpoch then
-                    q.head = q.head + 1
-                else
-                    if spent > 0 and (spent + item.cost) > MAX_COST_PER_TICK then
-                        break
-                    end
-                    q.head = q.head + 1
-                    spent = spent + item.cost
-                    pcall(item.fn, q.pc)
-                    if spent >= MAX_COST_PER_TICK then
-                        break
+            local function drainLane(items, head)
+                local total = #items
+                while head <= total do
+                    local item = items[head]
+                    if item.epoch ~= -1 and item.epoch ~= curEpoch then
+                        head = head + 1
+                    else
+                        if spent > 0 and (spent + item.cost) > MAX_COST_PER_TICK then
+                            break
+                        end
+                        head = head + 1
+                        spent = spent + item.cost
+                        pcall(item.fn, q.pc)
+                        if spent >= MAX_COST_PER_TICK then
+                            break
+                        end
                     end
                 end
+                if head > total then
+                    return {}, 1
+                elseif head > 64 then
+                    local compact = {}
+                    for i = head, total do compact[#compact + 1] = items[i] end
+                    return compact, 1
+                end
+                return items, head
             end
-            if q.head > total then
+
+            q.hi, q.hiHead = drainLane(q.hi, q.hiHead)
+            if q.hiHead > #q.hi and spent < MAX_COST_PER_TICK then
+                q.lo, q.loHead = drainLane(q.lo, q.loHead)
+            end
+            if q.hiHead > #q.hi and q.loHead > #q.lo then
                 State.guestRpcQueues[addr] = nil
-            elseif q.head > 64 then
-                local compact = {}
-                for i = q.head, total do compact[#compact + 1] = items[i] end
-                q.items = compact
-                q.head = 1
             end
         end
     end
 end
 
-local function BroadcastGameStateCall(gs, fnName, objArgs, textArgs)
-    if not Ctx.SafeIsValid(gs) then return end
-    ForEachRemoteGuestPC(function(pc)
-        pc:ClientSC2Call(gs, FName(fnName), objArgs or {}, textArgs or {})
-    end)
+local GuestSync = {}
+
+function GuestSync.PurgeNonCleanupQueues()
+    for addr, q in pairs(State.guestRpcQueues) do
+        if not IsActorAlive(q.pc) then
+            State.guestRpcQueues[addr] = nil
+        else
+            local keptHi = {}
+            for i = q.hiHead, #q.hi do
+                local item = q.hi[i]
+                if item and item.epoch == -1 then
+                    keptHi[#keptHi + 1] = item
+                end
+            end
+            local keptLo = {}
+            for i = q.loHead, #q.lo do
+                local item = q.lo[i]
+                if item and item.epoch == -1 then
+                    keptLo[#keptLo + 1] = item
+                end
+            end
+            if #keptHi > 0 or #keptLo > 0 then
+                q.hi = keptHi
+                q.hiHead = 1
+                q.lo = keptLo
+                q.loHead = 1
+            else
+                State.guestRpcQueues[addr] = nil
+            end
+        end
+    end
 end
 
-local function BroadcastActorEvent(actor, fnName, objArgs, textArgs)
+function GuestSync.IsPcReady(pc)
+    if not IsActorAlive(pc) then return false end
+    local isLoc = false
+    pcall(function() isLoc = (pc:IsLocalController() == true) end)
+    if isLoc then return false end
+    if Ctx and Ctx.IsGuestReadyForStageRpcs then
+        local okR, resR = pcall(Ctx.IsGuestReadyForStageRpcs, pc)
+        if okR and resR ~= true then return false end
+    end
+    return true
+end
+
+function GuestSync.FieldKey(kind, loc)
+    if not loc then return nil end
+    local rx = math.floor((loc.X or 0.0) / 10.0 + 0.5) * 10
+    local ry = math.floor((loc.Y or 0.0) / 10.0 + 0.5) * 10
+    local rz = math.floor((loc.Z or 0.0) / 10.0 + 0.5) * 10
+    return string.format("%s:%d,%d,%d", tostring(kind), rx, ry, rz)
+end
+
+function GuestSync.MarkFieldSeen(pc, kind, loc)
+    if not IsActorAlive(pc) then return end
+    local key = GuestSync.FieldKey(kind, loc)
+    if not key then return end
+    local addr = pc:GetAddress()
+    local seen = State.guestSeenFields[addr]
+    if not seen then
+        seen = {}
+        State.guestSeenFields[addr] = seen
+    end
+    seen[key] = true
+end
+
+function GuestSync.HasSeenField(pc, kind, loc)
+    if not IsActorAlive(pc) then return false end
+    local key = GuestSync.FieldKey(kind, loc)
+    if not key then return false end
+    local seen = State.guestSeenFields[pc:GetAddress()]
+    return (seen ~= nil) and (seen[key] == true)
+end
+
+function GuestSync.SetGuestBool(pc, targetObj, propName, val, optEpoch)
+    if not IsActorAlive(pc) or not Ctx.SafeIsValid(targetObj) then return false end
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    if not Ctx.SafeIsValid(netLib) then return false end
+    local tRef = targetObj
+    local vStr = val and "true" or "false"
+    return EnqueueGuestRpc(pc, function(qpc)
+        if not Ctx.SafeIsValid(tRef) then return end
+        pcall(function()
+            qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { tRef }, { propName, vStr })
+        end)
+    end, (optEpoch ~= nil) and optEpoch or State.levelEpoch, 1, false)
+end
+
+function GuestSync.PulseGlassCollision(pc, cls, clsName, loc, scaleArg, optEpoch)
+    if not IsActorAlive(pc) or (not Ctx.SafeIsValid(cls)) or (not loc) then return false end
+    local cRef, cnRef = cls, clsName or FName("")
+    local lRef = { X = loc.X or 0.0, Y = loc.Y or 0.0, Z = loc.Z or 0.0 }
+    local ep = (optEpoch ~= nil) and optEpoch or State.levelEpoch
+    return EnqueueGuestRpc(pc, function(qpc)
+        if scaleArg and scaleArg ~= "" then
+            pcall(function() qpc:ClientRelayActorEvent(cRef, cnRef, lRef, FName("SetActorScale3D"), {}, { scaleArg }) end)
+        end
+        pcall(function() qpc:ClientRelayActorEvent(cRef, cnRef, lRef, FName("SetActorEnableCollision"), {}, { "false" }) end)
+        pcall(function() qpc:ClientRelayActorEvent(cRef, cnRef, lRef, FName("SetActorEnableCollision"), {}, { "true" }) end)
+        pcall(function() qpc:ClientRelayActorEvent(cRef, cnRef, lRef, FName("UpdateOverlaps"), {}, { "true" }) end)
+    end, ep, 4, false)
+end
+
+local function BroadcastGameStateCall(gs, fnName, objArgs, textArgs, optEpoch, includeLoading)
+    if not Ctx.SafeIsValid(gs) then return end
+    local gsRef = gs
+    local fnFName = FName(fnName)
+    local oArgs = objArgs or {}
+    local tArgs = textArgs or {}
+    local ep = (optEpoch ~= nil) and optEpoch or State.levelEpoch
+    ForEachRemoteGuestPC(function(pc)
+        EnqueueGuestRpc(pc, function(qpc)
+            if not Ctx.SafeIsValid(gsRef) then return end
+            pcall(function() qpc:ClientSC2Call(gsRef, fnFName, oArgs, tArgs) end)
+        end, ep, 1, false)
+    end, includeLoading)
+end
+
+local function BroadcastActorEvent(actor, fnName, objArgs, textArgs, optEpoch, includeLoading)
     if not Ctx.SafeIsValid(actor) then return end
     local loc = GetActorLocSafe(actor)
     if not loc then return end
@@ -909,12 +1130,20 @@ local function BroadcastActorEvent(actor, fnName, objArgs, textArgs)
         end
     end)
     if not Ctx.SafeIsValid(cls) then return end
+    local cRef, cnRef, lRef = cls, clsName, loc
+    local fnFName = FName(fnName)
+    local oArgs = objArgs or {}
+    local tArgs = textArgs or {}
+    local ep = (optEpoch ~= nil) and optEpoch or State.levelEpoch
     ForEachRemoteGuestPC(function(pc)
-        pc:ClientRelayActorEvent(cls, clsName, loc, FName(fnName), objArgs or {}, textArgs or {})
-    end)
+        EnqueueGuestRpc(pc, function(qpc)
+            if not Ctx.SafeIsValid(cRef) then return end
+            pcall(function() qpc:ClientRelayActorEvent(cRef, cnRef, lRef, fnFName, oArgs, tArgs) end)
+        end, ep, 1, false)
+    end, includeLoading)
 end
 
-local function BroadcastActorSpawn(cls, loc, scaleVec, setupFnName, objArgs, textArgs)
+local function BroadcastActorSpawn(cls, loc, scaleVec, setupFnName, objArgs, textArgs, optLowPriority)
     if not Ctx.SafeIsValid(cls) or not loc then return end
     local s = scaleVec or { X = 1.0, Y = 1.0, Z = 1.0 }
     local xf = {
@@ -922,9 +1151,16 @@ local function BroadcastActorSpawn(cls, loc, scaleVec, setupFnName, objArgs, tex
         Translation = { X = loc.X or 0.0, Y = loc.Y or 0.0, Z = loc.Z or 0.0 },
         Scale3D = { X = s.X or 1.0, Y = s.Y or 1.0, Z = s.Z or 1.0 },
     }
+    local clsRef = cls
     local setupFn = (setupFnName and setupFnName ~= "") and FName(setupFnName) or FName("")
+    local oArgs = objArgs or {}
+    local tArgs = textArgs or {}
+    local ep = State.levelEpoch
     ForEachRemoteGuestPC(function(pc)
-        pc:ClientSC2Spawn(cls, xf, setupFn, objArgs or {}, textArgs or {})
+        EnqueueGuestRpc(pc, function(qpc)
+            if not Ctx.SafeIsValid(clsRef) then return end
+            pcall(function() qpc:ClientSC2Spawn(clsRef, xf, setupFn, oArgs, tArgs) end)
+        end, ep, 1, optLowPriority == true)
     end)
 end
 
@@ -1064,7 +1300,7 @@ local function EnsureKindMpc(kind)
 end
 
 -- Sends KismetMaterialLibrary:SetScalarParameterValue to vanilla guests via ClientSC2Call (verified at 0x4cd54c6 -> 0x4ce9fe0)
-local function BroadcastMpcScalarToGuests(kml, mpc, kind, paramNameStr, val, forceNow)
+local function BroadcastMpcScalarToGuests(kml, mpc, kind, paramNameStr, val, forceNow, optEpoch, includeLoading)
     if not Ctx.SafeIsValid(kml) or not Ctx.SafeIsValid(mpc) then return end
     local gs = Ctx.GetGameState()
     if not Ctx.SafeIsValid(gs) then return end
@@ -1076,9 +1312,18 @@ local function BroadcastMpcScalarToGuests(kml, mpc, kind, paramNameStr, val, for
     end
     State.mpcLastGuestSend[key] = { at = now, val = val }
     local valStr = string.format("%.2f", val)
+    local kmlRef, mpcRef = kml, mpc
+    local ep = (optEpoch ~= nil) and optEpoch or State.levelEpoch
     ForEachRemoteGuestPC(function(pc)
-        pc:ClientSC2Call(kml, FName("SetScalarParameterValue"), { gs, mpc }, { paramNameStr, valStr })
-    end)
+        EnqueueGuestRpc(pc, function(qpc)
+            local gsNow = Ctx.GetGameState()
+            if Ctx.SafeIsValid(gsNow) and Ctx.SafeIsValid(kmlRef) and Ctx.SafeIsValid(mpcRef) then
+                pcall(function()
+                    qpc:ClientSC2Call(kmlRef, FName("SetScalarParameterValue"), { gsNow, mpcRef }, { paramNameStr, valStr })
+                end)
+            end
+        end, ep, 1, false)
+    end, includeLoading)
 end
 
 local function FixVineActorBounds(actor)
@@ -1297,9 +1542,15 @@ local function ApplyRangeOrOffToActor(actor, kind, curLvl)
             pcall(function() actor:Despawn() end)
             BroadcastActorEvent(actor, "Despawn", {}, {})
             if Ctx.SafeIsValid(savedCls) and savedLoc then
+                local epOff = State.levelEpoch
                 DelayOnGameThread(250, function()
+                    if State.levelEpoch ~= epOff then return end
                     ForEachRemoteGuestPC(function(pc)
-                        pc:ClientRelayActorEvent(savedCls, FName(""), savedLoc, FName("Despawn"), {}, {})
+                        EnqueueGuestRpc(pc, function(qpc)
+                            if Ctx.SafeIsValid(savedCls) then
+                                pcall(function() qpc:ClientRelayActorEvent(savedCls, FName(""), savedLoc, FName("Despawn"), {}, {}) end)
+                            end
+                        end, epOff, 1, false)
                     end)
                 end)
             end
@@ -1313,11 +1564,17 @@ local function ApplyRangeOrOffToActor(actor, kind, curLvl)
                 State.removedVanillaExpload[#State.removedVanillaExpload + 1] = { cls = savedCls, loc = savedLoc }
             end
             BroadcastActorEvent(actor, "K2_DestroyActor", {}, {})
-            pcall(function() actor:K2_DestroyActor() end)
+            DestroyActorSafe(actor)
             if Ctx.SafeIsValid(savedCls) and savedLoc then
+                local epOff = State.levelEpoch
                 DelayOnGameThread(250, function()
+                    if State.levelEpoch ~= epOff then return end
                     ForEachRemoteGuestPC(function(pc)
-                        pc:ClientRelayActorEvent(savedCls, FName(""), savedLoc, FName("K2_DestroyActor"), {}, {})
+                        EnqueueGuestRpc(pc, function(qpc)
+                            if Ctx.SafeIsValid(savedCls) then
+                                pcall(function() qpc:ClientRelayActorEvent(savedCls, FName(""), savedLoc, FName("K2_DestroyActor"), {}, {}) end)
+                            end
+                        end, epOff, 1, false)
                     end)
                 end)
             end
@@ -1378,12 +1635,23 @@ local function ApplyRangeOrOffToActor(actor, kind, curLvl)
             if actor.UpdateOverlaps then actor:UpdateOverlaps(true) end
         end)
         local scaleArg = string.format("(X=%.3f,Y=%.3f,Z=%.3f)", colScale, colScale, colScale)
+        local gCls, gClsName, gLoc = nil, FName(""), GetActorLocSafe(actor)
+        pcall(function()
+            gCls = actor:GetClass()
+            if Ctx.SafeIsValid(gCls) and gCls.GetFName then gClsName = gCls:GetFName() end
+        end)
         BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
         local myEp = State.levelEpoch
         DelayOnGameThread(280, function()
             if State.levelEpoch == myEp and Ctx.SafeIsValid(actor) then
-                BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
-                BroadcastActorEvent(actor, "UpdateOverlaps", {}, { "true" })
+                if Ctx.SafeIsValid(gCls) and gLoc then
+                    ForEachRemoteGuestPC(function(pc)
+                        GuestSync.PulseGlassCollision(pc, gCls, gClsName, gLoc, scaleArg, myEp)
+                    end)
+                else
+                    BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
+                    BroadcastActorEvent(actor, "UpdateOverlaps", {}, { "true" })
+                end
             end
         end)
         DelayOnGameThread(3400, function()
@@ -1396,8 +1664,14 @@ local function ApplyRangeOrOffToActor(actor, kind, curLvl)
                     end
                     if actor.UpdateOverlaps then actor:UpdateOverlaps(true) end
                 end)
-                BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
-                BroadcastActorEvent(actor, "UpdateOverlaps", {}, { "true" })
+                if Ctx.SafeIsValid(gCls) and gLoc then
+                    ForEachRemoteGuestPC(function(pc)
+                        GuestSync.PulseGlassCollision(pc, gCls, gClsName, gLoc, scaleArg, myEp)
+                    end)
+                else
+                    BroadcastActorEvent(actor, "SetActorScale3D", {}, { scaleArg })
+                    BroadcastActorEvent(actor, "UpdateOverlaps", {}, { "true" })
+                end
             end
         end)
         SyncFieldMpcAndLight(actor, kind, r, isWide)
@@ -1661,6 +1935,8 @@ local function SpawnActorClassAt(worldCtx, classPath, loc, scaleVal, skipGuestBr
         return nil
     end
     if Ctx.SafeIsValid(spawned) then
+        local okSa, sAddr = pcall(function() return spawned:GetAddress() end)
+        if okSa and sAddr then State.destroyedAddrs[sAddr] = nil end
         if not skipGuestBroadcast then
             BroadcastActorSpawn(cls, loc, { X = r, Y = r, Z = r }, setupFnName, objArgs, textArgs)
         end
@@ -1829,15 +2105,23 @@ local function PrewarmGuestSoundAsset(assetPath, cacheKey, optPC)
         return false
     end
     local sent = false
+    local sfxRef = sfx
+    local ep = State.levelEpoch
     if Ctx.SafeIsValid(optPC) then
-        pcall(function()
-            optPC:ClientSC2Call(nil, FName("SC2_SetBoolVar"), { sfx }, {})
-            sent = true
-        end)
+        sent = EnqueueGuestRpc(optPC, function(qpc)
+            if Ctx.SafeIsValid(sfxRef) then
+                pcall(function() qpc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), { sfxRef }, {}) end)
+            end
+        end, ep, 1, false)
     else
         ForEachRemoteGuestPC(function(pc)
-            pc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), { sfx }, {})
-            sent = true
+            if EnqueueGuestRpc(pc, function(qpc)
+                if Ctx.SafeIsValid(sfxRef) then
+                    pcall(function() qpc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), { sfxRef }, {}) end)
+                end
+            end, ep, 1, false) then
+                sent = true
+            end
         end)
     end
     if sent and (not Ctx.SafeIsValid(optPC)) then
@@ -1846,8 +2130,78 @@ local function PrewarmGuestSoundAsset(assetPath, cacheKey, optPC)
     return sent
 end
 
+-- Batched NetGUID pre-warm of all enabled cross-stage classes, MPCs & sounds once per ready Guest per stage epoch.
+-- Prevents ClientSC2Spawn(BP_Level4_Ghost / School_MagatamaBell / BP_Higurashi_Vine / BP_ExploadMashroom) from resolving ActorClass=NULL!
+function GuestSync.Prewarm(pc, gi, myEpoch)
+    if not GuestSync.IsPcReady(pc) then return false end
+    local pcAddr = pc:GetAddress()
+    if State.guestPrewarmed[pcAddr] == myEpoch then return false end
+    State.guestPrewarmed[pcAddr] = myEpoch
+    State.guestPrewarmReadyAt[pcAddr] = os.clock() + 0.30
+
+    local s = M.GetSettings()
+    local curLvl = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
+    local objs = {}
+    local seenObj = {}
+    local function pushAsset(path, cacheKey, hint)
+        local o = LoadAssetCached(path, cacheKey, hint)
+        if Ctx.SafeIsValid(o) then
+            local a = o:GetAddress()
+            if not seenObj[a] then
+                seenObj[a] = true
+                objs[#objs + 1] = o
+            end
+        end
+    end
+
+    if s.enGhost == 2 or IsKindMapWide("ghost") then
+        pushAsset("/Game/BluePrints/Enemy/Level4_Ghost/BP_Level4_Ghost.BP_Level4_Ghost_C", nil, nil)
+    end
+    if s.enBell == 2 or IsKindMapWide("bell") then
+        pushAsset("/Game/BluePrints/School_MagatamaBell.School_MagatamaBell_C", nil, nil)
+    end
+    if s.enGlass == 2 or IsKindMapWide("glass") then
+        pushAsset(MPC_GLASS_PATH, "mpcGlassObj", "MaterialParameterCollection")
+    end
+    if s.enMashroom == 2 or IsKindMapWide("mashroom") then
+        pushAsset(MPC_MASHROOM_PATH, "mpcMashroomObj", "MaterialParameterCollection")
+    end
+    if (s.enVine == 2 or IsKindMapWide("vine")) and curLvl ~= 16 then
+        pushAsset("/Game/BluePrints/MapSpawnSet/BP_Higurashi_Vine.BP_Higurashi_Vine_C", nil, nil)
+        pushAsset(MPC_MAIN_PATH, "mpcMainObj", "MaterialParameterCollection")
+    end
+    if s.enExploadMash == 2 and curLvl ~= 11 then
+        pushAsset(EXPLOAD_MASH_PATH, nil, nil)
+    end
+    if s.enGardian == 2 and curLvl ~= 8 then
+        pushAsset(SFX_L5_GARDIAN_PATH, "sfxGardianObj", "Sound")
+    end
+    if s.enShadow == 2 and curLvl ~= 6 then
+        pushAsset(SFX_L3_SIREN_PATH, "sfxSirenObj", "Sound")
+        pushAsset(SFX_L3_END_PATH, "sfxElecDownObj", "Sound")
+    end
+    if ClampInt(s.enCustomFog, 0, 3, 0) > 0 then
+        pushAsset(PP_DIST_FOG_PATH, "ppDistFogObj", "Material")
+        pushAsset(SFX_FOG_WIND_PATH, "sfxFogWindObj", "Sound")
+    end
+    if ClampInt(s.enShinsiFog, 0, 3, 0) > 0 then
+        pushAsset(PP_SHINSI_MIST_PATH, "ppShinsiMistObj", "Material")
+        pushAsset(SFX_FOG_WIND_PATH, "sfxFogWindObj", "Sound")
+    end
+    if #objs == 0 then return true end
+
+    for i = 1, #objs, 4 do
+        local chunk = {}
+        for j = i, math.min(#objs, i + 3) do chunk[#chunk + 1] = objs[j] end
+        EnqueueGuestRpc(pc, function(qpc)
+            pcall(function() qpc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), chunk, {}) end)
+        end, myEpoch, 2, false)
+    end
+    return true
+end
+
 local function Send2DSoundToGuestPC(pc, sfxObj, fallbackLoc, optOnlyFarFromLoc, optMinDistSq)
-    if (not Ctx.SafeIsValid(pc)) or (not Ctx.SafeIsValid(sfxObj)) then return false end
+    if (not IsActorAlive(pc)) or (not Ctx.SafeIsValid(sfxObj)) then return false end
     local pawn = nil
     pcall(function() pawn = pc:K2_GetPawn() end)
     if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
@@ -1877,19 +2231,22 @@ local function Send2DSoundToGuestPC(pc, sfxObj, fallbackLoc, optOnlyFarFromLoc, 
             isSC2Char = true
         end
     end
-    if isSC2Char then
-        local ok = pcall(function()
-            pc:ClientSC2Call(pawn, FName("SC2_PlaySound2DLocal"), { sfxObj }, { "1.0" })
-        end)
-        if ok then return true end
-    end
-    -- Fallback (Snail / Spectator / nil pawn): built-in C++ SC2_PlaySoundAtLocation handler at 0x4cd52d6 (Attenuation=NULL -> 2D full volume!)
+    local sfxRef = sfxObj
+    local pawnRef = pawn
     local loc = gLoc or fallbackLoc or { X = 0.0, Y = 0.0, Z = 0.0 }
     local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0.0, loc.Y or 0.0, loc.Z or 0.0)
-    local okLoc = pcall(function()
-        pc:ClientSC2Call(nil, FName("SC2_PlaySoundAtLocation"), { sfxObj }, { locStr })
-    end)
-    return okLoc
+    return EnqueueGuestRpc(pc, function(qpc)
+        if not Ctx.SafeIsValid(sfxRef) then return end
+        if isSC2Char and IsActorAlive(pawnRef) then
+            local ok = pcall(function()
+                qpc:ClientSC2Call(pawnRef, FName("SC2_PlaySound2DLocal"), { sfxRef }, { "1.0" })
+            end)
+            if ok then return end
+        end
+        pcall(function()
+            qpc:ClientSC2Call(nil, FName("SC2_PlaySoundAtLocation"), { sfxRef }, { locStr })
+        end)
+    end, State.levelEpoch, 1, false)
 end
 
 local function PlayGlobal2DSound(gs, assetPath, cacheKey, skipHost, optOnlyFarFromLoc, optMinDist)
@@ -1959,10 +2316,19 @@ local function SpawnNiagaraSynced(gs, assetPath, cacheKey, loc, scaleVal)
     if ok then
         local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0, loc.Y or 0, loc.Z or 0)
         local scStr  = string.format("(X=%.2f,Y=%.2f,Z=%.2f)", s, s, s)
+        local nflRef, nsRef = nfl, ns
+        local ep = State.levelEpoch
         ForEachRemoteGuestPC(function(pc)
-            pc:ClientSC2Call(nfl, FName("SpawnSystemAtLocation"), { gs, ns }, {
-                locStr, "(Pitch=0.0,Yaw=0.0,Roll=0.0)", scStr, "true", "true", "None", "true"
-            })
+            EnqueueGuestRpc(pc, function(qpc)
+                local gsNow = Ctx.GetGameState()
+                if Ctx.SafeIsValid(gsNow) and Ctx.SafeIsValid(nflRef) and Ctx.SafeIsValid(nsRef) then
+                    pcall(function()
+                        qpc:ClientSC2Call(nflRef, FName("SpawnSystemAtLocation"), { gsNow, nsRef }, {
+                            locStr, "(Pitch=0.0,Yaw=0.0,Roll=0.0)", scStr, "true", "true", "None", "true"
+                        })
+                    end)
+                end
+            end, ep, 1, true)
         end)
     end
     return ok
@@ -2064,12 +2430,13 @@ local function EnsurePlayersRainVisualBP(gi)
     local isMulti = Ctx.IsMultiplayer(gi)
     local pcs = FindAllOf("SC2PlayerController")
     if type(pcs) ~= "table" then return end
+    local ep = State.levelEpoch
     for _, pc in ipairs(pcs) do
-        if Ctx.SafeIsValid(pc) then
+        if IsActorAlive(pc) then
             local pawn = nil
             pcall(function() pawn = pc:K2_GetPawn() end)
             if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
-            if Ctx.SafeIsValid(pawn) then
+            if IsActorAlive(pawn) then
                 local hasRainProp = false
                 pcall(function() hasRainProp = (pawn.IsInRainEffectArea ~= nil) end)
                 if hasRainProp then
@@ -2084,8 +2451,13 @@ local function EnsurePlayersRainVisualBP(gi)
                                 pcall(function() pawn:SpawnRainBP() end)
                             end
                             State.rainBpSpawned[addr] = pawn
-                        elseif isMulti then
-                            pcall(function() pc:ClientSC2Call(pawn, FName("SpawnRainBP"), {}, {}) end)
+                        elseif isMulti and GuestSync.IsPcReady(pc) then
+                            local pRef = pawn
+                            EnqueueGuestRpc(pc, function(qpc)
+                                if IsActorAlive(pRef) then
+                                    pcall(function() qpc:ClientSC2Call(pRef, FName("SpawnRainBP"), {}, {}) end)
+                                end
+                            end, ep, 1, false)
                             State.rainBpSpawned[addr] = pawn
                         end
                     end
@@ -2123,11 +2495,17 @@ local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
         local radStr = string.format("%.1f", finalR)
         local rinuCol = nil
         pcall(function() rinuCol = mag.RinuRainCollision end)
+        local magRef, rinuRef = mag, rinuCol
+        local ep = State.levelEpoch
         ForEachRemoteGuestPC(function(pc)
-            if Ctx.SafeIsValid(rinuCol) then
-                pcall(function() pc:ClientSC2Call(rinuCol, FName("SetSphereRadius"), {}, { radStr, "true" }) end)
-            end
-            pcall(function() pc:ClientSC2Call(mag, FName("CaltaRainRestart"), {}, {}) end)
+            EnqueueGuestRpc(pc, function(qpc)
+                if Ctx.SafeIsValid(rinuRef) then
+                    pcall(function() qpc:ClientSC2Call(rinuRef, FName("SetSphereRadius"), {}, { radStr, "true" }) end)
+                end
+                if Ctx.SafeIsValid(magRef) then
+                    pcall(function() qpc:ClientSC2Call(magRef, FName("CaltaRainRestart"), {}, {}) end)
+                end
+            end, ep, 2, false)
         end)
         activated = true
     end
@@ -2141,6 +2519,7 @@ local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
     local rainActor = SpawnActorClassAt(gs or gi, "/Game/BluePrints/MapSpawnSet/BP_RainCurseArea.BP_RainCurseArea_C", rainLoc, 1.0, true)
     if Ctx.SafeIsValid(rainActor) then
         State.processedActors[rainActor:GetAddress()] = { epoch = State.levelEpoch, scale = r, off = false }
+        TrackLiveZoneActor("rain", rainActor)
         local tsStr = string.format("%.1f", tileSize)
         pcall(function()
             rainActor:Setup(tileSize)
@@ -2151,13 +2530,14 @@ local function ActivateLevel2RainAtMagatama(gi, gs, mag, magLoc, r, curLvl)
                 rainActor.RainEffectCollision:SetSphereRadius(tileSize * 2.5, true)
             end
         end)
-        BroadcastActorEvent(rainActor, "Setup", {}, { tsStr })
         local myEpoch = State.levelEpoch
-        DelayOnGameThread(240, function()
-            if State.levelEpoch == myEpoch and Ctx.SafeIsValid(rainActor) then
-                BroadcastActorEvent(rainActor, "Setup", {}, { tsStr })
-            end
-        end)
+        for _, dMs in ipairs({ 250, 950 }) do
+            DelayOnGameThread(dMs, function()
+                if State.levelEpoch == myEpoch and IsActorAlive(rainActor) then
+                    BroadcastActorEvent(rainActor, "Setup", {}, { tsStr })
+                end
+            end)
+        end
         activated = true
     end
     return activated
@@ -2274,15 +2654,7 @@ local function SpawnShadowsNearAnchor(em, gs, anchorLoc, amount)
             if State.levelEpoch ~= myEpoch then return end
             -- BP_Shadow_C has bReplicates=True; +88cm Z matches vanilla BP_EnemyManager @12660
             local loc = { X = tile.X, Y = tile.Y, Z = tile.Z + 88.0 }
-            local sh = SpawnActorClassAt(em or gs, "/Game/BluePrints/Enemy/Shadows/BP_Shadow.BP_Shadow_C", loc, 1.0, true, nil, nil, nil, true)
-            if Ctx.SafeIsValid(sh) and Ctx.SafeIsValid(em) then
-                pcall(function()
-                    local kal = StaticFindObject("/Script/Engine.Default__KismetArrayLibrary")
-                    if Ctx.SafeIsValid(kal) and em.ShadowList_Level3Gimick then
-                        kal:Array_Add(em.ShadowList_Level3Gimick, sh)
-                    end
-                end)
-            end
+            SpawnActorClassAt(em or gs, "/Game/BluePrints/Enemy/Shadows/BP_Shadow.BP_Shadow_C", loc, 1.0, true, nil, nil, nil, true)
         end
         for i, t in ipairs(picked) do
             if i == 1 then
@@ -2424,14 +2796,6 @@ local function SpawnOneLevel3Shadow(em, gs, anchorLoc)
     local sh = SpawnActorClassAt(em or gs, "/Game/BluePrints/Enemy/Shadows/BP_Shadow.BP_Shadow_C", loc, 1.0, true, nil, nil, nil, true)
     if Ctx.SafeIsValid(sh) then
         State.l3WaveShadows[#State.l3WaveShadows + 1] = sh
-        if Ctx.SafeIsValid(em) then
-            pcall(function()
-                local kal = StaticFindObject("/Script/Engine.Default__KismetArrayLibrary")
-                if Ctx.SafeIsValid(kal) and em.ShadowList_Level3Gimick then
-                    kal:Array_Add(em.ShadowList_Level3Gimick, sh)
-                end
-            end)
-        end
         RefreshKnownEnemySnapshots()
         return sh
     end
@@ -2449,7 +2813,7 @@ local function DespawnLevel3WaveShadows(gs, playEndSfx)
                 if sh.Despawn then
                     sh:Despawn(true)
                 else
-                    sh:K2_DestroyActor()
+                    DestroyActorSafe(sh)
                 end
             end)
             count = count + 1
@@ -2461,8 +2825,7 @@ local function DespawnLevel3WaveShadows(gs, playEndSfx)
         pcall(function()
             local em = gs.EnemyManagerRef
             if Ctx.SafeIsValid(em) and em.ShadowList_Level3Gimick then
-                local kal = StaticFindObject("/Script/Engine.Default__KismetArrayLibrary")
-                if Ctx.SafeIsValid(kal) then kal:Array_Clear(em.ShadowList_Level3Gimick) end
+                ClearTArraySafe(em.ShadowList_Level3Gimick)
             end
         end)
     end
@@ -2681,6 +3044,1130 @@ local function TickLevel3ShadowGimmick(gi)
                 despawned, State.l3Interval)
         end
     end
+end
+
+-- =============================================================================
+-- 5c. Level 4 (영혼이 머무는 곳) Exact Darkness SAN & Damage Engine
+--     Exact 1:1 port of vanilla Level4_Reibyou_C:CheckGhost + PlayerState:CheckSAN:
+--       - Trigger: activates per-player once leaving start room (>=420cm or Magatama>=1)
+--       - Grace: 1.5s continuous darkness (Timer_GhostStart) before damage & SAN start
+--       - Darkness check: NOT IsUsingLight, NOT (IsUsingSoulLight & Souls>0),
+--         NOT IsInHotaruya, NOT IsOverlapActiveKekkai, NOT IsStoppingTime,
+--         NOT Muteki_Temp, NOT Hiding/Binded (PlayerMobility 5/6), NOT Dead/15s post-death grace
+--       - Effects while dark:
+--           1) Sets PlayerState.Level4_DarkSANEffect = true (Host directly; Vanilla Guests
+--              via SC2NetLibrary:SC2_SetBoolByName -> drives each client's native 60fps
+--              CheckSAN, SANBar HUD, Sigure_Arms_SAN, SANSound, BindPlayer Confusion & Enemy alert!)
+--           2) Deals exact vanilla darkness damage every 1.0s (EnumDamageType::NewEnumerator5):
+--              Easy=0.5 / Normal=0.5 / Hard=1.0 / Flower=2.0 (KeepHealth1=false, silent/no red flash)
+--           3) Plays & fades in/out Level4_Ghost_Cue looping 2D whisper on Host
+--       - enDarkSan == 0 on Level 4: suppresses vanilla Level4_Reibyou_C CheckGhost on Host & Guests
+--         without interfering with BP_Level4_Ghost_C (which is controlled independently by enGhost)!
+-- =============================================================================
+local DarkSan = {}
+
+function DarkSan.SetGuestBool(pc, targetObj, propName, val, optEpoch)
+    if not IsActorAlive(pc) or not Ctx.SafeIsValid(targetObj) then return false end
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    if not Ctx.SafeIsValid(netLib) then return false end
+    local tRef = targetObj
+    local vStr = val and "true" or "false"
+    return EnqueueGuestRpc(pc, function(qpc)
+        if not Ctx.SafeIsValid(tRef) then return end
+        pcall(function()
+            qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { tRef }, { propName, vStr })
+        end)
+    end, optEpoch or State.levelEpoch, 1)
+end
+
+function DarkSan.StopLocalSound(fadeSec)
+    local sc = State.darkSanSoundComp
+    State.darkSanSoundComp = nil
+    if Ctx.SafeIsValid(sc) then
+        pcall(function()
+            if (fadeSec or 0) > 0.05 and sc.FadeOut then
+                sc:FadeOut(fadeSec, 0.0, 0)
+            elseif sc.Stop then
+                sc:Stop()
+            end
+        end)
+    end
+end
+
+function DarkSan.StartLocalSound(gs)
+    DarkSan.StopLocalSound(0.0)
+    if not Ctx.SafeIsValid(gs) then return end
+    local cue = LoadAssetCached(SFX_L4_GHOST_CUE, "sfxL4GhostCueObj", "SoundCue")
+    if not Ctx.SafeIsValid(cue) then return end
+    local gps = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    if not Ctx.SafeIsValid(gps) then return end
+    pcall(function()
+        local ac = gps:SpawnSound2D(gs, cue, 1.0, 1.0, 0.0, nil, false, true)
+        if Ctx.SafeIsValid(ac) then
+            State.darkSanSoundComp = ac
+            if ac.FadeIn then ac:FadeIn(3.0, 1.0, 0.0, 0) end
+        end
+    end)
+end
+
+function DarkSan.ApplyLocalDamage(ps, dmg)
+    if not Ctx.SafeIsValid(ps) then return end
+    local preHP = nil
+    pcall(function() preHP = tonumber(ps.Health) end)
+    local zeroVec = { X = 0.0, Y = 0.0, Z = 0.0 }
+    local okD = pcall(function()
+        ps:AddDamage(dmg, 5, false, zeroVec, true, true, false, false)
+    end)
+    local afterHP = preHP
+    pcall(function() afterHP = tonumber(ps.Health) end)
+    if (not okD) or (preHP ~= nil and afterHP ~= nil and afterHP >= preHP - 0.001) then
+        local mut = false
+        pcall(function() mut = (ps.Muteki_Temp == true) end)
+        if not mut then
+            pcall(function()
+                ps:AddDamage(dmg, 5, false, zeroVec, true, true, false, { false })
+            end)
+        end
+    end
+end
+
+function DarkSan.Deactivate(pc, ps, isLocal, rec, immediateSoundStop)
+    if rec then
+        rec.darkSince = nil
+        if not rec.active then return end
+        rec.active = false
+    end
+    if isLocal then
+        if Ctx.SafeIsValid(ps) then
+            pcall(function() if ps.Level4_DarkSANEffect ~= nil then ps.Level4_DarkSANEffect = false end end)
+        end
+        DarkSan.StopLocalSound(immediateSoundStop and 0.0 or 3.0)
+    elseif IsActorAlive(pc) and Ctx.SafeIsValid(ps) then
+        DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", false)
+    end
+end
+
+function DarkSan.SuppressLevel4Guest(pc, ps, l4, myEpoch)
+    if not IsActorAlive(pc) or not Ctx.SafeIsValid(l4) then return end
+    local l4Ref = l4
+    DarkSan.SetGuestBool(pc, l4Ref, "PlayerDeadCounter", true, myEpoch)
+    EnqueueGuestRpc(pc, function(qpc)
+        if not Ctx.SafeIsValid(l4Ref) then return end
+        pcall(function() qpc:ClientSC2Call(l4Ref, FName("GameOver"), {}, {}) end)
+    end, myEpoch, 1)
+    if Ctx.SafeIsValid(ps) then
+        DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", false, myEpoch)
+    end
+end
+
+function DarkSan.Reset(gs)
+    DarkSan.StopLocalSound(0.0)
+    if Ctx.SafeIsValid(gs) then
+        local pcs = FindAllOf("SC2PlayerController")
+        if type(pcs) == "table" then
+            for _, pc in ipairs(pcs) do
+                if IsActorAlive(pc) then
+                    local ps = nil
+                    pcall(function() ps = pc.PlayerState end)
+                    if Ctx.SafeIsValid(ps) then
+                        local isLoc = false
+                        pcall(function() isLoc = pc:IsLocalController() == true end)
+                        if isLoc then
+                            pcall(function() if ps.Level4_DarkSANEffect ~= nil then ps.Level4_DarkSANEffect = false end end)
+                        else
+                            local rec = State.darkSanByPs[ps:GetAddress()]
+                            if rec and rec.active then
+                                DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", false)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    State.darkSanByPs = {}
+    State.darkSanHidingPs = {}
+    State.darkSanHotaruyaLocs = nil
+    State.darkSanHotaruyaEpoch = -1
+    State.darkSanHotaruyaRetryAt = 0
+    State.darkSanStartLoc = nil
+    State.darkSanStartEpoch = -1
+    State.darkSanL4Actor = nil
+    State.darkSanL4Epoch = -1
+    State.darkSanL4HostStopped = false
+    State.darkSanDiagLogged = false
+end
+
+function DarkSan.EnsureStartLoc(gs, myEpoch)
+    if State.darkSanStartEpoch == myEpoch and State.darkSanStartLoc ~= nil then
+        return State.darkSanStartLoc
+    end
+    local loc = nil
+    pcall(function()
+        local mgm = Ctx.SafeIsValid(gs) and gs.MapGenerateManagerRef or FindFirstOf("BP_MapGenerateManager_C")
+        if Ctx.SafeIsValid(mgm) then
+            local psActor = mgm["Player Start Actor"]
+            if IsActorAlive(psActor) then
+                loc = GetActorLocSafe(psActor)
+            end
+        end
+    end)
+    if loc then
+        State.darkSanStartLoc = loc
+        State.darkSanStartEpoch = myEpoch
+    end
+    return loc
+end
+
+function DarkSan.IsPawnLightVisible(pawn)
+    if not IsActorAlive(pawn) then return false end
+    local lit = false
+    pcall(function()
+        for _, compName in ipairs({ "Light_Lighter", "HandLight", "Light_Candle", "Light_SoulLantern", "HandLight_Prologue" }) do
+            local lc = pawn[compName]
+            if Ctx.SafeIsValid(lc) and lc.IsVisible and lc:IsVisible() == true then
+                lit = true
+                return
+            end
+        end
+    end)
+    return lit
+end
+
+function DarkSan.EnsureHotaruyaLocs(now, myEpoch)
+    if State.darkSanHotaruyaEpoch == myEpoch and State.darkSanHotaruyaLocs ~= nil then
+        if #State.darkSanHotaruyaLocs > 0 or now < (State.darkSanHotaruyaRetryAt or 0) then
+            return State.darkSanHotaruyaLocs
+        end
+    end
+    local locs = {}
+    local all = FindAllOf("BP_Hotaruya_C")
+    if type(all) == "table" then
+        for _, h in ipairs(all) do
+            if IsActorAlive(h) then
+                local l = GetActorLocSafe(h)
+                if l then locs[#locs + 1] = l end
+            end
+        end
+    end
+    State.darkSanHotaruyaLocs = locs
+    State.darkSanHotaruyaEpoch = myEpoch
+    State.darkSanHotaruyaRetryAt = (#locs == 0) and (now + 4.0) or (now + 999999.0)
+    return locs
+end
+
+function DarkSan.Tick(gi)
+    if not Ctx.SafeIsValid(gi) then return end
+    local s = M.GetSettings()
+    local mode = ClampInt(s.enDarkSan, 0, 2, 1)
+    local curLvl = tonumber(gi.CurrentLevel) or 0
+    local gs = Ctx.GetGameState()
+    if not Ctx.SafeIsValid(gs) then return end
+    local now = os.clock()
+    local myEpoch = State.levelEpoch
+
+    -- Case 1: Level 4 (영혼이 머무는 곳) native stage
+    if curLvl == 7 then
+        if mode ~= 0 then return end -- mode==1 (기본) or mode==2 (추가): let vanilla Level4_Reibyou_C handle Level 4 natively!
+        if State.darkSanL4Epoch ~= myEpoch or (not IsActorAlive(State.darkSanL4Actor)) then
+            State.darkSanL4Actor = nil
+            pcall(function() State.darkSanL4Actor = FindFirstOf("Level4_Reibyou_C") end)
+            State.darkSanL4Epoch = myEpoch
+            State.darkSanL4HostStopped = false
+        end
+        local l4 = State.darkSanL4Actor
+        if not IsActorAlive(l4) then return end
+        local pcs = GetCachedPlayerControllers(2.0)
+        for _, pc in ipairs(pcs) do
+            if IsActorAlive(pc) then
+                local ps, pawn = nil, nil
+                pcall(function() ps = pc.PlayerState end)
+                pcall(function() pawn = pc:K2_GetPawn() end)
+                if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
+                if Ctx.SafeIsValid(ps) then
+                    local isLoc = false
+                    pcall(function() isLoc = pc:IsLocalController() == true end)
+                    local psAddr = ps:GetAddress()
+                    local rec = State.darkSanByPs[psAddr]
+                    if not rec then
+                        rec = { spawnLoc = nil, leftStart = false, wasDead = false, l4OffEpoch = -1, l4OffAfterStart = false }
+                        State.darkSanByPs[psAddr] = rec
+                    end
+                    local ploc = IsActorAlive(pawn) and GetActorLocSafe(pawn) or nil
+                    if ploc and (now - (State.stageStartClock or 0)) >= 1.5 then
+                        if not rec.spawnLoc then
+                            rec.spawnLoc = ploc
+                        elseif not rec.leftStart then
+                            local dx = ploc.X - rec.spawnLoc.X
+                            local dy = ploc.Y - rec.spawnLoc.Y
+                            if (dx * dx + dy * dy) >= (420.0 * 420.0) then
+                                rec.leftStart = true
+                            end
+                        end
+                    end
+                    local isDead = false
+                    pcall(function() isDead = (ps.IsDead_waitingRevive == true) or (ps.IsDeadWaightTime == true) end)
+                    if isLoc then
+                        pcall(function()
+                            if l4.PlayerDeadCounter ~= true then l4.PlayerDeadCounter = true end
+                            if ps.Level4_DarkSANEffect == true then ps.Level4_DarkSANEffect = false end
+                            if Ctx.SafeIsValid(l4.GhostSound) and l4.GhostSound.FadeOut then
+                                l4.GhostSound:FadeOut(0.3, 0.0, 0)
+                            end
+                            if (not State.darkSanL4HostStopped) and (rec.leftStart or (now - (State.stageStartClock or 0)) >= 2.0) then
+                                if rec.leftStart then State.darkSanL4HostStopped = true end
+                                if l4.GameOver then l4:GameOver() end
+                            end
+                        end)
+                    elseif Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+                        local ready = true
+                        if Ctx.IsGuestReadyForStageRpcs then
+                            local okR, resR = pcall(Ctx.IsGuestReadyForStageRpcs, pc)
+                            ready = (not okR) or (resR == true)
+                        end
+                        if ready then
+                            if rec.l4OffEpoch ~= myEpoch then
+                                rec.l4OffEpoch = myEpoch
+                                rec.l4OffAfterStart = false
+                                DarkSan.SuppressLevel4Guest(pc, ps, l4, myEpoch)
+                            elseif rec.leftStart and (not rec.l4OffAfterStart) then
+                                rec.l4OffAfterStart = true
+                                DarkSan.SuppressLevel4Guest(pc, ps, l4, myEpoch)
+                            elseif rec.wasDead and (not isDead) then
+                                local pcRef, psRef, l4Ref = pc, ps, l4
+                                DelayOnGameThread(16000, function()
+                                    if State.levelEpoch == myEpoch and IsActorAlive(pcRef) and IsActorAlive(l4Ref) then
+                                        DarkSan.SuppressLevel4Guest(pcRef, psRef, l4Ref, myEpoch)
+                                    end
+                                end)
+                            end
+                        end
+                    end
+                    rec.wasDead = isDead
+                end
+            end
+        end
+        return
+    end
+
+    -- Case 2: Non-Level-4 stages when enDarkSan ~= 2 -> ensure cleanly off
+    if mode ~= 2 then
+        if next(State.darkSanByPs) ~= nil or Ctx.SafeIsValid(State.darkSanSoundComp) then
+            DarkSan.Reset(gs)
+        end
+        return
+    end
+
+    -- Case 3: Non-Level-4 stages with enDarkSan == 2 (추가: 전 스테이지 소등 시 착란·데미지!)
+    -- Strict post-StartLevel + 3.5s grace gate (NEVER fire during Marathon/stage loading!)
+    if State.stageStartedEpoch ~= myEpoch or (now - (State.stageStartClock or 0)) < 3.5 then
+        return
+    end
+    local isGoal, isTimeStopped = false, false
+    pcall(function()
+        isGoal = (gs.IsGoal == true)
+        isTimeStopped = (gs.IsStoppingTime == true)
+    end)
+
+    local pcs = GetCachedPlayerControllers(2.0)
+    if isGoal or isTimeStopped then
+        for _, pc in ipairs(pcs) do
+            if IsActorAlive(pc) then
+                local ps = nil
+                pcall(function() ps = pc.PlayerState end)
+                if Ctx.SafeIsValid(ps) then
+                    local rec = State.darkSanByPs[ps:GetAddress()]
+                    if rec then
+                        local isLoc = false
+                        pcall(function() isLoc = pc:IsLocalController() == true end)
+                        DarkSan.Deactivate(pc, ps, isLoc, rec, isGoal)
+                    end
+                end
+            end
+        end
+        return
+    end
+
+    local diff = 1
+    pcall(function() diff = tonumber(gi.CurrentDificulty) or 1 end)
+    local darkDmg = (diff == 3) and 2.0 or ((diff == 2) and 1.0 or 0.5)
+    local darkDmgStr = string.format("%.2f", darkDmg)
+    local isMultiHost = Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost()
+    local hotaruyaLocs = DarkSan.EnsureHotaruyaLocs(now, myEpoch)
+    local startLoc = DarkSan.EnsureStartLoc(gs, myEpoch)
+    local seen = {}
+
+    for _, pc in ipairs(pcs) do
+        if IsActorAlive(pc) then
+            local isLoc = false
+            pcall(function() isLoc = pc:IsLocalController() == true end)
+            if isLoc or isMultiHost then
+                local ready = isLoc
+                if not ready then
+                    if Ctx.IsGuestReadyForStageRpcs then
+                        local okR, resR = pcall(Ctx.IsGuestReadyForStageRpcs, pc)
+                        ready = (not okR) or (resR == true)
+                    else
+                        ready = true
+                    end
+                end
+                local pawn, ps = nil, nil
+                pcall(function() pawn = pc:K2_GetPawn() end)
+                if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
+                pcall(function() ps = pc.PlayerState end)
+                if ready and IsActorAlive(pawn) and Ctx.SafeIsValid(ps) then
+                    local pAddr = pawn:GetAddress()
+                    local isSnail = false
+                    if not State.nonCdoAddrs["P_" .. tostring(pAddr)] then
+                        local fn = ""
+                        pcall(function() fn = pawn:GetFullName() end)
+                        if type(fn) == "string" and fn:find("Snail", 1, true) then
+                            isSnail = true
+                        else
+                            State.nonCdoAddrs["P_" .. tostring(pAddr)] = true
+                        end
+                    end
+                    local psAddr = ps:GetAddress()
+                    seen[psAddr] = true
+                    local rec = State.darkSanByPs[psAddr]
+                    if not rec then
+                        rec = {
+                            spawnLoc = nil,
+                            leftStart = false,
+                            darkSince = nil,
+                            active = false,
+                            lastDmgAt = 0,
+                            deadGraceUntil = 0,
+                            wasDead = false,
+                            everHadSouls = false,
+                        }
+                        State.darkSanByPs[psAddr] = rec
+                    end
+
+                    if isSnail then
+                        DarkSan.Deactivate(pc, ps, isLoc, rec, false)
+                    else
+                        local isDead, inBase, muteki, inKekkai, inHotaruya = false, false, false, false, false
+                        local usingLight, usingSoul, souls, hp, mob, isBinded, hasHidingBP = false, false, 0, 100.0, 0, false, false
+                        pcall(function()
+                            hp = tonumber(ps.Health)
+                            if hp == nil then hp = 100.0 end
+                            isDead = (ps.IsDead_waitingRevive == true)
+                                or (ps.IsDeadWaightTime == true)
+                                or ((tonumber(ps.Life) or 1) <= 0)
+                                or (hp <= 0.1)
+                            inBase = (ps.IsInBaseArea == true)
+                            muteki = (ps.Muteki_Temp == true)
+                            inKekkai = (ps.IsOverlapActiveKekkai == true)
+                            inHotaruya = (ps.IsInHotaruya == true)
+                            usingLight = (ps.IsUsingLight == true)
+                            usingSoul = (ps.IsUsingSoulLight == true)
+                            souls = tonumber(ps.Souls) or 0
+                        end)
+                        pcall(function()
+                            mob = tonumber(pawn.PlayerMobility) or 0
+                            isBinded = (pawn.IsBinded == true)
+                            hasHidingBP = IsActorAlive(pawn.HidingBP)
+                        end)
+
+                        if (not usingLight) and (not usingSoul) and DarkSan.IsPawnLightVisible(pawn) then
+                            usingLight = true
+                        end
+
+                        if souls > 0 then rec.everHadSouls = true end
+                        if isDead then
+                            rec.wasDead = true
+                            rec.deadGraceUntil = now + 15.0
+                            State.darkSanHidingPs[psAddr] = nil
+                        elseif rec.wasDead then
+                            rec.wasDead = false
+                            rec.deadGraceUntil = now + 15.0
+                        end
+
+                        local ploc = GetActorLocSafe(pawn)
+                        -- True Start Room immunity: ps.IsInBaseArea is NET=False (never replicated from Guests!),
+                        -- so check physical distance to BP_MapGenerateManager["Player Start Actor"] for every player!
+                        local distStart = 99999.0
+                        if ploc and startLoc then
+                            local dx = ploc.X - startLoc.X
+                            local dy = ploc.Y - startLoc.Y
+                            local dz = math.abs(ploc.Z - startLoc.Z)
+                            distStart = math.sqrt(dx * dx + dy * dy)
+                            if distStart <= 950.0 and dz <= 250.0 then
+                                inBase = true
+                            elseif distStart >= 1050.0 then
+                                rec.leftStart = true
+                            end
+                        elseif ploc and (not inBase) then
+                            if not rec.spawnLoc then
+                                rec.spawnLoc = ploc
+                            elseif not rec.leftStart then
+                                local dx = ploc.X - rec.spawnLoc.X
+                                local dy = ploc.Y - rec.spawnLoc.Y
+                                if (dx * dx + dy * dy) >= (550.0 * 550.0) then
+                                    rec.leftStart = true
+                                end
+                            end
+                        end
+
+                        -- Auto-clear stale hiding cache if player moved >220cm away from the recorded HidePoint
+                        local hideEntry = State.darkSanHidingPs[psAddr]
+                        if type(hideEntry) == "table" and ploc then
+                            local dx = ploc.X - hideEntry.X
+                            local dy = ploc.Y - hideEntry.Y
+                            local dz = ploc.Z - hideEntry.Z
+                            if (dx * dx + dy * dy + dz * dz) > (220.0 * 220.0) then
+                                State.darkSanHidingPs[psAddr] = nil
+                                hideEntry = nil
+                            end
+                        end
+
+                        if (not inHotaruya) and (not isLoc) and ploc and #hotaruyaLocs > 0 then
+                            for _, hl in ipairs(hotaruyaLocs) do
+                                local dx, dy, dz = ploc.X - hl.X, ploc.Y - hl.Y, ploc.Z - hl.Z
+                                if (dx * dx + dy * dy + dz * dz) <= (580.0 * 580.0) then
+                                    inHotaruya = true
+                                    break
+                                end
+                            end
+                        end
+
+                        local isHidingOrBinded = (mob == 5) or (mob == 6) or isBinded or hasHidingBP or (hideEntry ~= nil)
+                        local soulLit = usingSoul and ((isLoc and souls > 0) or ((not isLoc) and ((not rec.everHadSouls) or souls > 0)))
+                        local isDarkVulnerable = rec.leftStart
+                            and (not isDead)
+                            and (now >= (rec.deadGraceUntil or 0))
+                            and (not inBase)
+                            and (not muteki)
+                            and (not inKekkai)
+                            and (not inHotaruya)
+                            and (not isHidingOrBinded)
+                            and (not usingLight)
+                            and (not soulLit)
+
+                        if isDarkVulnerable then
+                            if not rec.darkSince then
+                                rec.darkSince = now
+                            end
+                            if (now - rec.darkSince) >= 1.5 then
+                                if not rec.active then
+                                    rec.active = true
+                                    rec.lastDmgAt = now - 1.0
+                                    if isLoc then
+                                        pcall(function() ps.Level4_DarkSANEffect = true end)
+                                        DarkSan.StartLocalSound(gs)
+                                    else
+                                        DarkSan.SetGuestBool(pc, ps, "Level4_DarkSANEffect", true, myEpoch)
+                                        local cueObj = LoadAssetCached(SFX_L4_GHOST_CUE, "sfxL4GhostCueObj", "SoundCue")
+                                        if Ctx.SafeIsValid(cueObj) then
+                                            Send2DSoundToGuestPC(pc, cueObj, ploc)
+                                        end
+                                    end
+                                    if not rec.diagLogged then
+                                        rec.diagLogged = true
+                                        LogAlwaysSafe("StageGimmick: Level4 DarkSAN active (lvl=%d, diff=%d, dmg=%.1f/s, local=%s, hp=%.1f, distStart=%.0f)",
+                                            curLvl, diff, darkDmg, tostring(isLoc), hp, distStart)
+                                    end
+                                elseif isLoc then
+                                    pcall(function()
+                                        if ps.Level4_DarkSANEffect ~= true then ps.Level4_DarkSANEffect = true end
+                                    end)
+                                end
+
+                                if (now - (rec.lastDmgAt or 0)) >= 0.98 then
+                                    rec.lastDmgAt = now
+                                    if isLoc then
+                                        DarkSan.ApplyLocalDamage(ps, darkDmg)
+                                    else
+                                        local psRef = ps
+                                        EnqueueGuestRpc(pc, function(qpc)
+                                            if not Ctx.SafeIsValid(psRef) then return end
+                                            pcall(function()
+                                                -- WithoutDamageEffect_Screen=false so Guests ALWAYS see clear hurt feedback in darkness!
+                                                qpc:ClientSC2Call(psRef, FName("AddDamage"), {}, {
+                                                    darkDmgStr, "NewEnumerator5", "false", "(X=0.0,Y=0.0,Z=0.0)", "false", "true", "false"
+                                                })
+                                            end)
+                                        end, myEpoch, 1, false)
+                                    end
+                                end
+                            end
+                        else
+                            DarkSan.Deactivate(pc, ps, isLoc, rec, false)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for addr in pairs(State.darkSanByPs) do
+        if not seen[addr] then State.darkSanByPs[addr] = nil end
+    end
+end
+
+-- =============================================================================
+-- 5d. Custom Fog Gimmicks: Normal Distance/Volumetric Fog & Shinshi Mist Fog
+--     Uses 100% official SC2 assets & UE5 replicated PostProcessVolume /
+--     ExponentialHeightFog so both Host and unmodded Vanilla Guests see:
+--       - Normal Fog: ExponentialHeightFog (volumetric) + PostprocessMaterial_DistanceFog
+--       - Shinshi Fog: Level 6 PostprocessMaterial_ShadowOfShinsiMist (swirling mist)
+--     Modes: 0=OFF, 1=Local Magatama Zone(s), 2=Map-Wide on Magatama (stacking),
+--            3=Map-Wide from StartLevel (always on)
+-- =============================================================================
+local Fog = {}
+
+function Fog.GetRec(kind)
+    return (kind == "shinsi") and State.fogShinsi or State.fogNormal
+end
+
+function Fog.SetRec(kind, rec)
+    if kind == "shinsi" then State.fogShinsi = rec else State.fogNormal = rec end
+end
+
+function Fog.GetSpec(kind)
+    if kind == "shinsi" then
+        return PP_SHINSI_MIST_PATH, "ppShinsiMistObj", 22.0,
+            '(WeightedBlendables=(Array=((Weight=1.0,Object="/Game/Materials/PostProcess/PostprocessMaterial_ShadowOfShinsiMist.PostprocessMaterial_ShadowOfShinsiMist"))))'
+    end
+    return PP_DIST_FOG_PATH, "ppDistFogObj", 18.0,
+        '(WeightedBlendables=(Array=((Weight=1.0,Object="/Game/Materials/PostProcess/PostprocessMaterial_DistanceFog.PostprocessMaterial_DistanceFog"))))'
+end
+
+function Fog.SyncPPVToGuest(pc, kind, rec, targetW, myEpoch)
+    if (not IsActorAlive(pc)) or (not rec) or (not IsActorAlive(rec.ppv)) then return false end
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    if not Ctx.SafeIsValid(netLib) then return false end
+    local _, _, priority, settingsText = Fog.GetSpec(kind)
+    local ppvRef = rec.ppv
+    local matRef = rec.matObj
+    local pcAddr = pc:GetAddress()
+    local wClamped = math.max(0.0, math.min(1.0, tonumber(targetW) or 0.0))
+    local wStr = string.format("%.2f", wClamped)
+    local pStr = string.format("%.1f", priority)
+    local firstTime = (rec.syncedPCs[pcAddr] ~= myEpoch)
+    if firstTime then
+        rec.syncedPCs[pcAddr] = myEpoch
+        rec.guestW[pcAddr] = wClamped
+        if Ctx.SafeIsValid(matRef) then
+            EnqueueGuestRpc(pc, function(qpc)
+                if Ctx.SafeIsValid(matRef) then
+                    pcall(function() qpc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), { matRef }, {}) end)
+                end
+            end, myEpoch, 2, false)
+        end
+        local pcRef = pc
+        DelayOnGameThread(240, function()
+            if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRef)) or (not IsActorAlive(ppvRef)) then return end
+            EnqueueGuestRpc(pcRef, function(qpc)
+                if not IsActorAlive(ppvRef) then return end
+                pcall(function()
+                    qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { ppvRef }, { "bUnbound", "true" })
+                    qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { ppvRef }, { "bEnabled", "true" })
+                    qpc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { ppvRef }, { "Priority", pStr })
+                    qpc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { ppvRef }, { "Settings", settingsText })
+                    qpc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { ppvRef }, { "BlendWeight", wStr })
+                end)
+            end, myEpoch, 2, false)
+        end)
+        return true
+    end
+    local prevW = rec.guestW[pcAddr]
+    if prevW == nil or math.abs(wClamped - prevW) >= 0.10 or (wClamped <= 0.01 and prevW > 0.01) or (wClamped >= 0.99 and prevW < 0.99) then
+        rec.guestW[pcAddr] = wClamped
+        EnqueueGuestRpc(pc, function(qpc)
+            if IsActorAlive(ppvRef) then
+                pcall(function() qpc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { ppvRef }, { "BlendWeight", wStr }) end)
+            end
+        end, myEpoch, 1, false)
+        return true
+    end
+    return false
+end
+
+function Fog.EnsurePPV(kind, gs, loc, initWeight, myEpoch)
+    local rec = Fog.GetRec(kind)
+    if rec and IsActorAlive(rec.ppv) then return rec end
+    if not Ctx.SafeIsValid(gs) then return nil end
+
+    local matPath, matCacheKey, priority, settingsText = Fog.GetSpec(kind)
+    local matObj = LoadAssetCached(matPath, matCacheKey, "Material")
+    local ppvCls = StaticFindObject("/Script/Engine.PostProcessVolume")
+    local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    if (not Ctx.SafeIsValid(ppvCls)) or (not Ctx.SafeIsValid(gsStatics)) then return nil end
+
+    local xf = {
+        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+        Translation = { X = (loc and loc.X) or 0.0, Y = (loc and loc.Y) or 0.0, Z = (loc and loc.Z) or 0.0 },
+        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+    }
+    local mapOwner = GetMapLifetimeOwner(gs)
+    local ppv = nil
+    pcall(function()
+        local def = gsStatics:BeginDeferredActorSpawnFromClass(gs, ppvCls, xf, 1, mapOwner, 0)
+        if Ctx.SafeIsValid(def) then
+            pcall(function()
+                def.bReplicates = true
+                def.bAlwaysRelevant = true
+                def.bUnbound = true
+                def.bEnabled = true
+                def.Priority = priority
+                def.BlendWeight = initWeight or 1.0
+            end)
+            ppv = gsStatics:FinishSpawningActor(def, xf, 0)
+        end
+    end)
+    if not IsActorAlive(ppv) then return nil end
+    local okAddr, pAddr = pcall(function() return ppv:GetAddress() end)
+    if okAddr and pAddr then State.destroyedAddrs[pAddr] = nil end
+
+    pcall(function()
+        ppv.bUnbound = true
+        ppv.bEnabled = true
+        ppv.Priority = priority
+        ppv.BlendWeight = initWeight or 1.0
+    end)
+    local appliedText = false
+    pcall(function()
+        local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+        if Ctx.SafeIsValid(netLib) and netLib.SC2_SetVarFromText then
+            appliedText = (netLib:SC2_SetVarFromText(ppv, FName("Settings"), settingsText) == true)
+        end
+    end)
+    if (not appliedText) and Ctx.SafeIsValid(matObj) then
+        pcall(function()
+            local bindObj = matObj
+            if kind == "shinsi" then
+                local kml = StaticFindObject("/Script/Engine.Default__KismetMaterialLibrary")
+                if Ctx.SafeIsValid(kml) and kml.CreateDynamicMaterialInstance then
+                    local mid = kml:CreateDynamicMaterialInstance(gs, matObj, FName("MID_ShinsiFog"), 0)
+                    if Ctx.SafeIsValid(mid) then
+                        pcall(function() mid:SetScalarParameterValue(FName("BlendWeight"), 1.0) end)
+                        bindObj = mid
+                    end
+                end
+            end
+            ppv:AddOrUpdateBlendable(bindObj, 1.0)
+        end)
+    end
+
+    rec = {
+        ppv = ppv,
+        matObj = matObj,
+        isWide = false,
+        weight = initWeight or 1.0,
+        stack = 0,
+        zones = {},
+        hostW = initWeight or 1.0,
+        guestW = {},
+        syncedPCs = {},
+    }
+    Fog.SetRec(kind, rec)
+    LogAlwaysSafe("StageGimmick: CustomFog[%s] PostProcessVolume spawned (prio=%.1f, initW=%.2f, textSet=%s, mat=%s)",
+        kind, priority, initWeight or 1.0, tostring(appliedText), tostring(Ctx.SafeIsValid(matObj)))
+    return rec
+end
+
+function Fog.SyncHeightFogToGuest(pc, hf, density, myEpoch)
+    if (not IsActorAlive(pc)) or (not hf) or (not IsActorAlive(hf.actor)) or (not Ctx.SafeIsValid(hf.comp)) then return false end
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    local actorRef, compRef = hf.actor, hf.comp
+    local pcAddr = pc:GetAddress()
+    local dClamped = math.max(0.0, math.min(0.25, tonumber(density) or 0.0))
+    local dStr = string.format("%.4f", dClamped)
+    local firstTime = (hf.syncedPCs[pcAddr] ~= myEpoch)
+    if firstTime then
+        hf.syncedPCs[pcAddr] = myEpoch
+        hf.guestD[pcAddr] = dClamped
+        local pcRef = pc
+        DelayOnGameThread(220, function()
+            if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRef)) or (not IsActorAlive(actorRef)) or (not Ctx.SafeIsValid(compRef)) then return end
+            EnqueueGuestRpc(pcRef, function(qpc)
+                if not IsActorAlive(actorRef) or not Ctx.SafeIsValid(compRef) then return end
+                pcall(function()
+                    if Ctx.SafeIsValid(netLib) then
+                        qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { actorRef }, { "bEnabled", "true" })
+                    end
+                    qpc:ClientSC2Call(compRef, FName("SetFogDensity"), {}, { dStr })
+                    qpc:ClientSC2Call(compRef, FName("SetFogMaxOpacity"), {}, { "0.94" })
+                    qpc:ClientSC2Call(compRef, FName("SetStartDistance"), {}, { "50.0" })
+                    qpc:ClientSC2Call(compRef, FName("SetFogInscatteringColor"), {}, { "(R=0.28,G=0.32,B=0.36,A=1.0)" })
+                    qpc:ClientSC2Call(compRef, FName("SetVolumetricFog"), {}, { "true" })
+                    qpc:ClientSC2Call(compRef, FName("SetVolumetricFogExtinctionScale"), {}, { "3.5" })
+                    qpc:ClientSC2Call(compRef, FName("SetVolumetricFogDistance"), {}, { "2800.0" })
+                end)
+            end, myEpoch, 2, false)
+        end)
+        return true
+    end
+    local prevD = hf.guestD[pcAddr]
+    if prevD == nil or math.abs(dClamped - prevD) >= 0.015 or (dClamped <= 0.001 and prevD > 0.001) then
+        hf.guestD[pcAddr] = dClamped
+        EnqueueGuestRpc(pc, function(qpc)
+            if Ctx.SafeIsValid(compRef) then
+                pcall(function() qpc:ClientSC2Call(compRef, FName("SetFogDensity"), {}, { dStr }) end)
+            end
+        end, myEpoch, 1, false)
+        return true
+    end
+    return false
+end
+
+function Fog.EnsureHeightFog(gs, loc, initDensity, myEpoch)
+    local hf = State.heightFog
+    if hf and IsActorAlive(hf.actor) and Ctx.SafeIsValid(hf.comp) then return hf end
+    if not Ctx.SafeIsValid(gs) then return nil end
+
+    local existing = CountLiveActors("ExponentialHeightFog")
+    local actor, comp, spawned = nil, nil, false
+    local orig = nil
+    if #existing > 0 then
+        actor = existing[1]
+        pcall(function() comp = actor.Component end)
+        if IsActorAlive(actor) and Ctx.SafeIsValid(comp) then
+            orig = {
+                enabled = true,
+                density = 0.02,
+                maxOp = 1.0,
+                startDist = 0.0,
+                volFog = false,
+                volExt = 1.0,
+                volDist = 6000.0,
+                color = { R = 0.0, G = 0.0, B = 0.0, A = 1.0 },
+            }
+            pcall(function()
+                orig.enabled = (actor.bEnabled == true)
+                orig.density = tonumber(comp.FogDensity) or 0.02
+                orig.maxOp = tonumber(comp.FogMaxOpacity) or 1.0
+                orig.startDist = tonumber(comp.StartDistance) or 0.0
+                orig.volFog = (comp.bEnableVolumetricFog == true)
+                orig.volExt = tonumber(comp.VolumetricFogExtinctionScale) or 1.0
+                orig.volDist = tonumber(comp.VolumetricFogDistance) or 6000.0
+                local c = comp.FogInscatteringLuminance
+                if c then
+                    orig.color = { R = tonumber(c.R) or 0.0, G = tonumber(c.G) or 0.0, B = tonumber(c.B) or 0.0, A = tonumber(c.A) or 1.0 }
+                end
+            end)
+        end
+    end
+
+    if not IsActorAlive(actor) or not Ctx.SafeIsValid(comp) then
+        local hfCls = StaticFindObject("/Script/Engine.ExponentialHeightFog")
+        local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        if (not Ctx.SafeIsValid(hfCls)) or (not Ctx.SafeIsValid(gsStatics)) then return nil end
+        local xf = {
+            Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+            Translation = { X = (loc and loc.X) or 0.0, Y = (loc and loc.Y) or 0.0, Z = (loc and loc.Z) or 0.0 },
+            Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+        }
+        local mapOwner = GetMapLifetimeOwner(gs)
+        pcall(function()
+            local def = gsStatics:BeginDeferredActorSpawnFromClass(gs, hfCls, xf, 1, mapOwner, 0)
+            if Ctx.SafeIsValid(def) then
+                pcall(function()
+                    def.bReplicates = true
+                    def.bAlwaysRelevant = true
+                    def.bEnabled = true
+                end)
+                actor = gsStatics:FinishSpawningActor(def, xf, 0)
+            end
+        end)
+        if IsActorAlive(actor) then
+            local okAddr, hAddr = pcall(function() return actor:GetAddress() end)
+            if okAddr and hAddr then State.destroyedAddrs[hAddr] = nil end
+            pcall(function() comp = actor.Component end)
+            spawned = true
+        end
+    end
+    if not IsActorAlive(actor) or not Ctx.SafeIsValid(comp) then return nil end
+
+    pcall(function()
+        actor.bEnabled = true
+        comp:SetFogDensity(initDensity or 0.08)
+        comp:SetFogMaxOpacity(0.94)
+        comp:SetStartDistance(50.0)
+        comp:SetFogInscatteringColor({ R = 0.28, G = 0.32, B = 0.36, A = 1.0 })
+        comp:SetVolumetricFog(true)
+        comp:SetVolumetricFogExtinctionScale(3.5)
+        comp:SetVolumetricFogDistance(2800.0)
+    end)
+
+    hf = {
+        actor = actor,
+        comp = comp,
+        spawned = spawned,
+        orig = orig,
+        density = initDensity or 0.08,
+        hostD = initDensity or 0.08,
+        guestD = {},
+        syncedPCs = {},
+    }
+    State.heightFog = hf
+    LogAlwaysSafe("StageGimmick: CustomFog HeightFog ready (spawned=%s, initDensity=%.3f)", tostring(spawned), initDensity or 0.08)
+    return hf
+end
+
+function Fog.ActivateMapWide(kind, gi, gs, loc, isStart, myEpoch)
+    local rec = Fog.GetRec(kind)
+    local nextStack = (rec and rec.stack or 0) + 1
+    local targetW = isStart and 1.0 or math.min(1.0, 0.70 + (nextStack - 1) * 0.12)
+    local targetD = isStart and 0.11 or math.min(0.16, 0.08 + (nextStack - 1) * 0.025)
+
+    local wasActive = (rec ~= nil and IsActorAlive(rec.ppv))
+    rec = Fog.EnsurePPV(kind, gs, loc, targetW, myEpoch)
+    if not rec then return false end
+    rec.isWide = true
+    rec.stack = nextStack
+    rec.weight = targetW
+    rec.hostW = targetW
+    pcall(function()
+        rec.ppv.bEnabled = true
+        rec.ppv.bUnbound = true
+        rec.ppv.BlendWeight = targetW
+    end)
+
+    local hf = nil
+    if kind == "normal" then
+        hf = Fog.EnsureHeightFog(gs, loc, targetD, myEpoch)
+        if hf then
+            hf.density = targetD
+            hf.hostD = targetD
+            pcall(function()
+                hf.actor.bEnabled = true
+                hf.comp:SetFogDensity(targetD)
+            end)
+        end
+    end
+
+    if Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+        ForEachRemoteGuestPC(function(pc)
+            Fog.SyncPPVToGuest(pc, kind, rec, targetW, myEpoch)
+            if hf then Fog.SyncHeightFogToGuest(pc, hf, targetD, myEpoch) end
+        end)
+    end
+    if not wasActive then
+        PlayGlobal2DSound(gs, SFX_FOG_WIND_PATH, "sfxFogWindObj")
+    end
+    return true
+end
+
+function Fog.AddLocalZones(kind, gi, gs, baseLoc, rangeScale, count, myEpoch)
+    if not baseLoc then return 0 end
+    local rec = Fog.EnsurePPV(kind, gs, baseLoc, 0.0, myEpoch)
+    if not rec then return 0 end
+    local cnt = math.max(1, math.min(3, tonumber(count) or 1))
+    local rad = 1400.0 * (tonumber(rangeScale) or 1.0)
+    local wasEmpty = (#rec.zones == 0)
+    for i = 1, cnt do
+        local pLoc = OffsetLoc(baseLoc, i)
+        if pLoc then
+            rec.zones[#rec.zones + 1] = { X = pLoc.X or 0.0, Y = pLoc.Y or 0.0, Z = pLoc.Z or 0.0, rad = rad }
+        end
+    end
+    if kind == "normal" then
+        Fog.EnsureHeightFog(gs, baseLoc, 0.0, myEpoch)
+    end
+    if wasEmpty then
+        PlayGlobal2DSound(gs, SFX_FOG_WIND_PATH, "sfxFogWindObj")
+    end
+    Fog.Tick(gi, gs, myEpoch)
+    return cnt
+end
+
+function Fog.ComputeZoneWeight(zones, ploc)
+    if (not ploc) or (not zones) or #zones == 0 then return 0.0 end
+    local bestW = 0.0
+    for _, z in ipairs(zones) do
+        local dz = math.abs((ploc.Z or 0.0) - (z.Z or 0.0))
+        if dz <= 380.0 then
+            local dx = (ploc.X or 0.0) - (z.X or 0.0)
+            local dy = (ploc.Y or 0.0) - (z.Y or 0.0)
+            local d = math.sqrt(dx * dx + dy * dy)
+            local rad = z.rad or 1400.0
+            if d < rad then
+                local inner = rad * 0.65
+                local w = (d <= inner) and 1.0 or math.max(0.0, (rad - d) / math.max(1.0, rad - inner))
+                if w > bestW then bestW = w end
+            end
+        end
+    end
+    return bestW
+end
+
+function Fog.Tick(gi, gs, myEpoch)
+    local fn = State.fogNormal
+    local fs = State.fogShinsi
+    if (not fn) and (not fs) then return end
+    local hf = State.heightFog
+    local lp = GetLocalPawn(gi)
+    local lpLoc = IsActorAlive(lp) and GetActorLocSafe(lp) or nil
+    local isMultiHost = Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost()
+
+    local function updateOne(kind, rec)
+        if not rec or not IsActorAlive(rec.ppv) then return end
+        local hostTarget = rec.isWide and (rec.weight or 1.0) or Fog.ComputeZoneWeight(rec.zones, lpLoc)
+        if math.abs(hostTarget - (rec.hostW or -1.0)) >= 0.02 then
+            rec.hostW = hostTarget
+            pcall(function() rec.ppv.BlendWeight = hostTarget end)
+        end
+        if kind == "normal" and hf and IsActorAlive(hf.actor) and Ctx.SafeIsValid(hf.comp) then
+            local baseD = rec.isWide and (hf.density or 0.11) or 0.11
+            local hostD = rec.isWide and baseD or (baseD * hostTarget)
+            if (not rec.isWide) and hf.orig and (not hf.spawned) then
+                hostD = (hf.orig.density or 0.02) + (0.11 * hostTarget)
+            end
+            if math.abs(hostD - (hf.hostD or -1.0)) >= 0.004 then
+                hf.hostD = hostD
+                pcall(function() hf.comp:SetFogDensity(hostD) end)
+            end
+        end
+        if isMultiHost then
+            ForEachRemoteGuestPC(function(pc)
+                local gTarget = rec.weight or 1.0
+                if not rec.isWide then
+                    local gp = nil
+                    pcall(function() gp = pc:K2_GetPawn() end)
+                    if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+                    local gLoc = IsActorAlive(gp) and GetActorLocSafe(gp) or nil
+                    gTarget = Fog.ComputeZoneWeight(rec.zones, gLoc)
+                end
+                Fog.SyncPPVToGuest(pc, kind, rec, gTarget, myEpoch)
+                if kind == "normal" and hf and IsActorAlive(hf.actor) and Ctx.SafeIsValid(hf.comp) then
+                    local gD = rec.isWide and (hf.density or 0.11) or (0.11 * gTarget)
+                    if (not rec.isWide) and hf.orig and (not hf.spawned) then
+                        gD = (hf.orig.density or 0.02) + (0.11 * gTarget)
+                    end
+                    Fog.SyncHeightFogToGuest(pc, hf, gD, myEpoch)
+                end
+            end)
+        end
+    end
+
+    updateOne("normal", fn)
+    updateOne("shinsi", fs)
+end
+
+function Fog.SyncLateJoiner(pc, myEpoch)
+    if not IsActorAlive(pc) then return nil end
+    local parts = {}
+    local gp = nil
+    pcall(function() gp = pc:K2_GetPawn() end)
+    if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+    local gLoc = IsActorAlive(gp) and GetActorLocSafe(gp) or nil
+
+    for _, item in ipairs({ { "normal", State.fogNormal }, { "shinsi", State.fogShinsi } }) do
+        local kind, rec = item[1], item[2]
+        if rec and IsActorAlive(rec.ppv) then
+            local w = rec.isWide and (rec.weight or 1.0) or Fog.ComputeZoneWeight(rec.zones, gLoc)
+            Fog.SyncPPVToGuest(pc, kind, rec, w, myEpoch)
+            if kind == "normal" and State.heightFog then
+                local d = rec.isWide and (State.heightFog.density or 0.11) or (0.11 * w)
+                Fog.SyncHeightFogToGuest(pc, State.heightFog, d, myEpoch)
+            end
+            parts[#parts + 1] = (kind == "shinsi") and "shinsiFog" or "customFog"
+        end
+    end
+    return (#parts > 0) and table.concat(parts, ",") or nil
+end
+
+function Fog.Cleanup()
+    local removed = 0
+    local netLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2NetLibrary")
+    for _, kind in ipairs({ "normal", "shinsi" }) do
+        local rec = Fog.GetRec(kind)
+        if rec and IsActorAlive(rec.ppv) then
+            local ppvRef = rec.ppv
+            pcall(function()
+                ppvRef.BlendWeight = 0.0
+                ppvRef.bEnabled = false
+            end)
+            if Ctx.SafeIsValid(netLib) then
+                ForEachRemoteGuestPC(function(pc)
+                    EnqueueGuestRpc(pc, function(qpc)
+                        if IsActorAlive(ppvRef) then
+                            pcall(function()
+                                qpc:ClientSC2Call(netLib, FName("SC2_SetVarFromText"), { ppvRef }, { "BlendWeight", "0.0" })
+                                qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { ppvRef }, { "bEnabled", "false" })
+                            end)
+                        end
+                    end, -1, 2, false)
+                end, true)
+            end
+            DestroyActorSafe(ppvRef)
+            removed = removed + 1
+        end
+        Fog.SetRec(kind, nil)
+    end
+
+    local hf = State.heightFog
+    if hf and IsActorAlive(hf.actor) then
+        local actorRef, compRef = hf.actor, hf.comp
+        if hf.spawned then
+            pcall(function()
+                actorRef.bEnabled = false
+                if Ctx.SafeIsValid(compRef) then compRef:SetFogDensity(0.0) end
+            end)
+            ForEachRemoteGuestPC(function(pc)
+                EnqueueGuestRpc(pc, function(qpc)
+                    if IsActorAlive(actorRef) then
+                        pcall(function()
+                            if Ctx.SafeIsValid(netLib) then
+                                qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { actorRef }, { "bEnabled", "false" })
+                            end
+                            if Ctx.SafeIsValid(compRef) then
+                                qpc:ClientSC2Call(compRef, FName("SetFogDensity"), {}, { "0.0" })
+                            end
+                        end)
+                    end
+                end, -1, 2, false)
+            end, true)
+            DestroyActorSafe(actorRef)
+            removed = removed + 1
+        elseif hf.orig and Ctx.SafeIsValid(compRef) then
+            local o = hf.orig
+            pcall(function()
+                actorRef.bEnabled = o.enabled
+                compRef:SetFogDensity(o.density)
+                compRef:SetFogMaxOpacity(o.maxOp)
+                compRef:SetStartDistance(o.startDist)
+                compRef:SetFogInscatteringColor(o.color)
+                compRef:SetVolumetricFog(o.volFog)
+                compRef:SetVolumetricFogExtinctionScale(o.volExt)
+                compRef:SetVolumetricFogDistance(o.volDist)
+            end)
+            local dStr = string.format("%.5f", o.density or 0.02)
+            local opStr = string.format("%.3f", o.maxOp or 1.0)
+            local sdStr = string.format("%.1f", o.startDist or 0.0)
+            local colStr = string.format("(R=%.3f,G=%.3f,B=%.3f,A=%.3f)", o.color.R or 0, o.color.G or 0, o.color.B or 0, o.color.A or 1)
+            local vfStr = o.volFog and "true" or "false"
+            local veStr = string.format("%.3f", o.volExt or 1.0)
+            local vdStr = string.format("%.1f", o.volDist or 6000.0)
+            local enStr = o.enabled and "true" or "false"
+            ForEachRemoteGuestPC(function(pc)
+                EnqueueGuestRpc(pc, function(qpc)
+                    if IsActorAlive(actorRef) and Ctx.SafeIsValid(compRef) then
+                        pcall(function()
+                            if Ctx.SafeIsValid(netLib) then
+                                qpc:ClientSC2Call(netLib, FName("SC2_SetBoolByName"), { actorRef }, { "bEnabled", enStr })
+                            end
+                            qpc:ClientSC2Call(compRef, FName("SetFogDensity"), {}, { dStr })
+                            qpc:ClientSC2Call(compRef, FName("SetFogMaxOpacity"), {}, { opStr })
+                            qpc:ClientSC2Call(compRef, FName("SetStartDistance"), {}, { sdStr })
+                            qpc:ClientSC2Call(compRef, FName("SetFogInscatteringColor"), {}, { colStr })
+                            qpc:ClientSC2Call(compRef, FName("SetVolumetricFog"), {}, { vfStr })
+                            qpc:ClientSC2Call(compRef, FName("SetVolumetricFogExtinctionScale"), {}, { veStr })
+                            qpc:ClientSC2Call(compRef, FName("SetVolumetricFogDistance"), {}, { vdStr })
+                        end)
+                    end
+                end, -1, 2, false)
+            end, true)
+        end
+    end
+    State.heightFog = nil
+    State.ppDistFogObj = nil
+    State.ppShinsiMistObj = nil
+    State.sfxFogWindObj = nil
+    return removed
 end
 
 local function CollectFloorTiles(gs)
@@ -3265,19 +4752,15 @@ local function ComputeMeshScaleForTarget(mesh, targetHalfExtent, minScale, maxSc
     return s, bx, by, bz
 end
 
--- Destroys a replicated StaticMeshActor cleanly on Host AND hides/shrinks it immediately on all Vanilla Guests
--- before UE5 closes its actor channel (prevents lingering crystals/mushrooms on Guests across GoalLevel / Base transitions!).
+-- Destroys a replicated StaticMeshActor cleanly on Host AND hides it immediately on all Vanilla Guests
+-- (including transitioning Guests via includeLoading=true) before UE5 closes its actor channel!
 local function DestroyDecorActorSynced(actor)
     if not IsActorAlive(actor) then return false end
     local smc = nil
     pcall(function() smc = actor.StaticMeshComponent end)
     ForEachRemoteGuestPC(function(pc)
         pcall(function() pc:ClientSC2Call(actor, FName("SetActorHiddenInGame"), {}, { "true" }) end)
-        pcall(function() pc:ClientSC2Call(actor, FName("SetActorScale3D"), {}, { "(X=0.0,Y=0.0,Z=0.0)" }) end)
-        if Ctx.SafeIsValid(smc) then
-            pcall(function() pc:ClientSC2Call(smc, FName("SetVisibility"), {}, { "false", "true" }) end)
-        end
-    end)
+    end, true)
     pcall(function() actor:SetActorHiddenInGame(true) end)
     pcall(function() actor:SetActorScale3D({ X = 0.0, Y = 0.0, Z = 0.0 }) end)
     if Ctx.SafeIsValid(smc) then
@@ -3285,7 +4768,7 @@ local function DestroyDecorActorSynced(actor)
         pcall(function() smc:SetHiddenInGame(true, true) end)
         pcall(function() smc:SetStaticMesh(nil) end)
     end
-    pcall(function() actor:K2_DestroyActor() end)
+    DestroyActorSafe(actor)
     return true
 end
 
@@ -3367,7 +4850,7 @@ local function SpawnReplicatedDecorMesh(gs, smCls, gsStatics, mapOwner, mesh, lo
                     end
                     pcall(function() qpc:ClientSC2Call(smcRef, FName("SetVisibility"), {}, { "true", "true" }) end)
                 end
-            end, myEpoch, 5)
+            end, myEpoch, 5, true)
         end)
     end)
     return spawned, okSet, smc
@@ -4060,13 +5543,23 @@ local function PumpGuestVineStream(gi, gs, optTargetPC, forceNow)
                     Translation = { X = t.cornerX, Y = t.cornerY, Z = t.z },
                     Scale3D = { X = wScale, Y = wScale, Z = 1.0 },
                 }
+                local vLoc = { X = t.cornerX, Y = t.cornerY, Z = t.z }
                 EnqueueGuestRpc(pc, function(qpc)
                     local gsNow = Ctx.GetGameState()
                     local stillOn = true
                     pcall(function() if Ctx.SafeIsValid(gsNow) then stillOn = (gsNow.Level_SC1_Vine == true) end end)
                     if not stillOn then return end
-                    pcall(function() qpc:ClientSC2Spawn(vineCls, xf, FName("StartVine"), {}, {}) end)
-                end, myEpoch, 1)
+                    local okSp = pcall(function() qpc:ClientSC2Spawn(vineCls, xf, FName("StartVine"), {}, {}) end)
+                    if okSp then
+                        local qAddr = qpc:GetAddress()
+                        local locs = State.guestVineSpawnedLocs[qAddr]
+                        if not locs then
+                            locs = {}
+                            State.guestVineSpawnedLocs[qAddr] = locs
+                        end
+                        locs[#locs + 1] = vLoc
+                    end
+                end, myEpoch, 1, true)
                 sentThisBurst = sentThisBurst + 1
                 st.totalSent = st.totalSent + 1
                 queuedTotal = queuedTotal + 1
@@ -4082,7 +5575,7 @@ local function PumpGuestVineStream(gi, gs, optTargetPC, forceNow)
                     if Ctx.SafeIsValid(gsNow) then
                         pcall(function() qpc:ClientSC2Call(kml, FName("SetScalarParameterValue"), { gsNow, mpcMain }, { "SC1Vine", "1.00" }) end)
                     end
-                end, myEpoch, 1)
+                end, myEpoch, 1, true)
             end
         end
     end
@@ -4093,6 +5586,54 @@ local function PumpGuestVineStream(gi, gs, optTargetPC, forceNow)
         ForEachRemoteGuestPC(processGuest)
     end
     return queuedTotal
+end
+
+-- Spawns up to 14 replicated Higanbana flower StaticMeshActors on non-DLC stages when at least one ready Guest is present.
+-- Safe to call both at initial bloom AND later when the first initial party Guest finishes loading!
+function GuestSync.BackfillGuestVineFlowers(gi, gs, myEpoch)
+    if State.guestVineDecorSpawned then return 0 end
+    if not Ctx.SafeIsValid(gi) then gi = Ctx.GetGameInstance() end
+    if (not M.CanRun(gi)) or ((tonumber(gi.CurrentLevel) or 0) == 16) then return 0 end
+    if not HasRemoteGuests(gi) then return 0 end
+    if not Ctx.SafeIsValid(gs) then gs = Ctx.GetGameState() end
+    if not Ctx.SafeIsValid(gs) then return 0 end
+    local geo = (State.wideVineStream and State.wideVineStream.geo) or CollectAllMapGeometry(gs)
+    local allTiles = (geo and geo.floors) or {}
+    local totalTiles = #allTiles
+    if totalTiles == 0 then return 0 end
+    local fMeshes = EnsureHiganbanaFlowerMeshes()
+    local fMesh1 = (#fMeshes > 0) and fMeshes[1].mesh or nil
+    local fBaseScale = (#fMeshes > 0 and fMeshes[1].scale) and fMeshes[1].scale.X or 1.6
+    if not Ctx.SafeIsValid(fMesh1) then return 0 end
+    local smCls = StaticFindObject("/Script/Engine.StaticMeshActor")
+    local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    if (not Ctx.SafeIsValid(smCls)) or (not Ctx.SafeIsValid(gsStatics)) then return 0 end
+
+    State.guestVineDecorSpawned = true
+    local mapOwner = GetMapLifetimeOwner(gs)
+    local flowerBudget = math.min(totalTiles, 14)
+    local step = math.max(1, math.floor(totalTiles / flowerBudget))
+    local gMs = 80
+    local guestFlowers = 0
+    for idx = 1, totalTiles, step do
+        if guestFlowers >= flowerBudget then break end
+        guestFlowers = guestFlowers + 1
+        local t = allTiles[idx]
+        DelayOnGameThread(gMs, function()
+            if State.levelEpoch ~= myEpoch then return end
+            local gsNow = Ctx.GetGameState()
+            if not Ctx.SafeIsValid(gsNow) then return end
+            local scVal = fBaseScale * 1.45
+            local sc = { X = scVal, Y = scVal, Z = scVal }
+            local sp = { X = t.cx, Y = t.cy, Z = t.z }
+            local spawned = SpawnReplicatedDecorMesh(gsNow, smCls, gsStatics, mapOwner, fMesh1, sp, math.random() * 6.283185, sc, myEpoch, nil)
+            if Ctx.SafeIsValid(spawned) then
+                State.guestVineFlowers[#State.guestVineFlowers + 1] = spawned
+            end
+        end)
+        gMs = gMs + 95
+    end
+    return guestFlowers
 end
 
 local function TriggerHigurashiVineAt(gi, gs, magLoc, r, curLvl)
@@ -4155,31 +5696,7 @@ local function TriggerHigurashiVineAt(gi, gs, magLoc, r, curLvl)
             --    100% visible to all Guests & Late Joiners at every camera angle!)
             -- 2) Pre-warm & proximity-stream non-replicated BP_Higurashi_Vine_C around EVERY Guest's live position!
             local hasGuests = HasRemoteGuests(gi)
-            local guestFlowers = 0
-            if hasGuests and (not State.guestVineDecorSpawned) and Ctx.SafeIsValid(fMesh1) and totalTiles > 0 then
-                State.guestVineDecorSpawned = true
-                local smCls = StaticFindObject("/Script/Engine.StaticMeshActor")
-                local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-                local mapOwner = GetMapLifetimeOwner(gs)
-                if Ctx.SafeIsValid(smCls) and Ctx.SafeIsValid(gsStatics) then
-                    local flowerBudget = math.min(totalTiles, 14)
-                    local step = math.max(1, math.floor(totalTiles / flowerBudget))
-                    local gMs = 80
-                    for idx = 1, totalTiles, step do
-                        if guestFlowers >= flowerBudget then break end
-                        guestFlowers = guestFlowers + 1
-                        local t = allTiles[idx]
-                        DelayOnGameThread(gMs, function()
-                            if State.levelEpoch ~= myEpoch then return end
-                            local scVal = fBaseScale * 1.45
-                            local sc = { X = scVal, Y = scVal, Z = scVal }
-                            local sp = { X = t.cx, Y = t.cy, Z = t.z }
-                            SpawnReplicatedDecorMesh(gs, smCls, gsStatics, mapOwner, fMesh1, sp, math.random() * 6.283185, sc, myEpoch, nil)
-                        end)
-                        gMs = gMs + 95
-                    end
-                end
-            end
+            local guestFlowers = GuestSync.BackfillGuestVineFlowers(gi, gs, myEpoch)
 
             LogAlwaysSafe("StageGimmick: Proximity Higanbana active (totalTiles=%d, initVines=%d, initFlowers=%d, guestStream=%s, guestFlowers=%d)",
                 totalTiles, vineAdded, flowerAdded, tostring(hasGuests), guestFlowers)
@@ -4999,6 +6516,7 @@ local function SpawnGlassSynced(gi, gs, loc, owner, count, offsetBaseIdx)
             local fldCls = nil
             if Ctx.SafeIsValid(newField) then
                 TrackLiveZoneActor("glass", newField)
+                State.glassFieldBornAt[newField:GetAddress()] = os.clock()
                 pcall(function() fldCls = newField:GetClass() end)
             end
             if not Ctx.SafeIsValid(fldCls) then
@@ -5009,6 +6527,7 @@ local function SpawnGlassSynced(gi, gs, loc, owner, count, offsetBaseIdx)
             SpawnGlassFloorCrystals(gi, gs, newField, pLoc, isWide and MAP_WIDE_RADIUS or (baseGlassR * r), isWide)
             local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", pLoc.X, pLoc.Y, pLoc.Z)
             BroadcastGameStateCall(gs, "SpawnMapGimick_Level7_Glass", { gs }, { locStr })
+            ForEachRemoteGuestPC(function(pc) GuestSync.MarkFieldSeen(pc, "glass", pLoc) end)
             if i == 1 then
                 -- Vanilla SpawnMapGimick_Level7_Glass uses 3D Attenuation_3x3Room+Around (~20m max).
                 -- Play 2D for Host too when field deploys far away (e.g. Map-Wide stage start at map center or distant Guest Magatama)!
@@ -5098,6 +6617,7 @@ local function SpawnMashroomSynced(gi, gs, loc, owner, count, offsetBaseIdx)
             -- (no synthetic glowing 3D mushroom blobs glued to corridor walls/floors!)
             local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", pLoc.X, pLoc.Y, pLoc.Z)
             BroadcastGameStateCall(gs, "SpawnMapGimick_Level8_Mashroom", { gs }, { locStr })
+            ForEachRemoteGuestPC(function(pc) GuestSync.MarkFieldSeen(pc, "mash", pLoc) end)
             if i == 1 then
                 -- Vanilla BP_Level8_MashroomArea plays 3D Light_Mashoroom_Meta at pLoc; ensure Host & distant Guests hear Map-Wide start/far spawns!
                 local hostNear = IsLocalHostNearLoc(gi, pLoc, 1200.0)
@@ -5134,7 +6654,7 @@ local function TrimNewActorsToLimit(className, knownMap, allowedNew)
                 if className == "BP_Shadow_C" and a.Despawn then
                     pcall(function() a:Despawn() end)
                 end
-                pcall(function() a:K2_DestroyActor() end)
+                DestroyActorSafe(a)
                 removed = removed + 1
             end
         end
@@ -5429,6 +6949,7 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
 
     if mode == 0 then
         State.exploadMashPlacedEpoch = myEpoch
+        State.exploadMashSpawnDoneEpoch = myEpoch
         for _, em in ipairs(CountLiveActors("BP_ExploadMashroom_C")) do
             ApplyRangeOrOffToActor(em, "expload_mash", curLvl)
         end
@@ -5436,10 +6957,12 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
     end
     if mode == 1 and curLvl ~= 11 then
         State.exploadMashPlacedEpoch = myEpoch
+        State.exploadMashSpawnDoneEpoch = myEpoch
         return
     end
     if mode == 1 and curLvl == 11 and reqCnt == 0 then
         State.exploadMashPlacedEpoch = myEpoch
+        State.exploadMashSpawnDoneEpoch = myEpoch
         for _, em in ipairs(CountLiveActors("BP_ExploadMashroom_C")) do
             ApplyRangeOrOffToActor(em, "expload_mash", curLvl)
         end
@@ -5483,31 +7006,36 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
     end
 
     -- If Level 8 vanilla hubs already exceed user's custom count, trim excess evenly (farthest first)
+    -- Never sort invalid/nil-location actors first (use math.huge so live pumpkins are never trimmed in favor of dead ones!).
     if reqCnt > 0 and #existing > reqCnt then
         local ordered = {}
         for _, em in ipairs(existing) do
             local el = GetActorLocSafe(em)
-            local d2 = (el and startLoc) and DistSq2D(el, startLoc) or 0.0
+            local d2 = (el and startLoc) and DistSq2D(el, startLoc) or (el and 0.0 or math.huge)
             ordered[#ordered + 1] = { actor = em, loc = el, d2 = d2 }
         end
         table.sort(ordered, function(a, b) return a.d2 < b.d2 end)
         local trimmed = 0
         for i = reqCnt + 1, #ordered do
             local rec = ordered[i]
-            if Ctx.SafeIsValid(rec.actor) then
+            if IsActorAlive(rec.actor) then
                 local cls = nil
                 pcall(function() cls = rec.actor:GetClass() end)
                 if Ctx.SafeIsValid(cls) and rec.loc then
                     State.removedVanillaExpload[#State.removedVanillaExpload + 1] = { cls = cls, loc = rec.loc }
                 end
                 BroadcastActorEvent(rec.actor, "K2_DestroyActor", {}, {})
-                pcall(function() rec.actor:K2_DestroyActor() end)
+                DestroyActorSafe(rec.actor)
                 if Ctx.SafeIsValid(cls) and rec.loc then
                     local cRef, lRef = cls, rec.loc
                     DelayOnGameThread(250, function()
                         if State.levelEpoch == myEpoch then
                             ForEachRemoteGuestPC(function(pc)
-                                pc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("K2_DestroyActor"), {}, {})
+                                EnqueueGuestRpc(pc, function(qpc)
+                                    if Ctx.SafeIsValid(cRef) then
+                                        pcall(function() qpc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("K2_DestroyActor"), {}, {}) end)
+                                    end
+                                end, myEpoch, 1, false)
                             end)
                         end
                     end)
@@ -5516,10 +7044,11 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
             end
         end
         for i = 1, reqCnt do
-            if Ctx.SafeIsValid(ordered[i].actor) then
+            if IsActorAlive(ordered[i].actor) then
                 ApplyRangeOrOffToActor(ordered[i].actor, "expload_mash", curLvl)
             end
         end
+        State.exploadMashSpawnDoneEpoch = myEpoch
         LogAlwaysSafe("StageGimmick: ExploadMashroom trimmed %d -> %d (lvl=%d)", #existing, reqCnt, curLvl)
         Ctx.Notify(T("[숲의 마을 기믹] 구역 폭발 버섯(호박) %d개로 조정", reqCnt), 0)
         return
@@ -6304,6 +7833,7 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
     end
     local needed = math.max(0, targetTotal - #existing)
     if needed <= 0 then
+        State.exploadMashSpawnDoneEpoch = myEpoch
         for _, em in ipairs(existing) do ApplyRangeOrOffToActor(em, "expload_mash", curLvl) end
         return
     end
@@ -6355,18 +7885,25 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
         end
     end
 
-    if #picks == 0 then return end
+    if #picks == 0 then
+        State.exploadMashSpawnDoneEpoch = myEpoch
+        return
+    end
 
     local r = M.GetRangeScale()
     local batchSize = 5
     local waveMs = 40
+    local lastStart = 1 + math.floor((#picks - 1) / batchSize) * batchSize
     for startI = 1, #picks, batchSize do
         local sI = startI
         local eI = math.min(#picks, startI + batchSize - 1)
         DelayOnGameThread(waveMs, function()
             if State.levelEpoch ~= myEpoch then return end
             local gsNow = Ctx.GetGameState()
-            if not Ctx.SafeIsValid(gsNow) then return end
+            if not Ctx.SafeIsValid(gsNow) then
+                if sI == lastStart then State.exploadMashSpawnDoneEpoch = myEpoch end
+                return
+            end
             for k = sI, eI do
                 local loc = picks[k]
                 -- Scaled pumpkin cluster (1.10x on 180cm corridors, 1.25x on 230cm corridors) with compensated trigger/damage bounds!
@@ -6410,6 +7947,9 @@ local function SpawnExploadMashroomsForStage(gi, gs, myEpoch, attempt)
                     CacheExploadPod(sp, loc, r)
                 end
             end
+            if sI == lastStart then
+                State.exploadMashSpawnDoneEpoch = myEpoch
+            end
         end)
         waveMs = waveMs + 65
     end
@@ -6446,10 +7986,12 @@ local function SpawnMapWideStartFields(gi, gs, myEpoch, attempt)
     if not Ctx.SafeIsValid(gs) then return end
 
     local s = M.GetSettings()
-    local wantGlassStart = (ClampInt(s.globalGlass, 0, 2, 0) == 2) and (tonumber(s.enGlass) ~= 0)
-    local wantMashStart  = (ClampInt(s.globalMashroom, 0, 2, 0) == 2) and (tonumber(s.enMashroom) ~= 0)
-    local wantVineStart  = (ClampInt(s.globalVine, 0, 1, 0) >= 1) and (tonumber(s.enVine) ~= 0)
-    if (not wantGlassStart) and (not wantMashStart) and (not wantVineStart) then
+    local wantGlassStart  = (ClampInt(s.globalGlass, 0, 2, 0) == 2) and (tonumber(s.enGlass) ~= 0)
+    local wantMashStart   = (ClampInt(s.globalMashroom, 0, 2, 0) == 2) and (tonumber(s.enMashroom) ~= 0)
+    local wantVineStart   = (ClampInt(s.globalVine, 0, 1, 0) >= 1) and (tonumber(s.enVine) ~= 0)
+    local wantFogStart    = (ClampInt(s.enCustomFog, 0, 3, 0) == 3)
+    local wantShinsiStart = (ClampInt(s.enShinsiFog, 0, 3, 0) == 3)
+    if (not wantGlassStart) and (not wantMashStart) and (not wantVineStart) and (not wantFogStart) and (not wantShinsiStart) then
         State.mapWideStartEpoch = myEpoch
         return
     end
@@ -6521,6 +8063,20 @@ local function SpawnMapWideStartFields(gi, gs, myEpoch, attempt)
             else
                 allOk = false
             end
+        end
+    end
+    if wantFogStart then
+        if Fog.ActivateMapWide("normal", gi, gs, centerLoc, true, myEpoch) then
+            fired[#fired + 1] = T("일반안개(상시)")
+        else
+            allOk = false
+        end
+    end
+    if wantShinsiStart then
+        if Fog.ActivateMapWide("shinsi", gi, gs, centerLoc, true, myEpoch) then
+            fired[#fired + 1] = T("신자안개(상시)")
+        else
+            allOk = false
         end
     end
 
@@ -6707,6 +8263,41 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
             end
         end
         local ghostCls = LoadAssetCached("/Game/BluePrints/Enemy/Level4_Ghost/BP_Level4_Ghost.BP_Level4_Ghost_C", nil)
+        local function enqueueGhostSpawnToPC(pc, ghostXf, gLoc)
+            if not IsActorAlive(pc) or not Ctx.SafeIsValid(ghostCls) then return end
+            local isLoc = false
+            pcall(function() isLoc = (pc:IsLocalController() == true) end)
+            if isLoc then
+                pcall(function() pc:ClientSC2Spawn(ghostCls, ghostXf, FName(""), {}, {}) end)
+                return
+            end
+            if not GuestSync.IsPcReady(pc) then return end
+            local pcAddr = pc:GetAddress()
+            GuestSync.Prewarm(pc, gi, myEpoch)
+            GuestSync.MarkFieldSeen(pc, "ghost", gLoc)
+            local nowG = os.clock()
+            local readyAt = State.guestPrewarmReadyAt[pcAddr] or 0.0
+            local clsRef = ghostCls
+            local pcRef = pc
+            if nowG < readyAt then
+                local waitMs = math.max(80, math.floor((readyAt - nowG) * 1000.0 + 40.0))
+                DelayOnGameThread(waitMs, function()
+                    if State.levelEpoch == myEpoch and IsActorAlive(pcRef) and Ctx.SafeIsValid(clsRef) then
+                        EnqueueGuestRpc(pcRef, function(qpc)
+                            if Ctx.SafeIsValid(clsRef) then
+                                pcall(function() qpc:ClientSC2Spawn(clsRef, ghostXf, FName(""), {}, {}) end)
+                            end
+                        end, myEpoch, 1, false)
+                    end
+                end)
+            else
+                EnqueueGuestRpc(pcRef, function(qpc)
+                    if Ctx.SafeIsValid(clsRef) then
+                        pcall(function() qpc:ClientSC2Spawn(clsRef, ghostXf, FName(""), {}, {}) end)
+                    end
+                end, myEpoch, 1, false)
+            end
+        end
         local function spawnGhostInFrontOfPawn(targetP, numSpawns)
             if (not Ctx.SafeIsValid(ghostCls)) or (not Ctx.SafeIsValid(targetP)) then return 0 end
             local baseLoc = GetActorLocSafe(targetP)
@@ -6738,9 +8329,7 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
                 }
                 if type(pcs) == "table" then
                     for _, pc in ipairs(pcs) do
-                        if Ctx.SafeIsValid(pc) then
-                            pcall(function() pc:ClientSC2Spawn(ghostCls, ghostXf, FName(""), {}, {}) end)
-                        end
+                        enqueueGhostSpawnToPC(pc, ghostXf, gLoc)
                     end
                 end
                 made = made + 1
@@ -6786,24 +8375,29 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
                     }
                     if type(pcs) == "table" then
                         for _, pc in ipairs(pcs) do
-                            if Ctx.SafeIsValid(pc) then pcall(function() pc:ClientSC2Spawn(ghostCls, ghostXf, FName(""), {}, {}) end) end
+                            enqueueGhostSpawnToPC(pc, ghostXf, gLoc)
                         end
                     end
                     spawned = spawned + 1
                 end
             end
         else
+            ForEachRemoteGuestPC(function(pc) GuestSync.Prewarm(pc, gi, myEpoch) end)
             for i = 1, cnt do
                 local pLoc = OffsetLoc(magLoc, i)
                 -- Host/Solo taker: Spawn at 1.0x scale; ReceiveBeginPlay places in front of Host & calls SC2_SpawnOnOtherPCs0!
                 local gObj = SpawnActorClassAt(gs or gi, "/Game/BluePrints/Enemy/Level4_Ghost/BP_Level4_Ghost.BP_Level4_Ghost_C", pLoc, 1.0, true)
-                if Ctx.SafeIsValid(gObj) then spawned = spawned + 1 end
+                if Ctx.SafeIsValid(gObj) then
+                    spawned = spawned + 1
+                    local actualLoc = GetActorLocSafe(gObj) or pLoc
+                    ForEachRemoteGuestPC(function(pc) GuestSync.MarkFieldSeen(pc, "ghost", actualLoc) end)
+                end
             end
         end
         if spawned > 0 then fired[#fired + 1] = wideGhost and T("유령(전역)") or T("유령x%d", spawned) end
     end
 
-    -- 4) Level 1 School Bell (non-replicated -> BroadcastActorSpawn to vanilla guests; no visual mesh so scale affects ONLY AreaCollision!)
+    -- 4) Level 1 School Bell (non-replicated -> pre-warm + queued ClientSC2Spawn to vanilla guests; scale affects ONLY AreaCollision!)
     local wideBell = IsKindMapWide("bell")
     local wantBell = ((s.enBell == 2) or (wideBell and s.enBell ~= 0)) and (not vanillaBellSpawned)
     if wantBell then
@@ -6813,7 +8407,38 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
             local bellCls = nil
             pcall(function() bellCls = bell:GetClass() end)
             if Ctx.SafeIsValid(bellCls) then
-                BroadcastActorSpawn(bellCls, magLoc, { X = guestBellScale, Y = guestBellScale, Z = guestBellScale })
+                local bellXf = {
+                    Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                    Translation = { X = magLoc.X or 0.0, Y = magLoc.Y or 0.0, Z = magLoc.Z or 0.0 },
+                    Scale3D = { X = guestBellScale, Y = guestBellScale, Z = guestBellScale },
+                }
+                local clsRef = bellCls
+                ForEachRemoteGuestPC(function(pc)
+                    local pcAddr = pc:GetAddress()
+                    GuestSync.Prewarm(pc, gi, myEpoch)
+                    GuestSync.MarkFieldSeen(pc, "bell", magLoc)
+                    local nowB = os.clock()
+                    local readyAt = State.guestPrewarmReadyAt[pcAddr] or 0.0
+                    local pcRef = pc
+                    if nowB < readyAt then
+                        local waitMs = math.max(80, math.floor((readyAt - nowB) * 1000.0 + 40.0))
+                        DelayOnGameThread(waitMs, function()
+                            if State.levelEpoch == myEpoch and IsActorAlive(pcRef) and Ctx.SafeIsValid(clsRef) then
+                                EnqueueGuestRpc(pcRef, function(qpc)
+                                    if Ctx.SafeIsValid(clsRef) then
+                                        pcall(function() qpc:ClientSC2Spawn(clsRef, bellXf, FName(""), {}, {}) end)
+                                    end
+                                end, myEpoch, 1, false)
+                            end
+                        end)
+                    else
+                        EnqueueGuestRpc(pcRef, function(qpc)
+                            if Ctx.SafeIsValid(clsRef) then
+                                pcall(function() qpc:ClientSC2Spawn(clsRef, bellXf, FName(""), {}, {}) end)
+                            end
+                        end, myEpoch, 1, false)
+                    end
+                end)
             end
             ApplyRangeOrOffToActor(bell, "bell", curLvl)
             fired[#fired + 1] = wideBell and T("종소리(전역)") or T("종소리")
@@ -6875,6 +8500,31 @@ local function TriggerMagatamaGimmicks(gi, gs, magAmount, takerPawn, preCounts, 
         end)
     end
 
+    -- 9) Custom Fog Gimmicks (Normal Fog & Shinshi Mist Fog — Local Zone or Map-Wide stacking on Magatama pickup!)
+    local fogMode = ClampInt(s.enCustomFog, 0, 3, 0)
+    if fogMode == 1 then
+        local added = Fog.AddLocalZones("normal", gi, gs, magLoc, r, s.fieldSpawnCount, myEpoch)
+        if added > 0 then
+            fired[#fired + 1] = (added > 1) and T("일반안개x%d", added) or T("일반안개(지대)")
+        end
+    elseif fogMode == 2 then
+        if Fog.ActivateMapWide("normal", gi, gs, magLoc, false, myEpoch) then
+            fired[#fired + 1] = T("일반안개(전역)")
+        end
+    end
+
+    local shinsiMode = ClampInt(s.enShinsiFog, 0, 3, 0)
+    if shinsiMode == 1 then
+        local added = Fog.AddLocalZones("shinsi", gi, gs, magLoc, r, s.fieldSpawnCount, myEpoch)
+        if added > 0 then
+            fired[#fired + 1] = (added > 1) and T("신자안개x%d", added) or T("신자안개(지대)")
+        end
+    elseif shinsiMode == 2 then
+        if Fog.ActivateMapWide("shinsi", gi, gs, magLoc, false, myEpoch) then
+            fired[#fired + 1] = T("신자안개(전역)")
+        end
+    end
+
     if #fired > 0 then
         local summary = table.concat(fired, ", ")
         LogAlwaysSafe("StageGimmick Magatama#%d (lvl=%d, multi=%s, scale=%d%%): %s",
@@ -6886,7 +8536,7 @@ end
 local MPC_FALLBACK_RADII = { "Radius_1", "Radius_2", "Radius_3", "Radius_4", "Radius_5" }
 local MPC_FALLBACK_POS   = { "MaskPosition_1", "MaskPosition_2", "MaskPosition_3", "MaskPosition_4", "MaskPosition_5" }
 
-local function ZeroAllFieldMpcs(gs)
+local function ZeroAllFieldMpcs(gs, optEpoch, includeLoading)
     local kml = StaticFindObject("/Script/Engine.Default__KismetMaterialLibrary")
     if (not Ctx.SafeIsValid(kml)) or (not Ctx.SafeIsValid(gs)) then return end
     local zeroCol = { R = 0.0, G = 0.0, B = 0.0, A = 0.0 }
@@ -6900,14 +8550,14 @@ local function ZeroAllFieldMpcs(gs)
             if type(list) == "table" and #list > 0 then
                 for _, rec in ipairs(list) do
                     pcall(function() kml:SetScalarParameterValue(gs, mpc, rec.fname, 0.0) end)
-                    BroadcastMpcScalarToGuests(kml, mpc, kind, rec.nameStr, 0.0, true)
+                    BroadcastMpcScalarToGuests(kml, mpc, kind, rec.nameStr, 0.0, true, optEpoch, includeLoading)
                     sentAny = true
                 end
             end
             if not sentAny then
                 for _, nm in ipairs(MPC_FALLBACK_RADII) do
                     pcall(function() kml:SetScalarParameterValue(gs, mpc, FName(nm), 0.0) end)
-                    BroadcastMpcScalarToGuests(kml, mpc, kind, nm, 0.0, true)
+                    BroadcastMpcScalarToGuests(kml, mpc, kind, nm, 0.0, true, optEpoch, includeLoading)
                 end
             end
             for _, pnm in ipairs(MPC_FALLBACK_POS) do
@@ -6918,9 +8568,9 @@ local function ZeroAllFieldMpcs(gs)
     local mpcMain = StaticFindObject(MPC_MAIN_PATH)
     if Ctx.SafeIsValid(mpcMain) then
         pcall(function() kml:SetScalarParameterValue(gs, mpcMain, FName("SC1Vine"), 0.0) end)
-        BroadcastMpcScalarToGuests(kml, mpcMain, "main", "SC1Vine", 0.0, true)
+        BroadcastMpcScalarToGuests(kml, mpcMain, "main", "SC1Vine", 0.0, true, optEpoch, includeLoading)
         pcall(function() kml:SetScalarParameterValue(gs, mpcMain, FName("MapGimic"), 0.0) end)
-        BroadcastMpcScalarToGuests(kml, mpcMain, "main", "MapGimic", 0.0, true)
+        BroadcastMpcScalarToGuests(kml, mpcMain, "main", "MapGimic", 0.0, true, optEpoch, includeLoading)
     end
 end
 
@@ -6952,11 +8602,11 @@ local function StopAndDestroyFieldActor(a, kind)
             end
         end)
     end
-    BroadcastActorEvent(a, "Despawn", {}, {})
-    BroadcastActorEvent(a, "K2_DestroyActor", {}, {})
+    BroadcastActorEvent(a, "Despawn", {}, {}, -1, true)
+    BroadcastActorEvent(a, "K2_DestroyActor", {}, {}, -1, true)
     pcall(function() if a.Despawn then a:Despawn() end end)
     if IsActorAlive(a) then
-        pcall(function() a:K2_DestroyActor() end)
+        DestroyActorSafe(a)
     end
     return true
 end
@@ -6973,7 +8623,10 @@ local function SweepStrayReplicatedDecor()
                         local smc = sma.StaticMeshComponent
                         if Ctx.SafeIsValid(smc) and Ctx.SafeIsValid(smc.StaticMesh) then
                             local mfn = smc.StaticMesh:GetFullName()
-                            if type(mfn) == "string" and (mfn:find("RomanCristal", 1, true) or mfn:find("Mashroom_Expload", 1, true)) then
+                            if type(mfn) == "string"
+                                and (mfn:find("RomanCristal", 1, true)
+                                    or mfn:find("Mashroom_Expload", 1, true)
+                                    or mfn:find("Higanbana", 1, true)) then
                                 isRepDecor = true
                             end
                         end
@@ -6993,12 +8646,17 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     if not Ctx.SafeIsValid(gi) then gi = Ctx.GetGameInstance() end
     if not Ctx.SafeIsValid(gs) then gs = Ctx.GetGameState() end
 
-    -- Strict safety guard: NEVER touch Normal MainGame (unless enabled) or Score Attack unless cleaning up live leftovers!
+    -- Strict safety guard: NEVER touch Normal MainGame / Vanilla Marathon (unless enabled) or Score Attack unless cleaning up live leftovers!
     local isCustom = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentGameMode) == Ctx.GAMEMODE_CUSTOM)
     local isNormalEnabled = Ctx.SafeIsValid(gi)
         and (Ctx.GAMEMODE_MAIN ~= nil)
         and (tonumber(gi.CurrentGameMode) == Ctx.GAMEMODE_MAIN)
         and (tonumber(Ctx.Config and Ctx.Config.normalStageGimmickEnabled) == 1)
+    local marModeClean = tonumber(Ctx.Config and Ctx.Config.marathonStageGimmickEnabled) or 0
+    local isMarathonEnabled = Ctx.SafeIsValid(gi)
+        and (Ctx.GAMEMODE_MARASON ~= nil)
+        and (tonumber(gi.CurrentGameMode) == Ctx.GAMEMODE_MARASON)
+        and (marModeClean == 1 or marModeClean == 2)
     local liveGlass = CountLiveActors("BP_Level7_GlassFeald_C")
     local liveMash  = CountLiveActors("BP_Level8_MashroomArea_C")
     local hasTracked = (#State.spawnedActors > 0)
@@ -7010,19 +8668,26 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
         or (#liveMash > 0)
         or (#State.vineHisms > 0)
         or (#State.overlayMatHisms > 0)
+        or (#State.guestVineFlowers > 0)
         or Ctx.SafeIsValid(State.decorHostActor)
         or (next(State.glassCrystalMap) ~= nil)
         or (next(State.glassFieldHisms) ~= nil)
         or (next(State.mashFieldHisms) ~= nil)
         or (next(State.mashVisualMap) ~= nil)
         or (next(State.mashForced) ~= nil)
+        or (next(State.guestVineSpawnedLocs) ~= nil)
+        or (next(State.mapSanForced) ~= nil)
+        or (next(State.guestRainForced) ~= nil)
         or (next(State.guestRpcQueues) ~= nil)
         or (#State.activeRainZones > 0)
         or (State.rainForcedLocal == true)
+        or (State.fogNormal ~= nil)
+        or (State.fogShinsi ~= nil)
+        or (State.heightFog ~= nil)
         or (State.l3Phase ~= "idle")
         or (#State.l3WaveShadows > 0)
         or (State.l3MapGimicCur > 0.001)
-    if (not isCustom) and (not isNormalEnabled) and (not hasTracked) then
+    if (not isCustom) and (not isNormalEnabled) and (not isMarathonEnabled) and (not hasTracked) then
         State.levelEpoch = State.levelEpoch + 1
         return
     end
@@ -7033,12 +8698,22 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
 
     State.levelEpoch = State.levelEpoch + 1
     local cleanEpoch = State.levelEpoch
+    -- Drop stale stage gameplay/decor RPCs immediately while preserving epoch-immune (-1) teardown RPCs!
+    GuestSync.PurgeNonCleanupQueues()
     local removed = 0
 
-    -- Snapshot field records before clearing so delayed confirmation pulses can also catch lagging Guests!
+    -- Snapshot field records & Guest non-replicated vine locations before clearing!
     local savedFieldRecords = {}
     for _, frec in ipairs(State.spawnedFieldRecords) do
         savedFieldRecords[#savedFieldRecords + 1] = frec
+    end
+    local savedGuestVines = {}
+    for pcAddr, locs in pairs(State.guestVineSpawnedLocs) do
+        if type(locs) == "table" and #locs > 0 then
+            local copy = {}
+            for _, l in ipairs(locs) do copy[#copy + 1] = l end
+            savedGuestVines[pcAddr] = copy
+        end
     end
 
     -- 1. Destroy ALL dynamic Magatama-triggered field & effect actors on Host AND Vanilla Guests!
@@ -7058,7 +8733,7 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
         removed = removed + DestroyMashVisualsForField(ma:GetAddress())
         if StopAndDestroyFieldActor(ma, "mashroom") then removed = removed + 1 end
     end
-    -- Replay Despawn + K2_DestroyActor for ALL recorded fields (including vanilla-spawned & already-unloaded ones!)
+    -- Replay Despawn + K2_DestroyActor for ALL recorded fields via epoch-immune (-1) hi-lane queue!
     local function replayGuestFieldDespawn(records)
         for _, frec in ipairs(records) do
             local fCls = Ctx.SafeIsValid(frec.cls) and frec.cls
@@ -7066,10 +8741,14 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
                     and "/Game/BluePrints/Interaction/BP_Level7_GlassFeald.BP_Level7_GlassFeald_C"
                     or  "/Game/BluePrints/Interaction/BP_Level8_MashroomArea.BP_Level8_MashroomArea_C")
             if Ctx.SafeIsValid(fCls) and frec.loc then
+                local cRef, lRef = fCls, frec.loc
                 ForEachRemoteGuestPC(function(pc)
-                    pcall(function() pc:ClientRelayActorEvent(fCls, FName(""), frec.loc, FName("Despawn"), {}, {}) end)
-                    pcall(function() pc:ClientRelayActorEvent(fCls, FName(""), frec.loc, FName("K2_DestroyActor"), {}, {}) end)
-                end)
+                    EnqueueGuestRpc(pc, function(qpc)
+                        if not Ctx.SafeIsValid(cRef) then return end
+                        pcall(function() qpc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("Despawn"), {}, {}) end)
+                        pcall(function() qpc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("K2_DestroyActor"), {}, {}) end)
+                    end, -1, 2, false)
+                end, true)
             end
         end
     end
@@ -7079,18 +8758,18 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
             if ra.StopEffect then ra:StopEffect() end
             if ra.DespawnActor then ra:DespawnActor() end
         end)
-        if Ctx.SafeIsValid(ra) then pcall(function() ra:K2_DestroyActor() end) end
+        if IsActorAlive(ra) then DestroyActorSafe(ra) end
         removed = removed + 1
     end
     for _, gh in ipairs(CountLiveActors("BP_Level4_Ghost_C")) do
-        BroadcastActorEvent(gh, "K2_DestroyActor", {}, {})
-        pcall(function() gh:K2_DestroyActor() end)
+        BroadcastActorEvent(gh, "K2_DestroyActor", {}, {}, -1, true)
+        DestroyActorSafe(gh)
         removed = removed + 1
     end
     for _, bl in ipairs(CountLiveActors("School_MagatamaBell_C")) do
         pcall(function() if Ctx.SafeIsValid(bl.Audio) then bl.Audio:Stop() end end)
-        BroadcastActorEvent(bl, "K2_DestroyActor", {}, {})
-        pcall(function() bl:K2_DestroyActor() end)
+        BroadcastActorEvent(bl, "K2_DestroyActor", {}, {}, -1, true)
+        DestroyActorSafe(bl)
         removed = removed + 1
     end
 
@@ -7098,35 +8777,67 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     --    Never touches native map-placed Level 2 rain boxes or Level 16 vines!
     for _, rec in ipairs(State.spawnedActors) do
         local a = rec.actor
-        if Ctx.SafeIsValid(a) then
+        if IsActorAlive(a) then
             pcall(function()
                 if a.RainStop then a:RainStop() end
                 if a.StopVine then a:StopVine() end
             end)
             if rec.nonRep then
                 if Ctx.SafeIsValid(rec.cls) and rec.loc then
+                    local cRef, lRef = rec.cls, rec.loc
                     ForEachRemoteGuestPC(function(pc)
-                        pcall(function() pc:ClientRelayActorEvent(rec.cls, FName(""), rec.loc, FName("K2_DestroyActor"), {}, {}) end)
-                    end)
+                        EnqueueGuestRpc(pc, function(qpc)
+                            if Ctx.SafeIsValid(cRef) then
+                                pcall(function() qpc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("K2_DestroyActor"), {}, {}) end)
+                            end
+                        end, -1, 1, false)
+                    end, true)
                 else
-                    BroadcastActorEvent(a, "K2_DestroyActor", {}, {})
+                    BroadcastActorEvent(a, "K2_DestroyActor", {}, {}, -1, true)
                 end
             end
-            pcall(function() a:K2_DestroyActor() end)
+            DestroyActorSafe(a)
             removed = removed + 1
         end
     end
-    -- Destroy mod-spawned BP_ExploadMashroom_C on Guests too (spawned on Guests via paced SyncExploadMashToReadyGuests!)
+    -- Destroy EVERY tracked non-replicated BP_Higurashi_Vine_C spawned on Guests in LO lane (-1 epoch-immune)
+    -- so Start/Stop_SC1Vine(false) + MPC=0 + clearGuestDebuffs in HI lane execute immediately (<100ms) first!
+    if next(savedGuestVines) ~= nil then
+        local vineCls = StaticFindObject("/Game/BluePrints/MapSpawnSet/BP_Higurashi_Vine.BP_Higurashi_Vine_C")
+        if Ctx.SafeIsValid(vineCls) then
+            local vClsRef = vineCls
+            ForEachRemoteGuestPC(function(pc)
+                local locs = savedGuestVines[pc:GetAddress()]
+                if type(locs) == "table" and #locs > 0 then
+                    for _, vLoc in ipairs(locs) do
+                        local lRef = vLoc
+                        EnqueueGuestRpc(pc, function(qpc)
+                            if Ctx.SafeIsValid(vClsRef) then
+                                pcall(function() qpc:ClientRelayActorEvent(vClsRef, FName(""), lRef, FName("K2_DestroyActor"), {}, {}) end)
+                            end
+                        end, -1, 1, true)
+                    end
+                    removed = removed + #locs
+                end
+            end, true)
+        end
+    end
+    -- Destroy mod-spawned BP_ExploadMashroom_C on Guests via paced LO-lane epoch-immune queue (zero OutReliable burst!)
     if #State.spawnedExploadMash > 0 then
         local emCls = StaticFindObject(EXPLOAD_MASH_PATH)
         for _, rec in ipairs(State.spawnedExploadMash) do
             if IsActorAlive(rec.actor) then
-                pcall(function() rec.actor:K2_DestroyActor() end)
+                DestroyActorSafe(rec.actor)
                 removed = removed + 1
             end
             if Ctx.SafeIsValid(emCls) and rec.loc then
+                local cRef, lRef = emCls, rec.loc
                 ForEachRemoteGuestPC(function(pc)
-                    pcall(function() pc:ClientRelayActorEvent(emCls, FName(""), rec.loc, FName("K2_DestroyActor"), {}, {}) end)
+                    EnqueueGuestRpc(pc, function(qpc)
+                        if Ctx.SafeIsValid(cRef) then
+                            pcall(function() qpc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("K2_DestroyActor"), {}, {}) end)
+                        end
+                    end, -1, 1, true)
                 end, true)
             end
         end
@@ -7151,7 +8862,7 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
             removed = removed + 1
         end
     end
-    -- Stray safety sweep: catch any replicated bAlwaysRelevant RomanCristal / Mashroom_Expload StaticMeshActor
+    -- Stray safety sweep: catch any replicated bAlwaysRelevant RomanCristal / Mashroom_Expload / Higanbana StaticMeshActor
     -- left in PersistentLevel (vanilla map props are non-replicated sublevel actors, never touched!)
     removed = removed + SweepStrayReplicatedDecor()
     if IsActorAlive(State.decorHostActor) then
@@ -7172,58 +8883,75 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
             end
         end)
         pcall(function() State.decorHostActor:SetActorHiddenInGame(true) end)
-        pcall(function() State.decorHostActor:K2_DestroyActor() end)
+        DestroyActorSafe(State.decorHostActor)
         State.decorHostActor = nil
         removed = removed + 1
     end
 
     -- 3. Clear GameState dynamic arrays, Level 3 Shadow waves & SC1 Vine state so indices restart cleanly at 0
     if Ctx.SafeIsValid(gs) then
-        local kal = StaticFindObject("/Script/Engine.Default__KismetArrayLibrary")
         pcall(function()
             local emC = gs.EnemyManagerRef
             if not Ctx.SafeIsValid(emC) then emC = FindFirstOf("BP_EnemyManager_C") end
             if Ctx.SafeIsValid(emC) and emC.DeactiveLevel3SpawnShadows then
                 pcall(function() emC:DeactiveLevel3SpawnShadows() end)
             end
-            if Ctx.SafeIsValid(kal) then
-                if gs.Level7_SpawndGlassArea then kal:Array_Clear(gs.Level7_SpawndGlassArea) end
-                if gs.Level8_SpawndMashroom then kal:Array_Clear(gs.Level8_SpawndMashroom) end
-            end
+            if gs.Level7_SpawndGlassArea then ClearTArraySafe(gs.Level7_SpawndGlassArea) end
+            if gs.Level8_SpawndMashroom then ClearTArraySafe(gs.Level8_SpawndMashroom) end
             if gs.Level_SC1_Vine == true and gs["Start/Stop_SC1Vine"] then
                 State.inHook = true
                 pcall(function() gs["Start/Stop_SC1Vine"](gs, false) end)
                 State.inHook = false
             end
-            BroadcastGameStateCall(gs, "Start/Stop_SC1Vine", {}, { "false" })
+            BroadcastGameStateCall(gs, "Start/Stop_SC1Vine", {}, { "false" }, -1, true)
         end)
     end
     removed = removed + DespawnLevel3WaveShadows(gs, false)
 
     -- 4. Zero ALL dedicated MPC glass/mashroom scalar radii + vector positions & SC1Vine on Host & Vanilla Guests
-    ZeroAllFieldMpcs(gs)
+    ZeroAllFieldMpcs(gs, -1, true)
+    DarkSan.Reset(gs)
+    removed = removed + Fog.Cleanup()
 
     -- 5. Reset player overlap arrays & debuff flags (Host + ALL remote Vanilla Guests)
-    local kal = StaticFindObject("/Script/Engine.Default__KismetArrayLibrary")
+    local function clearGuestDebuffs(pc)
+        local gp, gps = nil, nil
+        pcall(function() gp = pc:K2_GetPawn() end)
+        if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+        pcall(function() gps = pc.PlayerState end)
+        if Ctx.SafeIsValid(gp) then
+            local pRef = gp
+            EnqueueGuestRpc(pc, function(qpc)
+                if IsActorAlive(pRef) then
+                    pcall(function() qpc:ClientSC2Call(pRef, FName("CheckLevel7MashroomArea"), { pRef }, { "false" }) end)
+                end
+            end, -1, 1, false)
+        end
+        if Ctx.SafeIsValid(gps) then
+            GuestSync.SetGuestBool(pc, gps, "InKegare_Rain", false, -1)
+            GuestSync.SetGuestBool(pc, gps, "InKegare_Rain_RinuMagatama", false, -1)
+            GuestSync.SetGuestBool(pc, gps, "MapSANEffect", false, -1)
+            GuestSync.SetGuestBool(pc, gps, "Level4_DarkSANEffect", false, -1)
+        end
+    end
+
     local pcs = FindAllOf("SC2PlayerController")
     if type(pcs) == "table" then
         for _, pc in ipairs(pcs) do
             if Ctx.SafeIsValid(pc) then
-                local pawn = nil
-                pcall(function() pawn = pc:K2_GetPawn() end)
-                if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
-                if Ctx.SafeIsValid(pawn) then
-                    local isLoc = false
-                    pcall(function() isLoc = pc:IsLocalController() == true end)
-                    if isLoc then
+                local isLoc = false
+                pcall(function() isLoc = pc:IsLocalController() == true end)
+                if isLoc then
+                    local pawn = nil
+                    pcall(function() pawn = pc:K2_GetPawn() end)
+                    if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
+                    if Ctx.SafeIsValid(pawn) then
                         pcall(function()
-                            if Ctx.SafeIsValid(kal) then
-                                if pawn.Overlapping_Level7GlassFeild then kal:Array_Clear(pawn.Overlapping_Level7GlassFeild) end
-                                if pawn.Overlapping_Level8MashroomFeild then kal:Array_Clear(pawn.Overlapping_Level8MashroomFeild) end
-                                if pawn.OverlapRainArea then kal:Array_Clear(pawn.OverlapRainArea) end
-                                if pawn.OverlapRainArea_RinuMagatama then kal:Array_Clear(pawn.OverlapRainArea_RinuMagatama) end
-                                if pawn.OverlapRainArea_ForRainEffect then kal:Array_Clear(pawn.OverlapRainArea_ForRainEffect) end
-                            end
+                            if pawn.Overlapping_Level7GlassFeild then ClearTArraySafe(pawn.Overlapping_Level7GlassFeild) end
+                            if pawn.Overlapping_Level8MashroomFeild then ClearTArraySafe(pawn.Overlapping_Level8MashroomFeild) end
+                            if pawn.OverlapRainArea then ClearTArraySafe(pawn.OverlapRainArea) end
+                            if pawn.OverlapRainArea_RinuMagatama then ClearTArraySafe(pawn.OverlapRainArea_RinuMagatama) end
+                            if pawn.OverlapRainArea_ForRainEffect then ClearTArraySafe(pawn.OverlapRainArea_ForRainEffect) end
                             if pawn.CheckLevel7MashroomArea then
                                 pcall(function() pawn:CheckLevel7MashroomArea(false, pawn) end)
                             end
@@ -7235,46 +8963,41 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
                                 if ps.InKegare_Rain ~= nil then ps.InKegare_Rain = false end
                                 if ps.InKegare_Rain_RinuMagatama ~= nil then ps.InKegare_Rain_RinuMagatama = false end
                                 if ps.MapSANEffect ~= nil then ps.MapSANEffect = false end
+                                if ps.Level4_DarkSANEffect ~= nil then ps.Level4_DarkSANEffect = false end
                             end
                         end)
-                    else
-                        pcall(function()
-                            pc:ClientSC2Call(pawn, FName("CheckLevel7MashroomArea"), { pawn }, { "false" })
-                        end)
                     end
+                else
+                    clearGuestDebuffs(pc)
                 end
             end
         end
     end
 
-    -- Confirming delayed cleanup pulses (350ms & 1200ms) beat in-flight Guest timelines, Base stream transitions, & late RPCs!
-    if #savedFieldRecords > 0 or removed > 0 then
+    -- Confirming delayed cleanup pulses (350ms & 1200ms) ONLY on end-of-stage / Base transitions!
+    -- NEVER schedule delayed cleanup during StartLevel (otherwise +1200ms pulse destroys +1050ms Map-Wide start fields & zeros MPCs!)
+    if reason ~= "StartLevel" and (#savedFieldRecords > 0 or removed > 0) then
         for _, dMs in ipairs({ 350, 1200 }) do
             DelayOnGameThread(dMs, function()
                 if State.levelEpoch ~= cleanEpoch then return end
+                if State.stageStartedEpoch == cleanEpoch or State.mapWideStartEpoch == cleanEpoch then return end
                 local gsNow = Ctx.GetGameState()
-                if Ctx.SafeIsValid(gsNow) then ZeroAllFieldMpcs(gsNow) end
+                if Ctx.SafeIsValid(gsNow) then ZeroAllFieldMpcs(gsNow, -1, true) end
                 if #savedFieldRecords > 0 then replayGuestFieldDespawn(savedFieldRecords) end
                 SweepStrayReplicatedDecor()
-                ForEachRemoteGuestPC(function(pc)
-                    local gp = nil
-                    pcall(function() gp = pc:K2_GetPawn() end)
-                    if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
-                    if Ctx.SafeIsValid(gp) then
-                        pcall(function() pc:ClientSC2Call(gp, FName("CheckLevel7MashroomArea"), { gp }, { "false" }) end)
-                    end
-                end)
+                ForEachRemoteGuestPC(clearGuestDebuffs, true)
             end)
         end
     end
 
-    -- 6. Reset transient state (preserve still-valid pawns in rainBpSpawned so SpawnRainBP never duplicates)
+    -- 6. Reset transient state (preserve still-valid pawns in rainBpSpawned AND epoch-immune -1 cleanup RPCs!)
     State.lastMagTriggerAt = 0
     State.lastTriggeredMagCount = -1
     State.lastMagLoc = nil
     State.lastMagActor = nil
     State.lastMagTakerPS = nil
     State.lastMagCapturedAt = 0
+    State.stageStartedEpoch = -1
     State.processedActors = {}
     State.knownGardians = {}
     State.knownShadows = {}
@@ -7286,6 +9009,7 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     State.ghostEnforcedAddrs = {}
     State.trackedZones = { glass = {}, mashroom = {}, ghost = {}, bell = {}, rain = {} }
     State.rainBaseSpec = {}
+    State.rainBoxCache = {}
     State.rainAreaForcedLocal = false
     State.rainAreaDiagLogged = false
     State.pcCache = { list = {}, at = 0, epoch = -1 }
@@ -7295,6 +9019,18 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     State.guestVineState = {}
     State.guestVineLastPumpAt = 0
     State.guestVineDecorSpawned = false
+    State.guestVineSpawnedLocs = {}
+    State.guestVineFlowers = {}
+    State.guestPrewarmed = {}
+    State.guestPrewarmReadyAt = {}
+    State.guestInitialSynced = {}
+    State.guestSeenFields = {}
+    State.glassGuestEnforced = {}
+    State.glassFieldBornAt = {}
+    State.hostGlassRetryAt = 0
+    State.mapSanForced = {}
+    State.guestRainForced = {}
+    State.darkSanL4SuppressedPCs = {}
     State.startGimmickCatchupAt = 0
     State.kuonCache = { list = {}, at = 0, epoch = -1 }
     State.activeRainZones = {}
@@ -7303,6 +9039,14 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     State.allDecorActors = {}
     State.spawnedFieldRecords = {}
     State.exploadMashPlacedEpoch = -1
+    State.exploadMashSpawnDoneEpoch = -1
+    -- Prune old (>90s) destroyed actor addresses while keeping recent ones alive until UE5 GC collects them!
+    local nowPrune = os.clock()
+    for dAddr, dAt in pairs(State.destroyedAddrs) do
+        if (nowPrune - (tonumber(dAt) or 0)) > 90.0 then
+            State.destroyedAddrs[dAddr] = nil
+        end
+    end
     if reason == "StartLevel" or reason == "RestartGameFromDeath" or reason == "AddMagatamaReset" then
         if #State.capturedTransitions > 0 then
             State.capturedTransitionsEpoch = State.levelEpoch
@@ -7321,7 +9065,7 @@ local function CleanupAllSpawnedGimmicks(gi, gs, reason)
     State.exploadPodCache = {}
     State.nonCdoAddrs = {}
     State.cdoAddrs = {}
-    State.guestRpcQueues = {}
+    GuestSync.PurgeNonCleanupQueues()
     State.removedVanillaExpload = {}
     State.decorHostActor = nil
     State.glassCrystalMap = {}
@@ -7386,6 +9130,23 @@ function M.ResetGuestSyncForResync(pc)
         State.lateJoinSynced[pcAddr] = nil
         State.exploadMashSyncedPCs[pcAddr] = nil
         State.guestVineState[pcAddr] = nil
+        State.guestPrewarmed[pcAddr] = nil
+        State.guestPrewarmReadyAt[pcAddr] = nil
+        State.guestInitialSynced[pcAddr] = nil
+        State.guestSeenFields[pcAddr] = nil
+        State.darkSanL4SuppressedPCs[pcAddr] = nil
+        local pref = tostring(pcAddr) .. "_"
+        for k in pairs(State.glassGuestEnforced) do
+            if type(k) == "string" and k:sub(1, #pref) == pref then
+                State.glassGuestEnforced[k] = nil
+            end
+        end
+    end
+    local gp = nil
+    pcall(function() gp = pc:K2_GetPawn() end)
+    if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+    if Ctx.SafeIsValid(gp) then
+        State.mashForced[gp:GetAddress()] = nil
     end
 end
 
@@ -7426,17 +9187,35 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                             qpc:ClientSC2Call(kml, FName("SetScalarParameterValue"), { gsNow, mpcRef }, { pName, pValStr })
                         end)
                     end
-                end, myEpoch, 1)
+                end, myEpoch, 1, false)
                 sent = sent + 1
             end
         end
         return sent
     end
 
-    -- Refresh call (3.2s post-arrival): ONLY refresh lightweight MPC scalars (<= 12 RPCs); NEVER re-flood decor/vines/pumpkins!
+    -- Refresh call (3.2s post-arrival): refresh lightweight MPC scalars + Glass collision pulse (beats 3s Radius timeline!)
     if isRefresh then
         local nG = enqueueMpcRadiiToGuest("glass")
         local nM = enqueueMpcRadiiToGuest("mashroom")
+        local glassNow = CountLiveActors("BP_Level7_GlassFeald_C")
+        if #glassNow > 0 then
+            local wideG = IsKindMapWide("glass")
+            local gScaleVal = wideG and MAP_WIDE_SCALE or r
+            local gScaleStr = (wideG or math.abs(r - 1.0) > 0.01)
+                and string.format("(X=%.3f,Y=%.3f,Z=%.3f)", gScaleVal, gScaleVal, gScaleVal) or nil
+            for _, fa in ipairs(glassNow) do
+                local loc = GetActorLocSafe(fa)
+                local cls, clsName = nil, FName("")
+                pcall(function()
+                    cls = fa:GetClass()
+                    if Ctx.SafeIsValid(cls) and cls.GetFName then clsName = cls:GetFName() end
+                end)
+                if loc and Ctx.SafeIsValid(cls) then
+                    GuestSync.PulseGlassCollision(pc, cls, clsName, loc, gScaleStr, myEpoch)
+                end
+            end
+        end
         local vineOnR = false
         pcall(function() vineOnR = (gs.Level_SC1_Vine == true) end)
         if Ctx.SafeIsValid(kml) then
@@ -7445,18 +9224,18 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                 if vineOnR then
                     EnqueueGuestRpc(pc, function(qpc)
                         pcall(function() qpc:ClientSC2Call(kml, FName("SetScalarParameterValue"), { gs, mpcMain }, { "SC1Vine", "1.00" }) end)
-                    end, myEpoch, 1)
+                    end, myEpoch, 1, false)
                 end
                 if State.l3MapGimicCur > 0.05 then
                     local vStr = string.format("%.2f", State.l3MapGimicCur)
                     EnqueueGuestRpc(pc, function(qpc)
                         pcall(function() qpc:ClientSC2Call(kml, FName("SetScalarParameterValue"), { gs, mpcMain }, { "MapGimic", vStr }) end)
-                    end, myEpoch, 1)
+                    end, myEpoch, 1, false)
                 end
             end
         end
-        if (nG + nM) > 0 or vineOnR or State.l3MapGimicCur > 0.05 then
-            LogAlwaysSafe("StageGimmick: Late-joiner refresh MPC only (glass=%d, mash=%d, vine=%s)", nG, nM, tostring(vineOnR))
+        if (nG + nM) > 0 or #glassNow > 0 or vineOnR or State.l3MapGimicCur > 0.05 then
+            LogAlwaysSafe("StageGimmick: Late-joiner refresh MPC/Glass (glass=%d, mash=%d, vine=%s)", nG, nM, tostring(vineOnR))
             return true
         end
         return false
@@ -7464,22 +9243,30 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
 
     if State.lateJoinSynced[pcAddr] == myEpoch then return false end
     State.lateJoinSynced[pcAddr] = myEpoch
+    State.guestInitialSynced[pcAddr] = myEpoch
+
+    -- Pre-warm all enabled cross-stage classes/MPCs/sounds first!
+    GuestSync.Prewarm(pc, gi, myEpoch)
 
     local syncedParts = {}
 
-    -- Resolve late-joiner world position (used to stream nearest Higanbana vines around them first!)
+    -- Resolve Guest Pawn & clear stale mashForced entry so EnforceCrossStageZones re-applies Mushroom flag immediately!
+    local guestPawn = nil
     local guestLoc = nil
     pcall(function()
-        local gp = pc:K2_GetPawn()
-        if not Ctx.SafeIsValid(gp) then gp = pc.Pawn end
-        guestLoc = GetActorLocSafe(gp)
+        guestPawn = pc:K2_GetPawn()
+        if not Ctx.SafeIsValid(guestPawn) then guestPawn = pc.Pawn end
+        if IsActorAlive(guestPawn) then
+            State.mashForced[guestPawn:GetAddress()] = nil
+            guestLoc = GetActorLocSafe(guestPawn)
+        end
     end)
     if not guestLoc then
         local _, al = GetAnchorPlayerAndLoc(gi, gs, State.lastMagLoc)
         guestLoc = al
     end
 
-    -- Enqueue paced decor sync (1 actor = cost 5 -> max 1-2 actors per 120ms, ZERO 256-slot OutReliable overflow!)
+    -- Enqueue paced decor sync in LOW-priority lane so gameplay RPCs are NEVER starved!
     local function enqueueDecorActorsToGuest(actorMap, meshObj, matObj)
         if not Ctx.SafeIsValid(meshObj) or type(actorMap) ~= "table" then return 0 end
         local n = 0
@@ -7503,7 +9290,7 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                                     qpc:ClientSC2Call(smc, FName("SetVisibility"), {}, { "true", "true" })
                                 end
                             end)
-                        end, myEpoch, 5)
+                        end, myEpoch, 5, true)
                         n = n + 1
                     end
                 end
@@ -7584,8 +9371,8 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
         return #picks
     end
 
-    -- Phase 1 (Lightweight Core State — < 20 paced RPCs total!):
-    -- 1) Active Level 7 Glass Fields + MPC radii
+    -- Phase 1 (High-priority Core Gameplay State — ALWAYS drains ahead of decor streams!):
+    -- 1) Active Level 7 Glass Fields + Collision Pulse + MPC radii
     local glassFields = CountLiveActors("BP_Level7_GlassFeald_C")
     local glassMeshes = (#glassFields > 0) and EnsureGlassCrystalMeshes() or {}
     local glassMesh1 = (#glassMeshes > 0) and glassMeshes[1].mesh or nil
@@ -7594,7 +9381,8 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
         local wideG = IsKindMapWide("glass")
         local gScaleVal = wideG and MAP_WIDE_SCALE or r
         local needScale = wideG or (math.abs(r - 1.0) > 0.01)
-        local gScaleStr = string.format("(X=%.3f,Y=%.3f,Z=%.3f)", gScaleVal, gScaleVal, gScaleVal)
+        local gScaleStr = needScale and string.format("(X=%.3f,Y=%.3f,Z=%.3f)", gScaleVal, gScaleVal, gScaleVal) or nil
+        local pcRefG = pc
         for _, fa in ipairs(glassFields) do
             local loc = GetActorLocSafe(fa)
             local cls = nil
@@ -7604,19 +9392,23 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                 if Ctx.SafeIsValid(cls) and cls.GetFName then clsName = cls:GetFName() end
             end)
             if loc then
-                local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0, loc.Y or 0, loc.Z or 0)
-                EnqueueGuestRpc(pc, function(qpc)
-                    local gsNow = Ctx.GetGameState()
-                    if Ctx.SafeIsValid(gsNow) then
-                        pcall(function() qpc:ClientSC2Call(gsNow, FName("SpawnMapGimick_Level7_Glass"), { gsNow }, { locStr }) end)
-                    end
-                end, myEpoch, 1)
-                if needScale and Ctx.SafeIsValid(cls) then
-                    local cRef, cnRef, lRef = cls, clsName, loc
+                if not GuestSync.HasSeenField(pc, "glass", loc) then
+                    GuestSync.MarkFieldSeen(pc, "glass", loc)
+                    local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0, loc.Y or 0, loc.Z or 0)
                     EnqueueGuestRpc(pc, function(qpc)
-                        pcall(function() qpc:ClientRelayActorEvent(cRef, cnRef, lRef, FName("SetActorScale3D"), {}, { gScaleStr }) end)
-                        pcall(function() qpc:ClientRelayActorEvent(cRef, cnRef, lRef, FName("UpdateOverlaps"), {}, { "true" }) end)
-                    end, myEpoch, 2)
+                        local gsNow = Ctx.GetGameState()
+                        if Ctx.SafeIsValid(gsNow) then
+                            pcall(function() qpc:ClientSC2Call(gsNow, FName("SpawnMapGimick_Level7_Glass"), { gsNow }, { locStr }) end)
+                        end
+                    end, myEpoch, 1, false)
+                end
+                if Ctx.SafeIsValid(cls) then
+                    local cRef, cnRef, lRef = cls, clsName, loc
+                    DelayOnGameThread(280, function()
+                        if State.levelEpoch == myEpoch and IsActorAlive(pcRefG) and Ctx.SafeIsValid(cRef) then
+                            GuestSync.PulseGlassCollision(pcRefG, cRef, cnRef, lRef, gScaleStr, myEpoch)
+                        end
+                    end)
                 end
             end
         end
@@ -7629,21 +9421,22 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
     if #mashFields > 0 then
         for _, ma in ipairs(mashFields) do
             local loc = GetActorLocSafe(ma)
-            if loc then
+            if loc and (not GuestSync.HasSeenField(pc, "mash", loc)) then
+                GuestSync.MarkFieldSeen(pc, "mash", loc)
                 local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0, loc.Y or 0, loc.Z or 0)
                 EnqueueGuestRpc(pc, function(qpc)
                     local gsNow = Ctx.GetGameState()
                     if Ctx.SafeIsValid(gsNow) then
                         pcall(function() qpc:ClientSC2Call(gsNow, FName("SpawnMapGimick_Level8_Mashroom"), { gsNow }, { locStr }) end)
                     end
-                end, myEpoch, 1)
+                end, myEpoch, 1, false)
             end
         end
         enqueueMpcRadiiToGuest("mashroom")
         syncedParts[#syncedParts + 1] = string.format("mash=%d", #mashFields)
     end
 
-    -- 3) Active DLC 1-1 Higanbana Vine core flag + MPC + per-Guest proximity vine stream
+    -- 3) Active DLC 1-1 Higanbana Vine core flag + MPC + single tracked proximity vine stream + flowers
     local vineOn = false
     pcall(function() vineOn = (gs.Level_SC1_Vine == true) end)
     if vineOn then
@@ -7652,41 +9445,105 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
             if Ctx.SafeIsValid(gsNow) then
                 pcall(function() qpc:ClientSC2Call(gsNow, FName("Start/Stop_SC1Vine"), {}, { "true" }) end)
             end
-        end, myEpoch, 1)
+        end, myEpoch, 1, false)
         if Ctx.SafeIsValid(kml) then
             local mpcMain = LoadAssetCached(MPC_MAIN_PATH, "mpcMainObj", "MaterialParameterCollection")
             if Ctx.SafeIsValid(mpcMain) then
                 EnqueueGuestRpc(pc, function(qpc)
                     pcall(function() qpc:ClientSC2Call(kml, FName("SetScalarParameterValue"), { gs, mpcMain }, { "SC1Vine", "1.00" }) end)
-                end, myEpoch, 1)
+                end, myEpoch, 1, false)
             end
         end
         if (tonumber(gi.CurrentLevel) or 0) ~= 16 then
-            State.guestVineState[pcAddr] = nil
-            PumpGuestVineStream(gi, gs, pc, true)
+            if not State.guestVineDecorSpawned then
+                GuestSync.BackfillGuestVineFlowers(gi, gs, myEpoch)
+            elseif #State.guestVineFlowers > 0 then
+                local fMeshes = EnsureHiganbanaFlowerMeshes()
+                local fMesh1 = (#fMeshes > 0) and fMeshes[1].mesh or nil
+                if Ctx.SafeIsValid(fMesh1) then
+                    enqueueDecorActorsToGuest({ State.guestVineFlowers }, fMesh1, nil)
+                end
+            end
+            local existingV = State.guestVineState[pcAddr]
+            if (not existingV) or existingV.epoch ~= myEpoch then
+                State.guestVineState[pcAddr] = nil
+                PumpGuestVineStream(gi, gs, pc, true)
+            else
+                PumpGuestVineStream(gi, gs, pc, false)
+            end
         end
         syncedParts[#syncedParts + 1] = "vine"
     end
 
-    -- 4) Active Level 4 Ghosts
+    -- 4) Active Level 4 Ghosts (deferred past NetGUID pre-warm so cross-stage ActorClass NEVER resolves NULL!)
     local ghosts = CountLiveActors("BP_Level4_Ghost_C")
     if #ghosts > 0 then
         local ghostCls = LoadAssetCached("/Game/BluePrints/Enemy/Level4_Ghost/BP_Level4_Ghost.BP_Level4_Ghost_C", nil)
         if Ctx.SafeIsValid(ghostCls) then
+            local pendingG = {}
             for _, gh in ipairs(ghosts) do
                 local loc = GetActorLocSafe(gh)
-                if loc then
-                    local xf = {
-                        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-                        Translation = { X = loc.X or 0.0, Y = loc.Y or 0.0, Z = loc.Z or 0.0 },
-                        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
-                    }
-                    EnqueueGuestRpc(pc, function(qpc)
-                        pcall(function() qpc:ClientSC2Spawn(ghostCls, xf, FName(""), {}, {}) end)
-                    end, myEpoch, 1)
+                if loc and (not GuestSync.HasSeenField(pc, "ghost", loc)) then
+                    GuestSync.MarkFieldSeen(pc, "ghost", loc)
+                    pendingG[#pendingG + 1] = loc
                 end
             end
-            syncedParts[#syncedParts + 1] = string.format("ghost=%d", #ghosts)
+            if #pendingG > 0 then
+                local pcRefGh, clsRefGh = pc, ghostCls
+                DelayOnGameThread(320, function()
+                    if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRefGh)) or (not Ctx.SafeIsValid(clsRefGh)) then return end
+                    for _, loc in ipairs(pendingG) do
+                        local xf = {
+                            Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                            Translation = { X = loc.X or 0.0, Y = loc.Y or 0.0, Z = loc.Z or 0.0 },
+                            Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+                        }
+                        EnqueueGuestRpc(pcRefGh, function(qpc)
+                            if Ctx.SafeIsValid(clsRefGh) then
+                                pcall(function() qpc:ClientSC2Spawn(clsRefGh, xf, FName(""), {}, {}) end)
+                            end
+                        end, myEpoch, 1, false)
+                    end
+                end)
+                syncedParts[#syncedParts + 1] = string.format("ghost=%d", #pendingG)
+            end
+        end
+    end
+
+    -- 4b) Active Level 1 School Bells (pre-warmed + scaled)
+    local bells = CountLiveActors("School_MagatamaBell_C")
+    if #bells > 0 then
+        local bellCls = LoadAssetCached("/Game/BluePrints/School_MagatamaBell.School_MagatamaBell_C", nil)
+        if Ctx.SafeIsValid(bellCls) then
+            local pendingB = {}
+            for _, bl in ipairs(bells) do
+                local loc = GetActorLocSafe(bl)
+                if loc and (not GuestSync.HasSeenField(pc, "bell", loc)) then
+                    GuestSync.MarkFieldSeen(pc, "bell", loc)
+                    pendingB[#pendingB + 1] = loc
+                end
+            end
+            if #pendingB > 0 then
+                local wideB = IsKindMapWide("bell")
+                local bScale = wideB and MAP_WIDE_SCALE or r
+                local pcRefB, clsRefB = pc, bellCls
+                DelayOnGameThread(320, function()
+                    if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRefB)) or (not Ctx.SafeIsValid(clsRefB)) then return end
+                    for _, loc in ipairs(pendingB) do
+                        local xf = {
+                            Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                            Translation = { X = loc.X or 0.0, Y = loc.Y or 0.0, Z = loc.Z or 0.0 },
+                            Scale3D = { X = bScale, Y = bScale, Z = bScale },
+                        }
+                        EnqueueGuestRpc(pcRefB, function(qpc)
+                            if Ctx.SafeIsValid(clsRefB) then
+                                pcall(function() qpc:ClientSC2Spawn(clsRefB, xf, FName(""), {}, {}) end)
+                            end
+                        end, myEpoch, 1, false)
+                    end
+                end)
+                syncedParts[#syncedParts + 1] = string.format("bell=%d", #pendingB)
+            end
         end
     end
 
@@ -7698,15 +9555,18 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
             local pawn = nil
             pcall(function() pawn = qpc:K2_GetPawn() end)
             if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = qpc.Pawn end) end
-            if Ctx.SafeIsValid(pawn) then
+            if IsActorAlive(pawn) then
                 pcall(function() qpc:ClientSC2Call(pawn, FName("SpawnRainBP"), {}, {}) end)
+                State.rainBpSpawned[pawn:GetAddress()] = pawn
             end
-        end, myEpoch, 1)
+        end, myEpoch, 1, false)
         queuedRainBp = true
     end
+    -- Cap RainCurseArea scaling RPCs to <= 32 in LO lane (stages like School can have 700+ BP_RainCurseArea_C tiles!)
     if #rainAreas > 0 and math.abs(r - 1.0) > 0.01 then
-        for _, ra in ipairs(rainAreas) do
-            local raRef = ra
+        local capRain = math.min(#rainAreas, 32)
+        for ri = 1, capRain do
+            local raRef = rainAreas[ri]
             EnqueueGuestRpc(pc, function(qpc)
                 if not IsActorAlive(raRef) then return end
                 pcall(function()
@@ -7726,7 +9586,7 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                         end
                     end
                 end)
-            end, myEpoch, 2)
+            end, myEpoch, 2, true)
         end
     end
     if #State.activeRainZones > 0 then
@@ -7742,7 +9602,7 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                         end
                         qpc:ClientSC2Call(zRef.mag, FName("CaltaRainRestart"), {}, {})
                     end)
-                end, myEpoch, 2)
+                end, myEpoch, 2, false)
             end
         end
         syncedParts[#syncedParts + 1] = string.format("rain=%d", #State.activeRainZones)
@@ -7753,15 +9613,13 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
     -- 6) Level 3 & Level 5 Sound pre-warm & MapGimic scalar
     local sCfg = M.GetSettings()
     if sCfg.enShadow == 2 or sCfg.enGardian == 2 then
-        EnqueueGuestRpc(pc, function(qpc)
-            if sCfg.enShadow == 2 then
-                PrewarmGuestSoundAsset(SFX_L3_SIREN_PATH, "sfxSirenObj", qpc)
-                PrewarmGuestSoundAsset(SFX_L3_END_PATH, "sfxElecDownObj", qpc)
-            end
-            if sCfg.enGardian == 2 then
-                PrewarmGuestSoundAsset(SFX_L5_GARDIAN_PATH, "sfxGardianObj", qpc)
-            end
-        end, myEpoch, 2)
+        if sCfg.enShadow == 2 then
+            PrewarmGuestSoundAsset(SFX_L3_SIREN_PATH, "sfxSirenObj", pc)
+            PrewarmGuestSoundAsset(SFX_L3_END_PATH, "sfxElecDownObj", pc)
+        end
+        if sCfg.enGardian == 2 then
+            PrewarmGuestSoundAsset(SFX_L5_GARDIAN_PATH, "sfxGardianObj", pc)
+        end
     end
     if State.l3MapGimicCur > 0.05 and Ctx.SafeIsValid(kml) then
         local mpcMain = LoadAssetCached(MPC_MAIN_PATH, "mpcMainObj", "MaterialParameterCollection")
@@ -7769,7 +9627,7 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
             local vStr = string.format("%.2f", State.l3MapGimicCur)
             EnqueueGuestRpc(pc, function(qpc)
                 pcall(function() qpc:ClientSC2Call(kml, FName("SetScalarParameterValue"), { gs, mpcMain }, { "MapGimic", vStr }) end)
-            end, myEpoch, 1)
+            end, myEpoch, 1, false)
             syncedParts[#syncedParts + 1] = string.format("l3=%.2f", State.l3MapGimicCur)
         end
     end
@@ -7781,20 +9639,45 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                 local cRef, lRef = rec.cls, rec.loc
                 EnqueueGuestRpc(pc, function(qpc)
                     pcall(function() qpc:ClientRelayActorEvent(cRef, FName(""), lRef, FName("K2_DestroyActor"), {}, {}) end)
-                end, myEpoch, 1)
+                end, myEpoch, 1, false)
             end
         end
     end
 
-    -- Phase 2 (+1000ms after arrival — lets UE5 ActorChannels settle completely before paced visual streams!):
+    -- 7b) Level 4 Darkness SAN suppression for late-joiner when enDarkSan == 0 on Level 4
+    if (tonumber(gi.CurrentLevel) or 0) == 7 and ClampInt(sCfg.enDarkSan, 0, 2, 1) == 0 then
+        local l4 = State.darkSanL4Actor
+        if not IsActorAlive(l4) then
+            pcall(function() l4 = FindFirstOf("Level4_Reibyou_C") end)
+            if IsActorAlive(l4) then
+                State.darkSanL4Actor = l4
+                State.darkSanL4Epoch = myEpoch
+            end
+        end
+        if IsActorAlive(l4) then
+            local gPs = nil
+            pcall(function() gPs = pc.PlayerState end)
+            DarkSan.SuppressLevel4Guest(pc, gPs, l4, myEpoch)
+            State.darkSanL4SuppressedPCs[pcAddr] = myEpoch
+            syncedParts[#syncedParts + 1] = "darkSan=OFF"
+        end
+    end
+
+    -- 7c) Active Custom Fog Gimmicks (Normal Distance/Volumetric Fog & Shinshi Mist Fog)
+    local fogSyncStr = Fog.SyncLateJoiner(pc, myEpoch)
+    if fogSyncStr then
+        syncedParts[#syncedParts + 1] = fogSyncStr
+    end
+
+    -- Phase 2 (+1000ms after arrival — lets UE5 ActorChannels settle completely before LOW-priority visual streams!):
     local pcRef = pc
     DelayOnGameThread(1000, function()
         if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRef)) then return end
         local gsNow = Ctx.GetGameState()
         if not Ctx.SafeIsValid(gsNow) then return end
 
-        -- 2a) Unexploded Forest Village Exploding Mushrooms (pre-warm FNetGUIDCache first, then paced spawn!)
-        if #State.spawnedExploadMash > 0 and State.exploadMashSyncedPCs[pcAddr] ~= myEpoch then
+        -- 2a) Unexploded Forest Village Exploding Mushrooms (pre-warm FNetGUIDCache first, then LOW-priority paced spawn!)
+        if #State.spawnedExploadMash > 0 and State.exploadMashSpawnDoneEpoch == myEpoch and State.exploadMashSyncedPCs[pcAddr] ~= myEpoch then
             State.exploadMashSyncedPCs[pcAddr] = myEpoch
             local emCls = LoadAssetCached(EXPLOAD_MASH_PATH, nil)
             if Ctx.SafeIsValid(emCls) then
@@ -7812,7 +9695,7 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                 if #liveUnexploded > 0 then
                     EnqueueGuestRpc(pcRef, function(qpc)
                         pcall(function() qpc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), { emCls }, {}) end)
-                    end, myEpoch, 2)
+                    end, myEpoch, 2, false)
                     DelayOnGameThread(350, function()
                         if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRef)) then return end
                         for _, rec in ipairs(liveUnexploded) do
@@ -7825,7 +9708,7 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
                             }
                             EnqueueGuestRpc(pcRef, function(qpc)
                                 pcall(function() qpc:ClientSC2Spawn(emCls, xf, FName(""), {}, {}) end)
-                            end, myEpoch, 1)
+                            end, myEpoch, 1, true)
                         end
                     end)
                 end
@@ -7846,58 +9729,9 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
             end
             enqueueDecorActorsToGuest(State.glassCrystalMap, glassMesh1, rubyMat)
         end
-
-        -- 2c) Active Higanbana Vine: nearest 120 tiles around late-joiner (pre-warm NetGUID first, paced!)
-        local stillVine = false
-        pcall(function() stillVine = (gsNow.Level_SC1_Vine == true) end)
-        if stillVine then
-            local vineCls = LoadAssetCached("/Game/BluePrints/MapSpawnSet/BP_Higurashi_Vine.BP_Higurashi_Vine_C", nil)
-            local geo = CollectAllMapGeometry(gsNow)
-            local floors = geo.floors or {}
-            if Ctx.SafeIsValid(vineCls) and #floors > 0 then
-                local ordered = {}
-                for _, t in ipairs(floors) do ordered[#ordered + 1] = t end
-                if guestLoc then
-                    table.sort(ordered, function(a, b)
-                        local da = (a.cx - guestLoc.X)^2 + (a.cy - guestLoc.Y)^2
-                        local db = (b.cx - guestLoc.X)^2 + (b.cy - guestLoc.Y)^2
-                        return da < db
-                    end)
-                end
-                local streamTiles = math.min(#ordered, 120)
-                EnqueueGuestRpc(pcRef, function(qpc)
-                    pcall(function() qpc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), { vineCls }, {}) end)
-                end, myEpoch, 2)
-                DelayOnGameThread(320, function()
-                    if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRef)) then return end
-                    for k = 1, streamTiles do
-                        local t = ordered[k]
-                        local wScale = (t.tileW or 180.0) / 180.0
-                        local xf = {
-                            Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-                            Translation = { X = t.cornerX, Y = t.cornerY, Z = t.z },
-                            Scale3D = { X = wScale, Y = wScale, Z = 1.0 },
-                        }
-                        EnqueueGuestRpc(pcRef, function(qpc)
-                            local gNow = Ctx.GetGameState()
-                            local onNow = true
-                            pcall(function() if Ctx.SafeIsValid(gNow) then onNow = (gNow.Level_SC1_Vine == true) end end)
-                            if not onNow then return end
-                            pcall(function() qpc:ClientSC2Spawn(vineCls, xf, FName("StartVine"), {}, {}) end)
-                        end, myEpoch, 1)
-                    end
-                    EnqueueGuestRpc(pcRef, function(qpc)
-                        local gNow = Ctx.GetGameState()
-                        if Ctx.SafeIsValid(gNow) then
-                            pcall(function() qpc:ClientSC2Call(gNow, FName("Start/Stop_SC1Vine"), {}, { "true" }) end)
-                        end
-                    end, myEpoch, 1)
-                end)
-            end
-        end
     end)
 
-    -- Single lightweight MPC-only confirm at 1600ms (beats guest Radius__UpdateFunc timeline without re-flooding decor!)
+    -- Single lightweight MPC + Glass collision confirm at 1600ms (beats guest Radius__UpdateFunc timeline without re-flooding decor!)
     if #glassFields > 0 or #mashFields > 0 then
         DelayOnGameThread(1600, function()
             if State.levelEpoch ~= myEpoch or (not IsActorAlive(pcRef)) then return end
@@ -7907,9 +9741,59 @@ function M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
     end
 
     if #syncedParts > 0 then
-        LogAlwaysSafe("StageGimmick: Late-joiner paced sync scheduled: %s", table.concat(syncedParts, ", "))
+        LogAlwaysSafe("StageGimmick: Guest paced sync scheduled: %s", table.concat(syncedParts, ", "))
     end
     return #syncedParts > 0
+end
+
+-- Catches up initial party Guests once their LoadingGate opens (fixes missed stage-start Map-Wide / Expload / DarkSan gimmicks!)
+function GuestSync.SyncReadyInitialGuests(gi, gs, myEpoch)
+    if not Ctx.SafeIsValid(gi) or not Ctx.SafeIsValid(gs) then return end
+    local sCfg = M.GetSettings()
+    local curLvl = tonumber(gi.CurrentLevel) or 0
+    local startFieldsReady = (State.mapWideStartEpoch == myEpoch) or ((os.clock() - (State.stageStartClock or 0)) >= 2.2)
+    ForEachRemoteGuestPC(function(pc)
+        local pcAddr = pc:GetAddress()
+        -- 1) Always pre-warm cross-stage classes/MPCs/sounds as soon as Guest finishes loading!
+        GuestSync.Prewarm(pc, gi, myEpoch)
+
+        local gp = nil
+        pcall(function() gp = pc:K2_GetPawn() end)
+        if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+        if not IsActorAlive(gp) then return end
+
+        -- 2) Level 4 enDarkSan==0 suppression for initial Guests when ready
+        if curLvl == 7 and ClampInt(sCfg.enDarkSan, 0, 2, 1) == 0 and State.darkSanL4SuppressedPCs[pcAddr] ~= myEpoch then
+            local l4 = State.darkSanL4Actor
+            if not IsActorAlive(l4) then
+                pcall(function() l4 = FindFirstOf("Level4_Reibyou_C") end)
+                if IsActorAlive(l4) then
+                    State.darkSanL4Actor = l4
+                    State.darkSanL4Epoch = myEpoch
+                end
+            end
+            if IsActorAlive(l4) then
+                local gPs = nil
+                pcall(function() gPs = pc.PlayerState end)
+                DarkSan.SuppressLevel4Guest(pc, gPs, l4, myEpoch)
+                State.darkSanL4SuppressedPCs[pcAddr] = myEpoch
+            end
+        end
+
+        -- 3) Catch-up sync ALL active stage-start / early-Magatama gimmicks for initial party Guests!
+        if startFieldsReady and State.guestInitialSynced[pcAddr] ~= myEpoch and State.lateJoinSynced[pcAddr] ~= myEpoch then
+            State.guestInitialSynced[pcAddr] = myEpoch
+            local didSync = M.SyncActiveGimmicksToLateJoiner(pc, gs, gi, false)
+            if didSync then
+                local pcRef = pc
+                DelayOnGameThread(3200, function()
+                    if State.levelEpoch == myEpoch and IsActorAlive(pcRef) then
+                        M.SyncActiveGimmicksToLateJoiner(pcRef, Ctx.GetGameState(), Ctx.GetGameInstance(), true)
+                    end
+                end)
+            end
+        end
+    end)
 end
 
 function M.OnLevelChange(gi, lvl, gm)
@@ -7924,7 +9808,7 @@ function M.OnLevelChange(gi, lvl, gm)
                 local gNow = Ctx and Ctx.GetGameInstance() or nil
                 if Ctx.SafeIsValid(gNow) and Ctx.IsMultiplayer(gNow) and (not Ctx.IsRoomHost()) then return end
                 local gsNow = Ctx and Ctx.GetGameState() or nil
-                if Ctx.SafeIsValid(gsNow) then ZeroAllFieldMpcs(gsNow) end
+                if Ctx.SafeIsValid(gsNow) then ZeroAllFieldMpcs(gsNow, -1, true) end
                 SweepStrayReplicatedDecor()
             end)
         end
@@ -8297,6 +10181,7 @@ function M.RegisterHooks()
         pcall(function() gs = selfP:get() end)
         CleanupAllSpawnedGimmicks(Ctx.GetGameInstance(), gs, "StartLevel")
         State.stageStartClock = os.clock()
+        State.stageStartedEpoch = State.levelEpoch
         local myEpoch = State.levelEpoch
         DelayOnGameThread(650, function()
             if State.levelEpoch == myEpoch then
@@ -8531,11 +10416,16 @@ function M.RegisterHooks()
                             if gloc and math.abs((gloc.Z or 0) - locSnap.Z) <= 185.0 then
                                 local dx, dy = (gloc.X or 0) - locSnap.X, (gloc.Y or 0) - locSnap.Y
                                 if (dx * dx + dy * dy) <= dmgR2 then
-                                    pcall(function()
-                                        gsRec.pc:ClientSC2Call(gsRec.ps, FName("AddDamage"), {}, {
-                                            "5.0", "NewEnumerator6", "false", locStr, "false", "false", "false"
-                                        })
-                                    end)
+                                    local psRef = gsRec.ps
+                                    EnqueueGuestRpc(gsRec.pc, function(qpc)
+                                        if Ctx.SafeIsValid(psRef) then
+                                            pcall(function()
+                                                qpc:ClientSC2Call(psRef, FName("AddDamage"), {}, {
+                                                    "5.0", "NewEnumerator6", "false", locStr, "false", "false", "false"
+                                                })
+                                            end)
+                                        end
+                                    end, myEpoch, 1, false)
                                 end
                             end
                         end
@@ -8577,6 +10467,23 @@ function M.RegisterHooks()
             end)
         end
     )
+
+    -- 3b. Track player hiding state (Host + remote Vanilla Guests) for Level 4 Darkness SAN exemption
+    hookOnce("/Script/ShadowCorridor2.SC2HideBattleLibrary:SC2_HideSetOccupant", function(_, HidePointP, PlayerP, bInsideP)
+        local hp, ps = nil, nil
+        local inside = false
+        pcall(function() hp = HidePointP:get() end)
+        pcall(function() ps = PlayerP:get() end)
+        pcall(function() inside = (bInsideP:get() == true) end)
+        if Ctx.SafeIsValid(ps) then
+            local addr = ps:GetAddress()
+            if inside then
+                State.darkSanHidingPs[addr] = GetActorLocSafe(hp) or true
+            else
+                State.darkSanHidingPs[addr] = nil
+            end
+        end
+    end)
 
     -- 4. Dynamic Actor BeginPlay/Setup hooks (Ghost, Bell, RainCurseArea, GardianPit, Vine)
     local dynamicHooks = {
@@ -8743,15 +10650,20 @@ local function BuildGimmickTabContent(outer, cp, refs, H, isNormalTab)
         if not isNormalTab then
             refs.dialSgStage = H.addDialTo(vb, refs.stageGimmickControls, "sgStage", T("현재 스테이지 (기본설정 연동)"), 6, 0, 0, 0.0)
         else
-            refs.dialSgNormalEnable = H.addDialTo(vb, refs.stageGimmickControls, "sgNormalEnable", T("일반 스테이지 기믹 적용"), 0, 0, 1, 0.0)
+            refs.dialSgNormalEnable   = H.addDialTo(vb, refs.stageGimmickControls, "sgNormalEnable",   T("일반 스테이지 기믹 적용"), 0, 0, 1, 0.0)
+            refs.dialSgMarathonEnable = H.addDialTo(vb, refs.stageGimmickControls, "sgMarathonEnable", T("바닐라 마라톤 기믹 적용"), 0, 0, 2, 3.0)
         end
 
-        -- 9 individual stage gimmick switches (0=OFF, 1=기본, 2=추가)
+        -- 10 individual stage gimmick switches (0=OFF, 1=기본, 2=추가)
         for i, def in ipairs(GIMMICK_DEFS) do
             local pad = (i == 1) and 8.0 or 3.0
             local d = H.addDialTo(vb, refs.stageGimmickControls, def.dialKey, T(def.label), 0, 0, def.maxVal, pad)
             refs.sgToggleDials[def.dialKey] = d
         end
+
+        -- Custom fog gimmicks (0=OFF, 1=곡옥 지대, 2=곡옥 맵 전역, 3=시작부터 맵 전역)
+        refs.dialSgCustomFog = H.addDialTo(vb, refs.stageGimmickControls, "sgCustomFog", T("자작 기믹: 일반 안개"),   0, 0, 3, 8.0)
+        refs.dialSgShinsiFog = H.addDialTo(vb, refs.stageGimmickControls, "sgShinsiFog", T("자작 기믹: 신자의 안개"), 0, 0, 3, 3.0)
 
         -- Range scale, Map-Wide (5 zone gimmicks), & count tuning dials
         refs.dialSgRangeScale       = H.addDialTo(vb, refs.stageGimmickControls, "sgRangeScale",       T("기믹 범위 배율 (전체 적용)"),        0, 0, 11, 8.0)
@@ -8822,17 +10734,23 @@ end
 function M.SetupTabDials(refs, setupDial, setupBtn, selLvl)
     local s = M.GetSettings(refs)
     local normalEn = (Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) == 1) and 1 or 0
+    local marEn = ClampInt(Ctx and Ctx.Config and Ctx.Config.marathonStageGimmickEnabled, 0, 2, 0)
     if Ctx.SafeIsValid(refs.dialSgStage) then
         setupDial(refs.dialSgStage, 0, selLvl or 4, T("현재 스테이지 (기본설정 연동)"))
     end
     if Ctx.SafeIsValid(refs.dialSgNormalEnable) then
         setupDial(refs.dialSgNormalEnable, normalEn, 4, T("일반 스테이지 기믹 적용"))
     end
+    if Ctx.SafeIsValid(refs.dialSgMarathonEnable) then
+        setupDial(refs.dialSgMarathonEnable, marEn, 4, T("바닐라 마라톤 기믹 적용"))
+    end
     if refs.sgToggleDials then
         for _, def in ipairs(GIMMICK_DEFS) do
             setupDial(refs.sgToggleDials[def.dialKey], ClampInt(s[def.key], 0, def.maxVal, 1), 4, T(def.label))
         end
     end
+    setupDial(refs.dialSgCustomFog,      ClampInt(s.enCustomFog, 0, 3, 0), 4, T("자작 기믹: 일반 안개"))
+    setupDial(refs.dialSgShinsiFog,      ClampInt(s.enShinsiFog, 0, 3, 0), 4, T("자작 기믹: 신자의 안개"))
     setupDial(refs.dialSgRangeScale,     s.rangeScaleIdx,    4, T("기믹 범위 배율 (전체 적용)"))
     setupDial(refs.dialSgGlobalBell,     s.globalBell,       4, T("1장 학사 맵 전역 (종소리)"))
     setupDial(refs.dialSgGlobalGhost,    s.globalGhost,      4, T("4장 영혼 맵 전역 (유령 비명)"))
@@ -8870,13 +10788,16 @@ function M.RefreshTabLabels(refs, SetWidgetText)
             pcall(function() b.Text = FText(T(key)); b:ResetText() end)
         end
     end
-    setDialTitle(refs.dialSgStage,        "현재 스테이지 (기본설정 연동)")
-    setDialTitle(refs.dialSgNormalEnable, "일반 스테이지 기믹 적용")
+    setDialTitle(refs.dialSgStage,          "현재 스테이지 (기본설정 연동)")
+    setDialTitle(refs.dialSgNormalEnable,   "일반 스테이지 기믹 적용")
+    setDialTitle(refs.dialSgMarathonEnable, "바닐라 마라톤 기믹 적용")
     if refs.sgToggleDials then
         for _, def in ipairs(GIMMICK_DEFS) do
             setDialTitle(refs.sgToggleDials[def.dialKey], def.label)
         end
     end
+    setDialTitle(refs.dialSgCustomFog,      "자작 기믹: 일반 안개")
+    setDialTitle(refs.dialSgShinsiFog,      "자작 기믹: 신자의 안개")
     setDialTitle(refs.dialSgRangeScale,     "기믹 범위 배율 (전체 적용)")
     setDialTitle(refs.dialSgGlobalBell,     "1장 학사 맵 전역 (종소리)")
     setDialTitle(refs.dialSgGlobalGhost,    "4장 영혼 맵 전역 (유령 비명)")
@@ -8909,6 +10830,10 @@ end
 function M.FormatDialLabel(key, val)
     if key == "sgNormalEnable" then
         return (val == 1) and T("ON (일반 스테이지 적용)") or T("OFF (바닐라 원본 유지)")
+    elseif key == "sgMarathonEnable" then
+        if val == 1 then return T("ON (일반 기믹 설정 적용)")
+        elseif val == 2 then return T("ON (커스텀 기믹 설정 적용)")
+        else return T("OFF (바닐라 원본 유지)") end
     end
     local def = DIALKEY_TO_DEF[key]
     if def then
@@ -8917,6 +10842,8 @@ function M.FormatDialLabel(key, val)
         elseif val == 2 and def.maxVal >= 2 then
             if key == "sgShadow" then
                 return T("추가 (전 스테이지 시간 주기)")
+            elseif key == "sgDarkSan" then
+                return T("추가 (전 스테이지 소등 시)")
             elseif key == "sgExploadMash" then
                 return T("추가 (전 스테이지 구역 배치)")
             end
@@ -8924,6 +10851,11 @@ function M.FormatDialLabel(key, val)
         else
             return T("기본 (해당 스테이지만)")
         end
+    elseif key == "sgCustomFog" or key == "sgShinsiFog" then
+        if val == 1 then return T("곡옥 지대 (지역 안개)")
+        elseif val == 2 then return T("곡옥 발동 (맵 전역)")
+        elseif val == 3 then return T("시작부터 맵 전역 (상시)")
+        else return T("OFF (끄기)") end
     elseif key == "sgRangeScale" then
         return M.GetRangeScaleLabel(val)
     elseif key == "sgGlobalBell" or key == "sgGlobalGhost" then
@@ -8971,11 +10903,24 @@ function M.HandleDialChange(key, dialObj, val, refs)
                 (Ctx.Config.normalStageGimmickEnabled == 1) and T("ON (일반 스테이지 적용)") or T("OFF (바닐라 원본 유지)")), 0)
         end
         return true, true
+    elseif key == "sgMarathonEnable" then
+        if Ctx and Ctx.Config then
+            local mv = ClampInt(val, 0, 2, 0)
+            Ctx.Config.marathonStageGimmickEnabled = mv
+            Ctx.Notify(T("바닐라 마라톤 기믹 적용: %s", M.FormatDialLabel("sgMarathonEnable", mv)), 0)
+        end
+        return true, true
     end
     local handled = false
     local def = DIALKEY_TO_DEF[key]
     if def then
         s[def.key] = ClampInt(val, 0, def.maxVal, 1)
+        handled = true
+    elseif key == "sgCustomFog" then
+        s.enCustomFog = ClampInt(val, 0, 3, 0)
+        handled = true
+    elseif key == "sgShinsiFog" then
+        s.enShinsiFog = ClampInt(val, 0, 3, 0)
         handled = true
     elseif key == "sgRangeScale" then
         s.rangeScaleIdx = ClampInt(val, 0, 11, 3)
@@ -9018,8 +10963,11 @@ function M.HandleDialChange(key, dialObj, val, refs)
         handled = true
     end
     if handled then
-        -- Auto-enable Normal Stage Gimmicks when user edits any gimmick dial on Normal tab!
-        if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 and M.IsModified(true) then
+        -- Auto-enable Normal Stage Gimmicks when user edits any gimmick dial on Normal tab (only if Marathon toggle is also OFF!)
+        if isNormal and Ctx and Ctx.Config
+            and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1
+            and (tonumber(Ctx.Config.marathonStageGimmickEnabled) or 0) == 0
+            and M.IsModified(true) then
             Ctx.Config.normalStageGimmickEnabled = 1
         end
         return true, true
@@ -9036,11 +10984,17 @@ local function SyncAllTab8Dials(refs, s)
         local normalEn = (Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) == 1) and 1 or 0
         sync(refs.dialSgNormalEnable, normalEn)
     end
+    if Ctx.SafeIsValid(refs.dialSgMarathonEnable) then
+        local marEn = ClampInt(Ctx and Ctx.Config and Ctx.Config.marathonStageGimmickEnabled, 0, 2, 0)
+        sync(refs.dialSgMarathonEnable, marEn)
+    end
     if refs.sgToggleDials then
         for _, def in ipairs(GIMMICK_DEFS) do
             sync(refs.sgToggleDials[def.dialKey], ClampInt(s[def.key], 0, def.maxVal, 1))
         end
     end
+    sync(refs.dialSgCustomFog,      ClampInt(s.enCustomFog, 0, 3, 0))
+    sync(refs.dialSgShinsiFog,      ClampInt(s.enShinsiFog, 0, 3, 0))
     sync(refs.dialSgRangeScale,     s.rangeScaleIdx)
     sync(refs.dialSgGlobalBell,     s.globalBell)
     sync(refs.dialSgGlobalGhost,    s.globalGhost)
@@ -9065,10 +11019,15 @@ end
 
 function M.HandleButtonClick(key, refs)
     local isNormal = (refs and refs.isNormalTab == true)
-    if key == "sgAllAdd" then
-        if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 then
+    local function autoEnableNormalIfIdle()
+        if isNormal and Ctx and Ctx.Config
+            and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1
+            and (tonumber(Ctx.Config.marathonStageGimmickEnabled) or 0) == 0 then
             Ctx.Config.normalStageGimmickEnabled = 1
         end
+    end
+    if key == "sgAllAdd" then
+        autoEnableNormalIfIdle()
         local s = M.SetAllGimmicksMode(2, isNormal)
         SyncAllTab8Dials(refs, s)
         Ctx.Notify(T("스테이지 기믹 %d종을 '추가 (전 스테이지 발동)'으로 설정했습니다.", #GIMMICK_DEFS), 0)
@@ -9079,9 +11038,7 @@ function M.HandleButtonClick(key, refs)
         Ctx.Notify(T("모든 스테이지 기믹을 '기본 (해당 스테이지만)'으로 설정했습니다."), 0)
         return true
     elseif key == "sgAllOff" then
-        if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 then
-            Ctx.Config.normalStageGimmickEnabled = 1
-        end
+        autoEnableNormalIfIdle()
         local s = M.SetAllGimmicksMode(0, isNormal)
         SyncAllTab8Dials(refs, s)
         Ctx.Notify(T("모든 스테이지 기믹을 OFF로 설정했습니다."), 0)
@@ -9099,9 +11056,7 @@ function M.HandleButtonClick(key, refs)
             for _, vdef in ipairs(VINE_AI_DEFS) do s[vdef.key] = vdef.default end
             Ctx.Notify(T("피안화 영원AI: 기본(영원의 배회자만)으로 복원했습니다."), 0)
         else
-            if isNormal and Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) ~= 1 then
-                Ctx.Config.normalStageGimmickEnabled = 1
-            end
+            autoEnableNormalIfIdle()
             for _, vdef in ipairs(VINE_AI_DEFS) do s[vdef.key] = 1 end
             Ctx.Notify(T("피안화 영원AI: 전체 %d종 개체에 적용했습니다.", #VINE_AI_DEFS), 0)
         end
@@ -9127,11 +11082,16 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
     if Ctx.SafeIsValid(refs.dialSgNormalEnable) then
         FormatDialFn(refs.dialSgNormalEnable)
     end
+    if Ctx.SafeIsValid(refs.dialSgMarathonEnable) then
+        FormatDialFn(refs.dialSgMarathonEnable)
+    end
     if refs.sgToggleDials then
         for _, def in ipairs(GIMMICK_DEFS) do
             FormatDialFn(refs.sgToggleDials[def.dialKey])
         end
     end
+    FormatDialFn(refs.dialSgCustomFog)
+    FormatDialFn(refs.dialSgShinsiFog)
     FormatDialFn(refs.dialSgRangeScale)
     FormatDialFn(refs.dialSgGlobalBell)
     FormatDialFn(refs.dialSgGlobalGhost)
@@ -9161,14 +11121,16 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
     local s = M.GetSettings(isNormal)
     local normalOn = (Ctx and Ctx.Config and tonumber(Ctx.Config.normalStageGimmickEnabled) == 1)
     local normalStatus = normalOn and T("ON (일반 스테이지 적용)") or T("OFF (바닐라 원본 유지)")
+    local marVal = ClampInt(Ctx and Ctx.Config and Ctx.Config.marathonStageGimmickEnabled, 0, 2, 0)
+    local marStatus = M.FormatDialLabel("sgMarathonEnable", marVal)
 
     local sumLines
     if isNormal then
         sumLines = {
             T("일반 스테이지 적용 상태: %s", normalStatus),
+            T("바닐라 마라톤 적용 상태: %s", marStatus),
             T("일반 기믹 요약: %s", M.GetShortSummary(true)),
-            T("설정 의미: [OFF]=끄기 / [기본]=해당 스테이지만 / [추가]=모든 스테이지 발동·배치"),
-            T("적용 대상: 일반 스테이지 전용 (커스텀 게임과 완전히 독립 / 스코어 어택·리더보드 제외)"),
+            T("적용 대상: 일반 스테이지 · 바닐라 마라톤 (커스텀 게임과 독립 / 스코어 어택·리더보드 제외)"),
             T("멀티플레이: 바닐라 게스트 판정 + 유리/버섯 바닥 셰이더(MPC) 자동 동기화"),
         }
     else
@@ -9202,6 +11164,10 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
         det[#det + 1] = string.format("%s[%s] %s (%s)", mark, st, T(def.label), T(def.param))
     end
     det[#det + 1] = ""
+    det[#det + 1] = T("[자작 안개 기믹]")
+    det[#det + 1] = T(" · 일반 안개: ") .. M.FormatDialLabel("sgCustomFog", ClampInt(s.enCustomFog, 0, 3, 0))
+    det[#det + 1] = T(" · 신자의 안개: ") .. M.FormatDialLabel("sgShinsiFog", ClampInt(s.enShinsiFog, 0, 3, 0))
+    det[#det + 1] = ""
     det[#det + 1] = T("[범위 · 수량 설정]")
     det[#det + 1] = T(" · 기믹 범위 배율: ") .. M.GetRangeScaleLabel(s.rangeScaleIdx)
     local gwList = {}
@@ -9231,7 +11197,7 @@ function M.RefreshTabUI(refs, selLvl, SetWidgetText, FormatDialFn)
     if not isNormal then
         det[#det + 1] = T(" · 커스텀 배회자 9종 다이얼 상한: 60마리 확장 적용 중")
     else
-        det[#det + 1] = T(" · 커스텀 게임과 완전히 독립된 일반 스테이지 전용 기믹 설정입니다.")
+        det[#det + 1] = T(" · 일반 스테이지 및 바닐라 마라톤(1=일반 설정 / 2=커스텀 설정)에 적용됩니다.")
     end
     SetWidgetText(refs.sgDetailText, table.concat(det, "\n"))
 end
@@ -9263,33 +11229,47 @@ end
 local function SetPawnMashroomFlag(pc, pawn, isLocal, inside)
     if isLocal then
         pcall(function() pawn:CheckLevel7MashroomArea(inside, pawn) end)
-    elseif Ctx.SafeIsValid(pc) then
-        pcall(function()
-            pc:ClientSC2Call(pawn, FName("CheckLevel7MashroomArea"), { pawn }, { inside and "true" or "false" })
-        end)
+    elseif IsActorAlive(pc) and IsActorAlive(pawn) then
+        local pRef = pawn
+        local vStr = inside and "true" or "false"
+        EnqueueGuestRpc(pc, function(qpc)
+            if IsActorAlive(pRef) then
+                pcall(function() qpc:ClientSC2Call(pRef, FName("CheckLevel7MashroomArea"), { pRef }, { vStr }) end)
+            end
+        end, State.levelEpoch, 1, false)
     end
 end
 
 local function EnforceCrossStageZones(gi)
-    -- 00) Catch-up guard: if late AddMagatamaReset, slow map generation, or hot-reload cancelled StartLevel timers,
-    --     reliably launch Map-Wide start fields & Exploding Mushrooms once the stage has been active >= 1.5s!
+    -- Strict post-StartLevel gate: NEVER fire Map-Wide start fields, DarkSan, Level3Shadow, or Guest sync
+    -- during pre-StartLevel map generation / Marathon floor transitions (stale StageTimer > 0.5 used to fire 40s early!)
+    if State.stageStartedEpoch ~= State.levelEpoch then
+        return
+    end
+
+    -- 00) Catch-up guard: if slow map generation delayed StartLevel timers, launch start fields once >= 1.5s after StartLevel!
     local nowCatch = os.clock()
     if (State.stageStartClock or 0) == 0 then
         State.stageStartClock = nowCatch
     end
+    local gsNow = Ctx.GetGameState()
     if ((nowCatch - State.stageStartClock) >= 1.5) and ((nowCatch - (State.startGimmickCatchupAt or 0)) >= 2.0) then
         if State.mapWideStartEpoch ~= State.levelEpoch or State.exploadMashPlacedEpoch ~= State.levelEpoch then
             State.startGimmickCatchupAt = nowCatch
-            local gsCatch = Ctx.GetGameState()
-            if Ctx.SafeIsValid(gsCatch) then
+            if Ctx.SafeIsValid(gsNow) then
                 if State.exploadMashPlacedEpoch ~= State.levelEpoch then
-                    SpawnExploadMashroomsForStage(gi, gsCatch, State.levelEpoch, 0)
+                    SpawnExploadMashroomsForStage(gi, gsNow, State.levelEpoch, 0)
                 end
                 if State.mapWideStartEpoch ~= State.levelEpoch then
-                    SpawnMapWideStartFields(gi, gsCatch, State.levelEpoch, 0)
+                    SpawnMapWideStartFields(gi, gsNow, State.levelEpoch, 0)
                 end
             end
         end
+    end
+
+    -- 00b) Pre-warm & catch-up sync initial party Guests the instant their LoadingGate opens!
+    if Ctx.SafeIsValid(gsNow) and Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+        GuestSync.SyncReadyInitialGuests(gi, gsNow, State.levelEpoch)
     end
 
     -- 0a) Proximity-stream Map-Wide Glass crystals & Higanbana vines smoothly as the player moves (O(1) grid, ZERO FindAllOf!)
@@ -9300,14 +11280,21 @@ local function EnforceCrossStageZones(gi)
         PumpWideVineStream(gi, false)
     end
 
-    -- 0) Level 7 Glass Field Collision & Overlap Guarantee (uses trackedZones -> ZERO FindAllOf per tick!)
+    -- 0) Level 7 Glass Field Collision & Overlap Guarantee (Host native overlap + TArray fallback + 2-stage Guest pulse!)
     local glassAreas = GetTrackedLiveZones("glass")
     if #glassAreas > 0 then
         local wideGlass = IsKindMapWide("glass")
         local rGlass = M.GetRangeScale()
+        local colScaleG = wideGlass and MAP_WIDE_SCALE or rGlass
+        local scaleArgG = (wideGlass or math.abs(rGlass - 1.0) > 0.01)
+            and string.format("(X=%.3f,Y=%.3f,Z=%.3f)", colScaleG, colScaleG, colScaleG) or nil
         local glassZones = {}
         for _, fa in ipairs(glassAreas) do
             local loc = GetActorLocSafe(fa)
+            local fAddr = fa:GetAddress()
+            if not State.glassFieldBornAt[fAddr] then
+                State.glassFieldBornAt[fAddr] = nowCatch
+            end
             local rad = 0
             pcall(function()
                 if Ctx.SafeIsValid(fa.SphereCollision) then
@@ -9330,7 +11317,21 @@ local function EnforceCrossStageZones(gi)
             end)
             if wideGlass then rad = math.max(rad, MAP_WIDE_RADIUS) end
             if loc and rad > 50.0 then
-                glassZones[#glassZones + 1] = { actor = fa, loc = loc, r2 = rad * rad, rad = rad }
+                local cls, clsName = nil, FName("")
+                pcall(function()
+                    cls = fa:GetClass()
+                    if Ctx.SafeIsValid(cls) and cls.GetFName then clsName = cls:GetFName() end
+                end)
+                glassZones[#glassZones + 1] = {
+                    actor = fa,
+                    addr = fAddr,
+                    bornAt = State.glassFieldBornAt[fAddr] or nowCatch,
+                    cls = cls,
+                    clsName = clsName,
+                    loc = loc,
+                    r2 = rad * rad,
+                    rad = rad,
+                }
             end
         end
         if #glassZones > 0 then
@@ -9357,28 +11358,26 @@ local function EnforceCrossStageZones(gi)
                     if hitGlass then
                         local curOvCnt = 0
                         pcall(function() curOvCnt = CountTArraySafe(lp.Overlapping_Level7GlassFeild) end)
-                        if curOvCnt == 0 then
+                        if curOvCnt == 0 and (nowCatch >= (State.hostGlassRetryAt or 0)) then
+                            State.hostGlassRetryAt = nowCatch + 1.5
                             pcall(function()
                                 local sp = hitGlass.actor.SphereCollision
                                 if Ctx.SafeIsValid(sp) then
-                                    local prevCol = 1
-                                    pcall(function()
-                                        local c = tonumber(sp:GetCollisionEnabled()) or 1
-                                        if c > 0 then prevCol = c end
-                                    end)
-                                    sp:SetCollisionEnabled(0)
-                                    sp:SetCollisionEnabled(prevCol)
-                                    sp:UpdateOverlaps(true)
+                                    if sp.SetGenerateOverlapEvents then sp:SetGenerateOverlapEvents(true) end
+                                    sp:SetCollisionEnabled(1)
                                 end
+                                hitGlass.actor:SetActorEnableCollision(false)
+                                hitGlass.actor:SetActorEnableCollision(true)
+                                if hitGlass.actor.UpdateOverlaps then hitGlass.actor:UpdateOverlaps(true) end
+                                if lp.UpdateOverlaps then lp:UpdateOverlaps(true) end
                                 curOvCnt = CountTArraySafe(lp.Overlapping_Level7GlassFeild)
-                                if curOvCnt == 0 and hitGlass.actor.BndEvt__BP_Level7_GlassFeald_SphereCollision_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature then
-                                    hitGlass.actor:BndEvt__BP_Level7_GlassFeald_SphereCollision_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature(
-                                        hitGlass.actor.SphereCollision, lp, lp.CapsuleComponent, 0, false, {}
-                                    )
+                                -- Direct UE4SS TArray assignment fallback (KismetArrayLibrary:Array_AddUnique is CustomThunk and no-ops from Lua!)
+                                if curOvCnt == 0 then
+                                    lp.Overlapping_Level7GlassFeild = { hitGlass.actor }
                                     curOvCnt = CountTArraySafe(lp.Overlapping_Level7GlassFeild)
                                 end
                             end)
-                            if not State.glassDiagLogged then
+                            if (not State.glassDiagLogged) or curOvCnt > 0 then
                                 State.glassDiagLogged = true
                                 LogAlwaysSafe("StageGimmick: Glass overlap enforced (wide=%s, rad=%.0f, ovCnt=%d)",
                                     tostring(wideGlass), hitGlass.rad or 0, curOvCnt)
@@ -9387,54 +11386,166 @@ local function EnforceCrossStageZones(gi)
                     end
                 end
             end
+
+            -- Remote ready Guests: 2-stage collision pulse (Stage 1 >= 0.4s after spawn, Stage 2 >= 3.8s AFTER 3s Radius timeline!)
+            if Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+                local pcsG = GetCachedPlayerControllers(2.5)
+                if type(pcsG) == "table" then
+                    for _, pc in ipairs(pcsG) do
+                        if GuestSync.IsPcReady(pc) then
+                            local gp = nil
+                            pcall(function() gp = pc:K2_GetPawn() end)
+                            if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+                            if IsActorAlive(gp) then
+                                local gfn, gDead = "", false
+                                pcall(function() gfn = gp:GetFullName() end)
+                                pcall(function()
+                                    if Ctx.SafeIsValid(gp.PlayerState) then gDead = (gp.PlayerState.IsDead_waitingRevive == true) end
+                                end)
+                                if (not gDead) and type(gfn) == "string" and (not gfn:find("Snail", 1, true)) then
+                                    local gloc = GetActorLocSafe(gp)
+                                    if gloc then
+                                        local pcAddr = pc:GetAddress()
+                                        for _, z in ipairs(glassZones) do
+                                            local gKey = tostring(pcAddr) .. "_" .. tostring(z.addr)
+                                            local gSt = State.glassGuestEnforced[gKey]
+                                            local curStage = (type(gSt) == "table") and (gSt.stage or 0) or (gSt and 2 or 0)
+                                            if curStage < 2 then
+                                                local age = nowCatch - (z.bornAt or nowCatch)
+                                                local wantStage = (curStage == 0 and age >= 0.4) and 1
+                                                    or ((curStage < 2 and age >= 3.8) and 2 or 0)
+                                                if wantStage > 0 then
+                                                    local dx, dy, dz = gloc.X - z.loc.X, gloc.Y - z.loc.Y, gloc.Z - z.loc.Z
+                                                    if (dx * dx + dy * dy + dz * dz) <= z.r2 then
+                                                        State.glassGuestEnforced[gKey] = { stage = wantStage, at = nowCatch }
+                                                        if Ctx.SafeIsValid(z.cls) then
+                                                            GuestSync.PulseGlassCollision(pc, z.cls, z.clsName, z.loc, scaleArgG, State.levelEpoch)
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
         end
     end
 
-    -- 0b) Level 4 Map-Wide Ghost Scream Sphere Guarantee (uses trackedZones -> ZERO FindAllOf per tick!)
-    if IsKindMapWide("ghost") then
-        local ghosts = GetTrackedLiveZones("ghost")
-        if #ghosts > 0 then
-            local lp = GetLocalPawn(gi)
-            local lps = Ctx.SafeIsValid(lp) and lp.PlayerState or nil
-            local lpSnail = false
-            if IsActorAlive(lp) then
-                local fn = ""
-                pcall(function() fn = lp:GetFullName() end)
-                lpSnail = (type(fn) == "string" and fn:find("Snail", 1, true) ~= nil)
+    -- 0b) Unified Level 4 Ghost + Level 1 School Bell MapSANEffect Guarantee (Host + ready Vanilla Guests!)
+    --     Both BP_Level4_Ghost_C and School_MagatamaBell_C drive PlayerState.MapSANEffect. Unifying them
+    --     prevents Bell's OnAudioFinished from clearing Ghost's MapSANEffect and enforces Map-Wide on Guests!
+    local liveGhosts = GetTrackedLiveZones("ghost")
+    local liveBells  = GetTrackedLiveZones("bell")
+    if #liveGhosts > 0 or #liveBells > 0 or next(State.mapSanForced) ~= nil then
+        local wideGhost = IsKindMapWide("ghost")
+        local wideBell  = IsKindMapWide("bell")
+        local rSan = M.GetRangeScale()
+        local sanZones = {}
+        for _, gh in ipairs(liveGhosts) do
+            local loc = GetActorLocSafe(gh)
+            local rad = 0.0
+            pcall(function()
+                if Ctx.SafeIsValid(gh.Sphere) then
+                    rad = tonumber(gh.Sphere:GetScaledSphereRadius()) or 0.0
+                    if wideGhost and rad < 40000.0 then
+                        gh.Sphere:SetRelativeScale3D({ X = MAP_WIDE_SCALE, Y = MAP_WIDE_SCALE, Z = MAP_WIDE_SCALE })
+                        gh.Sphere:SetSphereRadius(MAP_WIDE_RADIUS, true)
+                        rad = MAP_WIDE_RADIUS
+                    end
+                end
+            end)
+            if wideGhost then rad = math.max(rad, MAP_WIDE_RADIUS) end
+            if rad <= 50.0 then rad = 900.0 * rSan end
+            if loc then sanZones[#sanZones + 1] = { loc = loc, r2 = rad * rad, wide = wideGhost } end
+        end
+        for _, bl in ipairs(liveBells) do
+            local loc = GetActorLocSafe(bl)
+            local rad = 0.0
+            pcall(function()
+                if Ctx.SafeIsValid(bl.AreaCollision) then
+                    rad = tonumber(bl.AreaCollision:GetScaledSphereRadius()) or 0.0
+                    if wideBell and rad < 40000.0 then
+                        bl.AreaCollision:SetRelativeScale3D({ X = MAP_WIDE_SCALE, Y = MAP_WIDE_SCALE, Z = MAP_WIDE_SCALE })
+                        bl.AreaCollision:SetSphereRadius(MAP_WIDE_RADIUS, true)
+                        rad = MAP_WIDE_RADIUS
+                    end
+                end
+            end)
+            if wideBell then rad = math.max(rad, MAP_WIDE_RADIUS) end
+            if rad <= 50.0 then rad = 1200.0 * rSan end
+            if loc then sanZones[#sanZones + 1] = { loc = loc, r2 = rad * rad, wide = wideBell } end
+        end
+
+        local isMultiSan = Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost()
+        local seenSan = {}
+        local pcsSan = GetCachedPlayerControllers(2.5)
+        if type(pcsSan) == "table" then
+            for _, pc in ipairs(pcsSan) do
+                if IsActorAlive(pc) then
+                    local isLoc = false
+                    pcall(function() isLoc = (pc:IsLocalController() == true) end)
+                    if isLoc or (isMultiSan and GuestSync.IsPcReady(pc)) then
+                        local pawn, ps = nil, nil
+                        pcall(function() pawn = pc:K2_GetPawn() end)
+                        if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
+                        pcall(function() ps = pc.PlayerState end)
+                        if IsActorAlive(pawn) and Ctx.SafeIsValid(ps) then
+                            local psAddr = ps:GetAddress()
+                            seenSan[psAddr] = true
+                            local pfn, isDead = "", false
+                            pcall(function() pfn = pawn:GetFullName() end)
+                            pcall(function() isDead = (ps.IsDead_waitingRevive == true) or (ps.IsDead == true) end)
+                            local insideSan = false
+                            if (#sanZones > 0) and (not isDead) and type(pfn) == "string" and (not pfn:find("Snail", 1, true)) then
+                                local ploc = GetActorLocSafe(pawn)
+                                if ploc then
+                                    for _, z in ipairs(sanZones) do
+                                        if z.wide then
+                                            insideSan = true
+                                            break
+                                        end
+                                        local dx, dy, dz = ploc.X - z.loc.X, ploc.Y - z.loc.Y, ploc.Z - z.loc.Z
+                                        if (dx * dx + dy * dy + dz * dz) <= z.r2 then
+                                            insideSan = true
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                            local rec = State.mapSanForced[psAddr]
+                            if insideSan then
+                                if isLoc then
+                                    pcall(function()
+                                        if ps.MapSANEffect ~= true then ps.MapSANEffect = true end
+                                    end)
+                                    State.mapSanForced[psAddr] = { pc = pc, ps = ps, isLocal = true, active = true }
+                                elseif (not rec) or (not rec.active) then
+                                    GuestSync.SetGuestBool(pc, ps, "MapSANEffect", true, State.levelEpoch)
+                                    State.mapSanForced[psAddr] = { pc = pc, ps = ps, isLocal = false, active = true }
+                                end
+                            elseif rec and rec.active then
+                                if isLoc then
+                                    pcall(function() if ps.MapSANEffect ~= nil then ps.MapSANEffect = false end end)
+                                else
+                                    GuestSync.SetGuestBool(pc, ps, "MapSANEffect", false, State.levelEpoch)
+                                end
+                                State.mapSanForced[psAddr] = nil
+                            end
+                        end
+                    end
+                end
             end
-            for _, gh in ipairs(ghosts) do
-                pcall(function()
-                    if Ctx.SafeIsValid(gh.Sphere) then
-                        local sr = tonumber(gh.Sphere:GetScaledSphereRadius()) or 0
-                        if sr < 40000.0 then
-                            gh.Sphere:SetRelativeScale3D({ X = MAP_WIDE_SCALE, Y = MAP_WIDE_SCALE, Z = MAP_WIDE_SCALE })
-                            gh.Sphere:SetSphereRadius(MAP_WIDE_RADIUS, true)
-                            if gh.UpdateOverlaps then gh:UpdateOverlaps(true) end
-                        end
-                    end
-                    if IsActorAlive(lp) and (not lpSnail) and Ctx.SafeIsValid(lps) then
-                        local gAddr = gh:GetAddress()
-                        local inSan = (lps.InSANEffectiveZone == true)
-                        if (not inSan) and (not State.ghostEnforcedAddrs[gAddr]) then
-                            State.ghostEnforcedAddrs[gAddr] = true
-                            if Ctx.SafeIsValid(gh.Sphere) then
-                                local prevCol = 1
-                                pcall(function()
-                                    local c = tonumber(gh.Sphere:GetCollisionEnabled()) or 1
-                                    if c > 0 then prevCol = c end
-                                end)
-                                gh.Sphere:SetCollisionEnabled(0)
-                                gh.Sphere:SetCollisionEnabled(prevCol)
-                                gh.Sphere:UpdateOverlaps(true)
-                            end
-                            if (lps.InSANEffectiveZone ~= true) and gh.BndEvt__BP_Level4_Ghost_Sphere_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature then
-                                gh:BndEvt__BP_Level4_Ghost_Sphere_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature(
-                                    gh.Sphere, lp, lp.CapsuleComponent, 0, false, {}
-                                )
-                            end
-                        end
-                    end
-                end)
+        end
+        for psAddr, rec in pairs(State.mapSanForced) do
+            if not seenSan[psAddr] then
+                if rec and rec.active and (not rec.isLocal) and IsActorAlive(rec.pc) and Ctx.SafeIsValid(rec.ps) then
+                    GuestSync.SetGuestBool(rec.pc, rec.ps, "MapSANEffect", false, State.levelEpoch)
+                end
+                State.mapSanForced[psAddr] = nil
             end
         end
     end
@@ -9479,18 +11590,18 @@ local function EnforceCrossStageZones(gi)
         local pcs = GetCachedPlayerControllers(2.5)
         if type(pcs) == "table" then
             for _, pc in ipairs(pcs) do
-                if Ctx.SafeIsValid(pc) then
-                    local pawn = nil
-                    pcall(function() pawn = pc:K2_GetPawn() end)
-                    if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
-                    local hasFlag = false
-                    if Ctx.SafeIsValid(pawn) then
-                        pcall(function() hasFlag = (pawn.IsoverlapMashroom ~= nil) end)
-                    end
-                    if hasFlag then
-                        local isLocal = false
-                        pcall(function() isLocal = pc:IsLocalController() == true end)
-                        if isLocal or isMulti then
+                if IsActorAlive(pc) then
+                    local isLocal = false
+                    pcall(function() isLocal = pc:IsLocalController() == true end)
+                    if isLocal or (isMulti and GuestSync.IsPcReady(pc)) then
+                        local pawn = nil
+                        pcall(function() pawn = pc:K2_GetPawn() end)
+                        if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
+                        local hasFlag = false
+                        if IsActorAlive(pawn) then
+                            pcall(function() hasFlag = (pawn.IsoverlapMashroom ~= nil) end)
+                        end
+                        if hasFlag then
                             local addr = pawn:GetAddress()
                             seen[addr] = true
                             local ploc = GetActorLocSafe(pawn)
@@ -9551,22 +11662,22 @@ local function EnforceCrossStageZones(gi)
         end
     end
 
-    -- 2) Level 2 Magatama Rain-Leak local Host overlap guarantee
-    if #State.activeRainZones > 0 or State.rainForcedLocal then
+    -- 2) Level 2 Magatama Rain-Leak overlap guarantee (Host + ready Vanilla Guests!)
+    if #State.activeRainZones > 0 or State.rainForcedLocal or next(State.guestRainForced) ~= nil then
+        for i = #State.activeRainZones, 1, -1 do
+            if not Ctx.SafeIsValid(State.activeRainZones[i].mag) then
+                table.remove(State.activeRainZones, i)
+            end
+        end
         local localPawn = GetLocalPawn(gi)
         local ploc = GetActorLocSafe(localPawn)
         local hitZone = nil
         if ploc then
-            for i = #State.activeRainZones, 1, -1 do
-                local z = State.activeRainZones[i]
-                if not Ctx.SafeIsValid(z.mag) then
-                    table.remove(State.activeRainZones, i)
-                else
-                    local dx, dy, dz = ploc.X - z.loc.X, ploc.Y - z.loc.Y, ploc.Z - z.loc.Z
-                    if (dx * dx + dy * dy + dz * dz) <= (z.radius * z.radius) then
-                        hitZone = z
-                        break
-                    end
+            for _, z in ipairs(State.activeRainZones) do
+                local dx, dy, dz = ploc.X - z.loc.X, ploc.Y - z.loc.Y, ploc.Z - z.loc.Z
+                if (dx * dx + dy * dy + dz * dz) <= (z.radius * z.radius) then
+                    hitZone = z
+                    break
                 end
             end
         end
@@ -9599,23 +11710,107 @@ local function EnforceCrossStageZones(gi)
                 end
             end)
         end
+
+        -- Remote ready Guests: enforce InKegare_Rain_RinuMagatama via SC2_SetBoolByName!
+        if Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+            local pcsR = GetCachedPlayerControllers(2.5)
+            if type(pcsR) == "table" then
+                for _, pc in ipairs(pcsR) do
+                    if GuestSync.IsPcReady(pc) then
+                        local gp, gps = nil, nil
+                        pcall(function() gp = pc:K2_GetPawn() end)
+                        if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+                        pcall(function() gps = pc.PlayerState end)
+                        if IsActorAlive(gp) and Ctx.SafeIsValid(gps) then
+                            local psAddr = gps:GetAddress()
+                            local gfn, gDead = "", false
+                            pcall(function() gfn = gp:GetFullName() end)
+                            pcall(function() gDead = (gps.IsDead == true) or (gps.IsDead_waitingRevive == true) end)
+                            local inMagRain = false
+                            if (#State.activeRainZones > 0) and (not gDead) and type(gfn) == "string" and (not gfn:find("Snail", 1, true)) then
+                                local gloc = GetActorLocSafe(gp)
+                                if gloc then
+                                    for _, z in ipairs(State.activeRainZones) do
+                                        local dx, dy, dz = gloc.X - z.loc.X, gloc.Y - z.loc.Y, gloc.Z - z.loc.Z
+                                        if (dx * dx + dy * dy + dz * dz) <= (z.radius * z.radius) then
+                                            inMagRain = true
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                            local rec = State.guestRainForced[psAddr]
+                            if inMagRain then
+                                if (not rec) or (not rec.mag) then
+                                    GuestSync.SetGuestBool(pc, gps, "InKegare_Rain_RinuMagatama", true, State.levelEpoch)
+                                    if not rec then
+                                        rec = { pc = pc, ps = gps, rain = false, mag = true }
+                                        State.guestRainForced[psAddr] = rec
+                                    else
+                                        rec.pc, rec.ps, rec.mag = pc, gps, true
+                                    end
+                                end
+                            elseif rec and rec.mag then
+                                GuestSync.SetGuestBool(pc, gps, "InKegare_Rain_RinuMagatama", false, State.levelEpoch)
+                                rec.mag = false
+                                if not rec.rain then State.guestRainForced[psAddr] = nil end
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end
 
-    -- 2b) Map-Placed RainCurseArea (BP_RainCurseArea_C) local overlap guarantee + 1-shot diagnostic (ZERO FindAllOf!)
+    -- 2b) Map-Placed & Mod-Spawned RainCurseArea (BP_RainCurseArea_C) overlap guarantee (Host + ready Vanilla Guests!)
     local rainZones = GetTrackedLiveZones("rain")
-    local gsNow = Ctx.GetGameState()
-    if #rainZones > 0 or State.rainAreaForcedLocal then
+    if #rainZones > 0 or State.rainAreaForcedLocal or next(State.guestRainForced) ~= nil then
         local stopRain = false
         if Ctx.SafeIsValid(gsNow) then
             pcall(function() stopRain = (gsNow.StopingRain == true) end)
         end
+        local enRainOn = (not stopRain) and (tonumber(M.GetSettings().enRain) ~= 0)
+        local activeRainBoxes = {}
+        if enRainOn and #rainZones > 0 then
+            for _, ra in ipairs(rainZones) do
+                local rAddr = ra:GetAddress()
+                local cached = State.rainBoxCache[rAddr]
+                if cached == nil then
+                    cached = false
+                    pcall(function()
+                        local ac = ra.AreaCollision
+                        if Ctx.SafeIsValid(ac) and ac.GetCollisionEnabled and (tonumber(ac:GetCollisionEnabled()) or 0) ~= 0 then
+                            local c = ac:K2_GetComponentLocation()
+                            local e = ac:GetScaledBoxExtent()
+                            if c and e then
+                                cached = {
+                                    ra = ra,
+                                    ac = ac,
+                                    ext = e,
+                                    cx = tonumber(c.X) or 0.0,
+                                    cy = tonumber(c.Y) or 0.0,
+                                    cz = tonumber(c.Z) or 0.0,
+                                    ex = math.max(tonumber(e.X) or 0.0, 10.0) + 18.0,
+                                    ey = math.max(tonumber(e.Y) or 0.0, 10.0) + 18.0,
+                                    ez = math.max(tonumber(e.Z) or 50.0, 115.0) + 35.0,
+                                }
+                            end
+                        end
+                    end)
+                    State.rainBoxCache[rAddr] = cached
+                end
+                if type(cached) == "table" then
+                    activeRainBoxes[#activeRainBoxes + 1] = cached
+                end
+            end
+        end
+
         local localPawn = GetLocalPawn(gi)
         local localPS = nil
         if Ctx.SafeIsValid(localPawn) then
             pcall(function() localPS = localPawn.PlayerState end)
         end
-        local canCurse = (not stopRain) and (tonumber(M.GetSettings().enRain) ~= 0)
-            and Ctx.SafeIsValid(localPawn) and Ctx.SafeIsValid(localPS)
+        local canCurse = enRainOn and (#activeRainBoxes > 0) and Ctx.SafeIsValid(localPawn) and Ctx.SafeIsValid(localPS)
         if canCurse then
             local pfn, isDead = "", false
             pcall(function() pfn = localPawn:GetFullName() end)
@@ -9624,46 +11819,30 @@ local function EnforceCrossStageZones(gi)
                 canCurse = false
             end
         end
-        local hitRainArea, hitAC, hitExt = nil, nil, nil
+        local hitRainBox = nil
         if canCurse then
             local ploc = GetActorLocSafe(localPawn)
             if ploc then
-                for _, ra in ipairs(rainZones) do
-                    local matched = false
-                    pcall(function()
-                        local ac = ra.AreaCollision
-                        if Ctx.SafeIsValid(ac) and ac.GetCollisionEnabled and (tonumber(ac:GetCollisionEnabled()) or 0) ~= 0 then
-                            local c = ac:K2_GetComponentLocation()
-                            local e = ac:GetScaledBoxExtent()
-                            if c and e then
-                                local ex = math.max(tonumber(e.X) or 0, 10.0)
-                                local ey = math.max(tonumber(e.Y) or 0, 10.0)
-                                local ez = math.max(tonumber(e.Z) or 50.0, 115.0)
-                                if math.abs(ploc.X - c.X) <= (ex + 18.0)
-                                    and math.abs(ploc.Y - c.Y) <= (ey + 18.0)
-                                    and math.abs(ploc.Z - c.Z) <= (ez + 35.0) then
-                                    hitRainArea = ra
-                                    hitAC = ac
-                                    hitExt = e
-                                    matched = true
-                                end
-                            end
-                        end
-                    end)
-                    if matched then break end
+                for _, b in ipairs(activeRainBoxes) do
+                    if math.abs(ploc.X - b.cx) <= b.ex
+                        and math.abs(ploc.Y - b.cy) <= b.ey
+                        and math.abs(ploc.Z - b.cz) <= b.ez then
+                        hitRainBox = b
+                        break
+                    end
                 end
             end
         end
-        if hitRainArea and Ctx.SafeIsValid(localPS) then
+        if hitRainBox and Ctx.SafeIsValid(localPS) then
             local nativeInRain = false
             pcall(function() nativeInRain = (localPS.InKegare_Rain == true) end)
             if not nativeInRain then
                 pcall(function()
-                    if Ctx.SafeIsValid(hitAC) then
-                        local prevCol = tonumber(hitAC:GetCollisionEnabled()) or 1
-                        hitAC:SetCollisionEnabled(0)
-                        hitAC:SetCollisionEnabled(prevCol)
-                        if hitAC.UpdateOverlaps then hitAC:UpdateOverlaps(true) end
+                    if Ctx.SafeIsValid(hitRainBox.ac) then
+                        local prevCol = tonumber(hitRainBox.ac:GetCollisionEnabled()) or 1
+                        hitRainBox.ac:SetCollisionEnabled(0)
+                        hitRainBox.ac:SetCollisionEnabled(prevCol)
+                        if hitRainBox.ac.UpdateOverlaps then hitRainBox.ac:UpdateOverlaps(true) end
                     end
                     localPS.InKegare_Rain = true
                     State.rainAreaForcedLocal = true
@@ -9679,9 +11858,9 @@ local function EnforceCrossStageZones(gi)
                 pcall(function() yoh = (localPS.HasPassive_Yohira == true) end)
                 LogAlwaysSafe("StageGimmick: RainCurseArea diag (zones=%d, nativeInRain=%s, forced=%s, kegare=%.1f, yohira=%s, stopRain=%s, ext=%.0f/%.0f/%.0f)",
                     #rainZones, tostring(nativeInRain), tostring(not nativeInRain), keg, tostring(yoh), tostring(stopRain),
-                    hitExt and (tonumber(hitExt.X) or 0) or 0,
-                    hitExt and (tonumber(hitExt.Y) or 0) or 0,
-                    hitExt and (tonumber(hitExt.Z) or 0) or 0)
+                    hitRainBox.ext and (tonumber(hitRainBox.ext.X) or 0) or 0,
+                    hitRainBox.ext and (tonumber(hitRainBox.ext.Y) or 0) or 0,
+                    hitRainBox.ext and (tonumber(hitRainBox.ext.Z) or 0) or 0)
             end
         elseif State.rainAreaForcedLocal then
             State.rainAreaForcedLocal = false
@@ -9694,15 +11873,74 @@ local function EnforceCrossStageZones(gi)
                 end
             end)
         end
+
+        -- Remote ready Guests: enforce InKegare_Rain & ensure RainBP visual is spawned!
+        if Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+            local pcsR2 = GetCachedPlayerControllers(2.5)
+            local needRainBp = false
+            if type(pcsR2) == "table" then
+                for _, pc in ipairs(pcsR2) do
+                    if GuestSync.IsPcReady(pc) then
+                        local gp, gps = nil, nil
+                        pcall(function() gp = pc:K2_GetPawn() end)
+                        if not Ctx.SafeIsValid(gp) then pcall(function() gp = pc.Pawn end) end
+                        pcall(function() gps = pc.PlayerState end)
+                        if IsActorAlive(gp) and Ctx.SafeIsValid(gps) then
+                            local psAddr = gps:GetAddress()
+                            local gfn, gDead = "", false
+                            pcall(function() gfn = gp:GetFullName() end)
+                            pcall(function() gDead = (gps.IsDead == true) or (gps.IsDead_waitingRevive == true) end)
+                            local inBox = false
+                            if enRainOn and (#activeRainBoxes > 0) and (not gDead) and type(gfn) == "string" and (not gfn:find("Snail", 1, true)) then
+                                local gloc = GetActorLocSafe(gp)
+                                if gloc then
+                                    for _, b in ipairs(activeRainBoxes) do
+                                        if math.abs(gloc.X - b.cx) <= b.ex
+                                            and math.abs(gloc.Y - b.cy) <= b.ey
+                                            and math.abs(gloc.Z - b.cz) <= b.ez then
+                                            inBox = true
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                            local rec = State.guestRainForced[psAddr]
+                            if inBox then
+                                if not Ctx.SafeIsValid(State.rainBpSpawned[gp:GetAddress()]) then
+                                    needRainBp = true
+                                end
+                                if (not rec) or (not rec.rain) then
+                                    GuestSync.SetGuestBool(pc, gps, "InKegare_Rain", true, State.levelEpoch)
+                                    if not rec then
+                                        rec = { pc = pc, ps = gps, rain = true, mag = false }
+                                        State.guestRainForced[psAddr] = rec
+                                    else
+                                        rec.pc, rec.ps, rec.rain = pc, gps, true
+                                    end
+                                end
+                            elseif rec and rec.rain then
+                                GuestSync.SetGuestBool(pc, gps, "InKegare_Rain", false, State.levelEpoch)
+                                rec.rain = false
+                                if not rec.mag then State.guestRainForced[psAddr] = nil end
+                            end
+                        end
+                    end
+                end
+            end
+            if needRainBp then EnsurePlayersRainVisualBP(gi) end
+        end
     end
 
-    -- 3) DLC 1-1 Higanbana Bloom: keep BP_Enemy_Kuon_C actively hunting + stream vines around moving Guests!
+    -- 3) DLC 1-1 Higanbana Bloom: keep BP_Enemy_Kuon_C actively hunting + stream vines & backfill flowers for Guests!
     if Ctx.SafeIsValid(gsNow) then
         local vineOn = false
         pcall(function() vineOn = (gsNow.Level_SC1_Vine == true) end)
         if vineOn then
             DriveKuonDuringVineBloom(gi, gsNow, false)
             if (tonumber(gi.CurrentLevel) or 0) ~= 16 and HasRemoteGuests(gi) then
+                if not State.guestVineDecorSpawned then
+                    GuestSync.BackfillGuestVineFlowers(gi, gsNow, State.levelEpoch)
+                end
                 PumpGuestVineStream(gi, gsNow, nil, false)
             end
         end
@@ -9711,10 +11949,16 @@ local function EnforceCrossStageZones(gi)
     -- 4) Level 3 (수국의 골목) Timed Shadow Wave & Siren Warning Engine
     TickLevel3ShadowGimmick(gi)
 
+    -- 4b) Level 4 (영혼이 머무는 곳) Darkness SAN & Damage Engine (Host + Vanilla Guests!)
+    DarkSan.Tick(gi)
+
+    -- 4c) Custom Fog Gimmicks (Local Zone smooth distance weight + Guest sync)
+    Fog.Tick(gi, gsNow, State.levelEpoch)
+
     -- 5) Forest Village Exploding Mushrooms (BP_ExploadMashroom_C):
     --    5a) Paced post-load spawn stream to ready Guests (pre-warms NetGUIDCache so non-Level-8 Guests ALWAYS see them!)
     local myEpoch = State.levelEpoch
-    if #State.spawnedExploadMash > 0 and Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost()
+    if #State.spawnedExploadMash > 0 and State.exploadMashSpawnDoneEpoch == myEpoch and Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost()
         and ((os.clock() - (State.stageStartClock or 0)) >= 2.2) then
         local emCls = nil
         ForEachRemoteGuestPC(function(pc)
@@ -9758,7 +12002,7 @@ local function EnforceCrossStageZones(gi)
                     }
                     EnqueueGuestRpc(pcRef, function(qpc)
                         pcall(function() qpc:ClientSC2Spawn(clsRef, xf, FName(""), {}, {}) end)
-                    end, myEpoch, 1)
+                    end, myEpoch, 1, true)
                 end
             end)
             LogAlwaysSafe("StageGimmick: Paced ExploadMashroom sync queued for ready Guest (%d pods)", #liveUnexploded)
@@ -9868,9 +12112,20 @@ function M.Init(ctx)
         Ctx.Config.normalStageGimmick = M.NormalizeSettings(Ctx.Config.normalStageGimmick)
     end
 
+    -- Mid-stage Lua hot-reload support ONLY (never fires during normal floor transitions!)
+    pcall(function()
+        local giNow = Ctx and Ctx.GetGameInstance() or nil
+        local gsNow = Ctx and Ctx.GetGameState() or nil
+        if M.CanRun(giNow) and Ctx.SafeIsValid(gsNow) and ((tonumber(gsNow.StageTimer) or 0.0) > 1.0) and IsActorAlive(GetLocalPawn(giNow)) then
+            State.stageStartedEpoch = State.levelEpoch
+            State.stageStartClock = os.clock() - 5.0
+            ScanStagePlacedGimmicks(giNow)
+        end
+    end)
+
     -- Game-thread-only zero-FindAllOf runtime loop (dynamic actors are tracked via Setup/BeginPlay hooks & OnLevelChange scans!)
     if type(LoopInGameThreadWithDelay) == "function" then
-        LoopInGameThreadWithDelay(120, function() pcall(FlushGuestRpcQueues) end)
+        LoopInGameThreadWithDelay(100, function() pcall(FlushGuestRpcQueues) end)
         LoopInGameThreadWithDelay(500, function()
             pcall(function()
                 local gi = Ctx and Ctx.GetGameInstance() or nil
