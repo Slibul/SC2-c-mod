@@ -1,4 +1,4 @@
-# SC2 Custom Marathon & Multiplayer Expansion Mod v2.3.3
+# SC2 Custom Marathon & Multiplayer Expansion Mod v2.3.4
 
 그림자 복도 2 (**Shadow Corridor 2**, UE 5.8.3)용 UE4SS v4.0.0 기반 **커스텀 마라톤 · 스테이지 기믹 에디터 · 멀티플레이 확장 모드**입니다.
 
@@ -10,7 +10,7 @@
 
 ## 빠른 설치 (EXE 설치 프로그램 — 추천)
 
-1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.3.3_Setup.exe`** 를 다운로드합니다.
+1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.3.4_Setup.exe`** 를 다운로드합니다.
 2. EXE를 실행합니다.
    - Steam `ShadowCorridor2` 설치 경로를 자동으로 찾습니다(직접 찾아보기 가능).
    - **UE4SS v4.0.0**이 미설치된 경우 공식 `RE-UE4SS v4.0.0`을 자동 다운로드 및 설치합니다.
@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 ---
 
-## 주요 기능 (v2.3.3)
+## 주요 기능 (v2.3.4)
 
 ### 0. 혼돈의 카구라 방울 모드 · 댄디한 수염 재미 단축 (`SC2_LobbyNative v122`) · 멀티 해금 연동
 - **혼돈의 카구라 방울 모드 (SC1 이식, 기본 OFF)**:

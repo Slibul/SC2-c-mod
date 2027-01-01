@@ -1494,8 +1494,8 @@ local function ShouldBlockSaveWrite(saveObj, slotStr)
         end
     end
 
-    -- Content-based blank-save wipe guard (catches ClearData / CreateSaveGameObject blank overwrites even if inRpc==false!)
-    if (inRpc or inMulti or nonTitle) and SafeIsValid(saveObj) then
+    -- Content-based blank-save wipe guard (multiplayer / remote RPC only; allows intentional Solo "New Game" / Prologue!)
+    if (inRpc or inMulti) and SafeIsValid(saveObj) then
         local mainSlotNum = slotLow:match("^shadowcorridor2_(%d+)$")
         if mainSlotNum then
             local fileName = "ShadowCorridor2_" .. mainSlotNum .. ".sav"
@@ -1817,7 +1817,7 @@ function M.RegisterHooks()
     -- -------------------------------------------------------------------------
 
     -- 11. GameplayStatics:DeleteGameInSlot(SlotName, UserIndex)
-    -- Legitimate deletion ONLY occurs on Solo Title Screen (CurrentLevel == 0, not MP, not inside remote RPC).
+    -- Block remote/multiplayer/post-attack save deletion while allowing intentional Solo Title/New Game resets.
     R("/Script/Engine.GameplayStatics:DeleteGameInSlot",
         function(selfP, SlotNameP, UserIndexP)
             local slotStr = ToLuaStr(SlotNameP)
@@ -1825,9 +1825,8 @@ function M.RegisterHooks()
             local inMulti = IsMultiplayerSafe()
             local curLvl = GetCurrentLevelSafe()
             local inFreeze = os.clock() < State.saveFreezeUntil
-            local nonTitle = (curLvl ~= nil and curLvl ~= LEVEL_TITLE)
 
-            if inRpc or inMulti or nonTitle or inFreeze then
+            if inRpc or inMulti or inFreeze then
                 NeutralizeStrParam(SlotNameP, BLOCKED_SLOT_NAME)
                 State.blockedCount = State.blockedCount + 1
                 LogSec("HARD-BLOCKED DeleteGameInSlot(slot='%s') [inRpc=%s, multi=%s, lvl=%s, freeze=%s]",
@@ -1933,8 +1932,7 @@ function M.RegisterHooks()
             local inRpc = IsInsideRemoteRpc()
             local inMulti = IsMultiplayerSafe()
             local curLvl = GetCurrentLevelSafe()
-            local nonTitle = (curLvl ~= nil and curLvl ~= LEVEL_TITLE)
-            if inRpc or inMulti or nonTitle then
+            if inRpc or inMulti then
                 State.saveFreezeUntil = os.clock() + 86400.0
                 State.blockedCount = State.blockedCount + 1
                 LogSec("SESSION SAVE-FREEZE: GameInstance:%s triggered unexpectedly! [inRpc=%s, multi=%s, lvl=%s]",
