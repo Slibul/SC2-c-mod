@@ -390,9 +390,11 @@ local function PlayBellSound(gs, assetPath, loc, isProc)
 end
 
 local function SpawnBellGlowLight(gs, pawn)
-    -- Mirrors SC1 KaguraBellLight (BP_ZingiLight_C): replaces previous light, glows at ActorLoc + Z 50 for ~2.2s
+    -- Mirrors SC1 KaguraBellLight (BP_ZingiLight_C: 3.0s cubic timeline, AttenuationRadius=800, SourceRadius=100)
+    -- Quick 0.12s smooth fade-in followed by cubic smoothstep fade-out to 0 over total 3.0s
     DestroyActorSafe(State.bellLightActor)
     State.bellLightActor = nil
+    State.bellLightSeq = State.bellLightSeq + 1
     if not (Ctx.SafeIsValid(gs) and Ctx.SafeIsValid(pawn)) then return end
     local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local plCls = StaticFindObject("/Script/Engine.PointLight")
@@ -406,7 +408,7 @@ local function SpawnBellGlowLight(gs, pawn)
         Translation = { X = tonumber(al.X) or 0.0, Y = tonumber(al.Y) or 0.0, Z = (tonumber(al.Z) or 0.0) + 50.0 },
         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
-    local lightActor = nil
+    local lightActor, comp = nil, nil
     pcall(function()
         local def = gsStatics:BeginDeferredActorSpawnFromClass(gs, plCls, xf, 1, gs, 0)
         if Ctx.SafeIsValid(def) then
@@ -414,28 +416,58 @@ local function SpawnBellGlowLight(gs, pawn)
             lightActor = gsStatics:FinishSpawningActor(def, xf, 0)
         end
         if Ctx.SafeIsValid(lightActor) then
-            local comp = lightActor.PointLightComponent
+            comp = lightActor.PointLightComponent
             if Ctx.SafeIsValid(comp) then
                 pcall(function() comp:SetMobility(2) end)
-                pcall(function() comp:SetIntensity(4500.0) end)
-                pcall(function() comp:SetAttenuationRadius(750.0) end)
-                pcall(function() comp:SetLightColor({ R = 1.0, G = 0.78, B = 0.42, A = 1.0 }, true) end)
+                pcall(function() comp:SetIntensity(0.0) end)
+                pcall(function() comp:SetAttenuationRadius(800.0) end)
+                pcall(function() comp:SetSourceRadius(100.0) end)
+                pcall(function() comp:SetLightColor({ R = 1.0, G = 0.80, B = 0.45, A = 1.0 }, true) end)
                 pcall(function() comp:SetCastShadows(false) end)
                 pcall(function() comp:SetVisibility(true, true) end)
             end
         end
     end)
-    if not Ctx.SafeIsValid(lightActor) then return end
+    if not (Ctx.SafeIsValid(lightActor) and Ctx.SafeIsValid(comp)) then
+        DestroyActorSafe(lightActor)
+        return
+    end
+
     State.bellLightActor = lightActor
-    State.bellLightSeq = State.bellLightSeq + 1
     local mySeq = State.bellLightSeq
     local myEpoch = State.levelEpoch
-    DelayOnGameThread(2200, function()
-        if State.bellLightSeq == mySeq and State.levelEpoch == myEpoch then
-            DestroyActorSafe(State.bellLightActor)
-            State.bellLightActor = nil
+    local startT = os.clock()
+    local PEAK_INTENSITY = 4500.0
+    local FADE_IN_SEC = 0.12
+    local TOTAL_SEC = 3.0
+
+    local function stepBellLight()
+        if State.bellLightSeq ~= mySeq or State.levelEpoch ~= myEpoch then return end
+        if not (IsActorAlive(lightActor) and Ctx.SafeIsValid(comp)) then
+            if State.bellLightActor == lightActor then State.bellLightActor = nil end
+            return
         end
-    end)
+        local elapsed = os.clock() - startT
+        if elapsed >= TOTAL_SEC then
+            pcall(function() comp:SetIntensity(0.0) end)
+            DestroyActorSafe(lightActor)
+            if State.bellLightActor == lightActor then State.bellLightActor = nil end
+            return
+        end
+        local factor = 0.0
+        if elapsed < FADE_IN_SEC then
+            local u = elapsed / FADE_IN_SEC
+            factor = u * u * (3.0 - 2.0 * u) -- smoothstep 0 -> 1
+        else
+            local u = (elapsed - FADE_IN_SEC) / (TOTAL_SEC - FADE_IN_SEC)
+            if u < 0.0 then u = 0.0 elseif u > 1.0 then u = 1.0 end
+            factor = 1.0 - (u * u * (3.0 - 2.0 * u)) -- SC1 RCIM_Cubic smoothstep 1 -> 0
+        end
+        pcall(function() comp:SetIntensity(PEAK_INTENSITY * factor) end)
+        DelayOnGameThread(33, stepBellLight)
+    end
+
+    DelayOnGameThread(16, stepBellLight)
 end
 
 local function PlayLocalGlitchPulse(gi)

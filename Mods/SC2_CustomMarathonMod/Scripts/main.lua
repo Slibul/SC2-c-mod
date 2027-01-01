@@ -14,7 +14,7 @@ local SecurityShield = require("security_shield")
 local KaguraChaos = require("kagura_chaos")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.3.1"
+local MOD_VERSION = "2.3.2"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
