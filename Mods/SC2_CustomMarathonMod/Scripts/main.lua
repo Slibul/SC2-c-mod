@@ -11,9 +11,10 @@ local MultiExpand = require("multi_expand")
 local AdminMode = require("admin_mode")
 local StageGimmickMod = require("stage_gimmick")
 local SecurityShield = require("security_shield")
+local KaguraChaos = require("kagura_chaos")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.3.0"
+local MOD_VERSION = "2.3.1"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -2246,6 +2247,8 @@ local function FormatCustomDialLabel(dialObj)
         label = (MultiExpand and MultiExpand.GetLateJoinSpawnModeLabel and MultiExpand.GetLateJoinSpawnModeLabel(val)) or tostring(val)
     elseif key == "showTooltips" then
         label = T((val == 0) and "OFF (툴팁 끄기)" or "ON (가끔씩 팁 표시)")
+    elseif key == "kaguraChaosMode" then
+        label = T((val == 1) and "ON (우클릭·마우스4/5)" or "OFF")
     else
         label = StageGimmickMod.FormatDialLabel(key, val)
     end
@@ -3330,6 +3333,14 @@ local function SyncDialToConfig(dialObj)
     elseif key == "showTooltips" then
         Config.showTooltips = (val == 0) and 0 or 1; changed = true
         Notify(T("주기적 툴팁 알림: ") .. (Config.showTooltips ~= 0 and "ON" or "OFF"), 0)
+    elseif key == "kaguraChaosMode" then
+        if KaguraChaos and KaguraChaos.SetEnabled then
+            KaguraChaos.SetEnabled(val == 1, false)
+            local actual = KaguraChaos.IsEnabled() and 1 or 0
+            pcall(function() dialObj.IntVal = actual end)
+        end
+        FormatCustomDialLabel(dialObj)
+        return
     else
         local activeRefs = isWlsDial and RT.ActiveWLS or RT.ActiveWCG
         local handledSg, saveSg = StageGimmickMod.HandleDialChange(key, dialObj, val, activeRefs)
@@ -3380,11 +3391,10 @@ end
 -- =============================================================================
 local OptSoundUI = {}
 
-function OptSoundUI.IsSoundTabActive(optMenu)
-    if not SafeIsValid(optMenu) then return false end
-    local vb = optMenu.VerticalBox_SoundSettings
+local function IsOptionVBoxActive(optMenu, vb)
+    if not SafeIsValid(optMenu) or not SafeIsValid(vb) then return false end
     local sw = optMenu.WidgetSwitcher_148
-    if not SafeIsValid(vb) or not SafeIsValid(sw) then return false end
+    if not SafeIsValid(sw) then return false end
     local active = false
     pcall(function()
         local actW = sw:GetActiveWidget()
@@ -3403,6 +3413,14 @@ function OptSoundUI.IsSoundTabActive(optMenu)
     return active
 end
 
+function OptSoundUI.IsSoundTabActive(optMenu)
+    return SafeIsValid(optMenu) and IsOptionVBoxActive(optMenu, optMenu.VerticalBox_SoundSettings)
+end
+
+function OptSoundUI.IsGameTabActive(optMenu)
+    return SafeIsValid(optMenu) and IsOptionVBoxActive(optMenu, optMenu.VerticalBox_GameSettings)
+end
+
 function OptSoundUI.RefreshDials(refs)
     if not refs or not SafeIsValid(refs.opt) then return end
     local function syncOne(d, titleKey, cfgVal)
@@ -3418,11 +3436,24 @@ function OptSoundUI.RefreshDials(refs)
     syncOne(refs.dialVoicePtt,       "V키 누르고 말하기 (PTT)", Config.voicePttMode)
     syncOne(refs.dialVoiceNoiseGate, "주변 잡음·말소리 차단",   Config.voiceNoiseGate)
     syncOne(refs.dialVoiceQuality,   "마이크 음질 (저렉 HD)",   Config.voiceQualityMode)
+    if SafeIsValid(refs.dialKaguraChaos) then
+        local canUse = KaguraChaos and KaguraChaos.CanUseInGameplayOptions and KaguraChaos.CanUseInGameplayOptions(GetGameInstance()) or false
+        pcall(function() refs.dialKaguraChaos:SetVisibility(canUse and 0 or 2) end)
+        local curOn = (KaguraChaos and KaguraChaos.IsEnabled and KaguraChaos.IsEnabled()) and 1 or 0
+        syncOne(refs.dialKaguraChaos, "혼돈의 카구라 방울 모드", curOn)
+    end
 end
 
 function OptSoundUI.SyncTabButtons(optMenu)
-    if not SafeIsValid(optMenu) or not OptSoundUI.IsSoundTabActive(optMenu) then return end
-    local vb = optMenu.VerticalBox_SoundSettings
+    if not SafeIsValid(optMenu) then return end
+    local vb = nil
+    if OptSoundUI.IsSoundTabActive(optMenu) then
+        vb = optMenu.VerticalBox_SoundSettings
+    elseif OptSoundUI.IsGameTabActive(optMenu) then
+        vb = optMenu.VerticalBox_GameSettings
+    else
+        return
+    end
     local ui = optMenu.UIManager
     if not SafeIsValid(ui) then ui = GetUIManager() end
     if not SafeIsValid(vb) or not SafeIsValid(ui) then return end
@@ -3517,6 +3548,12 @@ function OptSoundUI.FlushAndSave()
                 vqChanged = true
             end
         end
+        if SafeIsValid(refs.dialKaguraChaos) and KaguraChaos and KaguraChaos.CanUseInGameplayOptions and KaguraChaos.CanUseInGameplayOptions(GetGameInstance()) then
+            local wantK = (math.floor((tonumber(refs.dialKaguraChaos.IntVal) or 0) + 0.5) == 1)
+            if KaguraChaos.IsEnabled() ~= wantK then
+                KaguraChaos.SetEnabled(wantK, false)
+            end
+        end
     end)
     if changed then
         SaveConfig()
@@ -3538,7 +3575,8 @@ function OptSoundUI.Setup(optMenu)
     if RT.ModOutdated then return end
     if not SafeIsValid(optMenu) then return end
     local vb = optMenu.VerticalBox_SoundSettings
-    if not SafeIsValid(vb) then return end
+    local vbGame = optMenu.VerticalBox_GameSettings
+    if not SafeIsValid(vb) and not SafeIsValid(vbGame) then return end
     local ui = optMenu.UIManager
     if not SafeIsValid(ui) then ui = GetUIManager() end
     local optAddr = optMenu:GetAddress()
@@ -3547,11 +3585,15 @@ function OptSoundUI.Setup(optMenu)
     if RT.ActiveOpt and RT.ActiveOpt.optAddr == optAddr
         and SafeIsValid(RT.ActiveOpt.dialVoicePtt)
         and SafeIsValid(RT.ActiveOpt.dialVoiceNoiseGate)
-        and SafeIsValid(RT.ActiveOpt.dialVoiceQuality) then
+        and SafeIsValid(RT.ActiveOpt.dialVoiceQuality)
+        and ((not SafeIsValid(vbGame)) or SafeIsValid(RT.ActiveOpt.dialKaguraChaos)) then
         RT.ActiveOpt.opt = optMenu
         RT.OptDialKeyByAddr[RT.ActiveOpt.dialVoicePtt:GetAddress()]       = "voicePttMode"
         RT.OptDialKeyByAddr[RT.ActiveOpt.dialVoiceNoiseGate:GetAddress()] = "voiceNoiseGate"
         RT.OptDialKeyByAddr[RT.ActiveOpt.dialVoiceQuality:GetAddress()]   = "voiceQualityMode"
+        if SafeIsValid(RT.ActiveOpt.dialKaguraChaos) then
+            RT.OptDialKeyByAddr[RT.ActiveOpt.dialKaguraChaos:GetAddress()] = "kaguraChaosMode"
+        end
         OptSoundUI.RefreshDials(RT.ActiveOpt)
         OptSoundUI.SyncTabButtons(optMenu)
         return
@@ -3561,59 +3603,74 @@ function OptSoundUI.Setup(optMenu)
     pcall(function()
         local vanillaAddrs = {}
         for _, propName in ipairs({
-            "UMG_ButtonDaialBase_Master",
-            "UMG_ButtonDaialBase_BGM",
-            "UMG_ButtonDaialBase_BGM_RandomStage",
-            "UMG_ButtonDaialBase_SFX",
-            "UMG_ButtonDaialBase_Enviroment",
-            "UMG_ButtonDaialBase_Footstep",
-            "UMG_ButtonDaialBase_Voice",
-            "UMG_ButtonDaialBase_MicSensitive",
+            "UMG_ButtonDaialBase_AimAsist_Item", "UMG_ButtonDaialBase_AimAsist_Shot",
+            "UMG_ButtonDaialBase_BGM", "UMG_ButtonDaialBase_BGM_RandomStage",
+            "UMG_ButtonDaialBase_Bloom", "UMG_ButtonDaialBase_Brightness",
+            "UMG_ButtonDaialBase_ControllerVib", "UMG_ButtonDaialBase_CrouckType",
+            "UMG_ButtonDaialBase_DeadBody", "UMG_ButtonDaialBase_Enviroment",
+            "UMG_ButtonDaialBase_FishEye", "UMG_ButtonDaialBase_Footstep",
+            "UMG_ButtonDaialBase_FPS", "UMG_ButtonDaialBase_HeadBob",
+            "UMG_ButtonDaialBase_InventryDiscription", "UMG_ButtonDaialBase_InventryDisplayTime",
+            "UMG_ButtonDaialBase_InvertX", "UMG_ButtonDaialBase_InvertY",
+            "UMG_ButtonDaialBase_Language", "UMG_ButtonDaialBase_LightSwing",
+            "UMG_ButtonDaialBase_LookCompas", "UMG_ButtonDaialBase_Master",
+            "UMG_ButtonDaialBase_MotionBrur", "UMG_ButtonDaialBase_Raytracing",
+            "UMG_ButtonDaialBase_Reflection", "UMG_ButtonDaialBase_Resolution",
+            "UMG_ButtonDaialBase_Sensitive_Controller", "UMG_ButtonDaialBase_Sensitive_Mouse",
+            "UMG_ButtonDaialBase_SFX", "UMG_ButtonDaialBase_Shadow",
+            "UMG_ButtonDaialBase_SkipAfterResult", "UMG_ButtonDaialBase_SprintType",
+            "UMG_ButtonDaialBase_Timer", "UMG_ButtonDaialBase_Voice",
+            "UMG_ButtonDaialBase_WindowMode", "UMG_ButtonDaialBase_MicSensitive",
         }) do
             local vd = optMenu[propName]
             if SafeIsValid(vd) then
                 vanillaAddrs[vd:GetAddress()] = true
             end
         end
-        local cnt = tonumber(vb:GetChildrenCount()) or 0
-        local toRemove = {}
-        for i = 0, cnt - 1 do
-            local ch = vb:GetChildAt(i)
-            if SafeIsValid(ch) and not vanillaAddrs[ch:GetAddress()] then
-                local cn = ""
-                pcall(function() cn = ch:GetClass():GetFName():ToString() end)
-                if cn == "UMG_ButtonDaialBase_C" then
-                    toRemove[#toRemove + 1] = ch
+        for _, targetVb in ipairs({ vb, vbGame }) do
+            if SafeIsValid(targetVb) then
+                local cnt = tonumber(targetVb:GetChildrenCount()) or 0
+                local toRemove = {}
+                for i = 0, cnt - 1 do
+                    local ch = targetVb:GetChildAt(i)
+                    if SafeIsValid(ch) and not vanillaAddrs[ch:GetAddress()] then
+                        local cn = ""
+                        pcall(function() cn = ch:GetClass():GetFName():ToString() end)
+                        if cn == "UMG_ButtonDaialBase_C" then
+                            toRemove[#toRemove + 1] = ch
+                        end
+                    end
+                end
+                for i = #toRemove, 1, -1 do
+                    pcall(function() targetVb:RemoveChild(toRemove[i]) end)
                 end
             end
-        end
-        for i = #toRemove, 1, -1 do
-            pcall(function() vb:RemoveChild(toRemove[i]) end)
         end
     end)
 
     RT.OptDialKeyByAddr = {}
     local dialClassPath = "/Game/Widget/GamePlay/UMG_ButtonDaialBase.UMG_ButtonDaialBase_C"
 
-    -- Copy exact alignment & compact padding from existing Sound dial so visuals match natively
-    local hAlign = 2
-    local padL, padT, padR, padB = 0.0, 4.0, 0.0, 0.0
-    pcall(function()
-        local refDial = optMenu.UMG_ButtonDaialBase_MicSensitive
-        if not SafeIsValid(refDial) then refDial = optMenu.UMG_ButtonDaialBase_Voice end
-        if SafeIsValid(refDial) and SafeIsValid(refDial.Slot) then
-            local sl = refDial.Slot
-            if sl.HorizontalAlignment ~= nil then hAlign = tonumber(sl.HorizontalAlignment) or 2 end
-            if sl.Padding then
-                padL = tonumber(sl.Padding.Left) or 0.0
-                padT = tonumber(sl.Padding.Top) or 4.0
-                padR = tonumber(sl.Padding.Right) or 0.0
-                padB = tonumber(sl.Padding.Bottom) or 0.0
+    local function readDialSlotStyle(refDialA, refDialB)
+        local hA, pL, pT, pR, pB = 2, 0.0, 4.0, 0.0, 0.0
+        pcall(function()
+            local refDial = SafeIsValid(refDialA) and refDialA or refDialB
+            if SafeIsValid(refDial) and SafeIsValid(refDial.Slot) then
+                local sl = refDial.Slot
+                if sl.HorizontalAlignment ~= nil then hA = tonumber(sl.HorizontalAlignment) or 2 end
+                if sl.Padding then
+                    pL = tonumber(sl.Padding.Left) or 0.0
+                    pT = tonumber(sl.Padding.Top) or 4.0
+                    pR = tonumber(sl.Padding.Right) or 0.0
+                    pB = tonumber(sl.Padding.Bottom) or 0.0
+                end
             end
-        end
-    end)
+        end)
+        return hA, pL, pT, pR, pB
+    end
 
-    local function addSoundDial(key, titleKey, minV, maxV, initVal)
+    local function addOptDial(targetVb, hA, pL, pT, pR, pB, key, titleKey, minV, maxV, initVal)
+        if not SafeIsValid(targetVb) then return nil end
         local d = CreateUserWidget(optMenu, dialClassPath)
         if not SafeIsValid(d) then return nil end
         local lbl = T(titleKey)
@@ -3624,11 +3681,11 @@ function OptSoundUI.Setup(optMenu)
             d.Text = FText(lbl)
             if SafeIsValid(d.TextBlock_Title) then SetWidgetText(d.TextBlock_Title, lbl) end
         end)
-        local vslot = vb:AddChildToVerticalBox(d)
+        local vslot = targetVb:AddChildToVerticalBox(d)
         if SafeIsValid(vslot) then
             pcall(function()
-                vslot:SetHorizontalAlignment(hAlign)
-                vslot:SetPadding({ Left = padL, Top = padT, Right = padR, Bottom = padB })
+                vslot:SetHorizontalAlignment(hA)
+                vslot:SetPadding({ Left = pL, Top = pT, Right = pR, Bottom = pB })
             end)
         end
         RT.OptDialKeyByAddr[d:GetAddress()] = key
@@ -3640,12 +3697,23 @@ function OptSoundUI.Setup(optMenu)
         return d
     end
 
+    local sH, sL, sT, sR, sB = readDialSlotStyle(optMenu.UMG_ButtonDaialBase_MicSensitive, optMenu.UMG_ButtonDaialBase_Voice)
+    local gH, gL, gT, gR, gB = readDialSlotStyle(optMenu.UMG_ButtonDaialBase_SkipAfterResult, optMenu.UMG_ButtonDaialBase_Timer)
+
+    local kaguraInit = (KaguraChaos and KaguraChaos.IsEnabled and KaguraChaos.IsEnabled()) and 1 or 0
+    local dialKagura = addOptDial(vbGame, gH, gL, gT, gR, gB, "kaguraChaosMode", "혼돈의 카구라 방울 모드", 0, 1, kaguraInit)
+    if SafeIsValid(dialKagura) then
+        local canUseK = KaguraChaos and KaguraChaos.CanUseInGameplayOptions and KaguraChaos.CanUseInGameplayOptions(GetGameInstance()) or false
+        pcall(function() dialKagura:SetVisibility(canUseK and 0 or 2) end)
+    end
+
     local refs = {
         opt = optMenu,
         optAddr = optAddr,
-        dialVoicePtt       = addSoundDial("voicePttMode",    "V키 누르고 말하기 (PTT)", 0, 1, Config.voicePttMode),
-        dialVoiceNoiseGate = addSoundDial("voiceNoiseGate",  "주변 잡음·말소리 차단",   0, 3, Config.voiceNoiseGate),
-        dialVoiceQuality   = addSoundDial("voiceQualityMode","마이크 음질 (저렉 HD)",   0, 2, Config.voiceQualityMode),
+        dialVoicePtt       = addOptDial(vb, sH, sL, sT, sR, sB, "voicePttMode",    "V키 누르고 말하기 (PTT)", 0, 1, Config.voicePttMode),
+        dialVoiceNoiseGate = addOptDial(vb, sH, sL, sT, sR, sB, "voiceNoiseGate",  "주변 잡음·말소리 차단",   0, 3, Config.voiceNoiseGate),
+        dialVoiceQuality   = addOptDial(vb, sH, sL, sT, sR, sB, "voiceQualityMode","마이크 음질 (저렉 HD)",   0, 2, Config.voiceQualityMode),
+        dialKaguraChaos    = dialKagura,
     }
     RT.ActiveOpt = refs
     OptSoundUI.SyncTabButtons(optMenu)
@@ -3655,7 +3723,7 @@ function OptSoundUI.Setup(optMenu)
             OptSoundUI.SyncTabButtons(optMenu)
         end
     end)
-    Log("Injected Voice PTT / Noise Gate / HD Voice dials into Widget_OptionMenu Sound Settings!")
+    Log("Injected Voice dials (Sound) + Chaos Kagura Bell dial (Gameplay, Hige Dandy gated) into Widget_OptionMenu!")
 end
 
 -- Widget_LevelSelect_C's vanilla DaialSelect / DisideButton / ScrollVertical interface events are empty stubs!
@@ -3812,11 +3880,10 @@ local function ForceSwitchLevelSelectToExtra(wls)
                 extraBtns[#extraBtns + 1] = b
             end
         end
-        local firstBtn = extraBtns[1] or wls.UMG_ButtonBase_CustomGAme
+        local firstBtn = extraBtns[1]
         if SafeIsValid(ui) and SafeIsValid(firstBtn) then
-            local btns = (#extraBtns > 0) and extraBtns or { firstBtn }
             local okReset = pcall(function()
-                ui:ResetButtons(firstBtn, btns, -1)
+                ui:ResetButtons(firstBtn, extraBtns, -1)
             end)
             local count = 0
             pcall(function()
@@ -3824,7 +3891,7 @@ local function ForceSwitchLevelSelectToExtra(wls)
             end)
             if not okReset or count == 0 then
                 pcall(function()
-                    ui.CurrentMenuButtons = btns
+                    ui.CurrentMenuButtons = extraBtns
                     ui.DefaultButton = firstBtn
                     ui.CurrentSelectButton = firstBtn
                     firstBtn:OnHovered()
@@ -4126,6 +4193,55 @@ local function SetupNormalStageGimmickTab(wls)
     end
 end
 
+local function ReadHostUnlockState(gi)
+    local st = {
+        storyUnlocked = { [1] = true }, -- Level 1 is always unlocked
+        hasMagatama = false,
+        hasCustom   = false,
+        hasMarEasy  = false,
+        hasMarNorm  = false,
+        hasMarHard  = false,
+        hasMarVHard = false,
+        hasMarason  = false,
+        hasSecret   = false,
+        hasAnyExtra = false,
+    }
+    if not SafeIsValid(gi) then return st end
+    pcall(function()
+        for i = 2, 10 do
+            if gi["Clear_Level" .. tostring(i - 1)] == true then
+                st.storyUnlocked[i] = true
+            end
+        end
+        local lcd = gi.LevelClearData
+        if lcd and lcd.ForEach then
+            local idx = 0
+            lcd:ForEach(function(_, elem)
+                idx = idx + 1
+                local entry = elem and elem:get() or nil
+                if entry and idx >= 1 and idx <= 9 then
+                    if entry.Clear_Easy_4_80FE75DD44DFF7ECC1887F93C658CE80 == true
+                        or entry.ClearNormal_3_6580130949A6A83BC47B64A4F0732AE1 == true
+                        or entry.Clear_Hard_6_4B6072C84205C51BB6219FA2EAF3C979 == true
+                        or entry.Clear_VeryHard_28_46F5E4084146483DC8472788D37E657B == true then
+                        st.storyUnlocked[idx + 1] = true
+                    end
+                end
+            end)
+        end
+        st.hasMagatama = (gi.Extra_MagatamaCharenge == true)
+        st.hasCustom   = (gi.Extra_CustomGame == true)
+        st.hasMarEasy  = (gi.Extra_Marason_Easy == true)
+        st.hasMarNorm  = (gi.Extra_Marason_Normal == true)
+        st.hasMarHard  = (gi.Extra_Marason_Hard == true)
+        st.hasMarVHard = (gi.Extra_Marason_VeryHard == true)
+        st.hasMarason  = st.hasMarEasy or st.hasMarNorm or st.hasMarHard or st.hasMarVHard
+        st.hasSecret   = (gi["Clear100%"] == true)
+        st.hasAnyExtra = st.hasMagatama or st.hasCustom or st.hasMarason or st.hasSecret
+    end)
+    return st
+end
+
 local function UnlockMultiplayerLevelSelect(wls)
     if RT.ModOutdated then
         if RT.NotifyOutdatedFn then RT.NotifyOutdatedFn(false) end
@@ -4144,51 +4260,52 @@ local function UnlockMultiplayerLevelSelect(wls)
         RT.LastUnlockedWlsAddr = addr
 
         local ok, err = pcall(function()
-            local function ensureVBoxButtons(vbox, propNames)
+            local gi = GetGameInstance()
+            local unlock = ReadHostUnlockState(gi)
+
+            local function syncVBoxButtons(vbox, specs)
                 if not SafeIsValid(vbox) then return 0 end
                 local needsReorder = false
-                local validList = {}
-                for _, propName in ipairs(propNames) do
-                    local btn = wls[propName]
+                local keepList = {}
+                for _, sp in ipairs(specs) do
+                    local btn = wls[sp.prop]
                     if SafeIsValid(btn) then
-                        validList[#validList + 1] = btn
-                        local par = nil
-                        pcall(function() par = btn:GetParent() end)
-                        if not SafeIsValid(par) then
-                            needsReorder = true
+                        if sp.unlocked then
+                            keepList[#keepList + 1] = btn
+                            local par = nil
+                            pcall(function() par = btn:GetParent() end)
+                            if not SafeIsValid(par) then
+                                needsReorder = true
+                            end
+                        else
+                            pcall(function() btn:RemoveFromParent() end)
+                            pcall(function() btn:SetVisibility(2) end)
                         end
                     end
                 end
                 if needsReorder then
-                    for _, btn in ipairs(validList) do
+                    for _, btn in ipairs(keepList) do
                         pcall(function() btn:RemoveFromParent() end)
                     end
-                    for _, btn in ipairs(validList) do
+                    for _, btn in ipairs(keepList) do
                         pcall(function() vbox:AddChildToVerticalBox(btn) end)
                     end
                 end
-                for _, btn in ipairs(validList) do
+                for _, btn in ipairs(keepList) do
                     pcall(function() btn:SetVisibility(0) end)
                     pcall(function() btn:SetIsEnabled(true) end)
                 end
-                return #validList
+                return #keepList
             end
 
-            -- 1) Unlock ALL 10 Story stages (including Ch.6 Boss & Ch.10 Final Boss) regardless of story progression
-            local storyCnt = ensureVBoxButtons(wls.VerticalBox_LevelSelect, {
-                "UMG_ButtonBase_Level1",
-                "UMG_ButtonBase_Level2",
-                "UMG_ButtonBase_Level3",
-                "UMG_ButtonBase_Level4",
-                "UMG_ButtonBase_Level5",
-                "UMG_ButtonBase_Level6",
-                "UMG_ButtonBase_Level7",
-                "UMG_ButtonBase_Level8",
-                "UMG_ButtonBase_Level9",
-                "UMG_ButtonBase_Level10",
-            })
+            -- 1) Show ONLY Story stages the Host has actually unlocked (incl. unlocked Ch.6 & Ch.10 Bosses)
+            local storySpecs = {}
+            for i = 1, 10 do
+                storySpecs[i] = { prop = "UMG_ButtonBase_Level" .. tostring(i), unlocked = unlock.storyUnlocked[i] == true }
+            end
+            local storyCnt = syncVBoxButtons(wls.VerticalBox_LevelSelect, storySpecs)
 
-            -- 2) Re-attach Button_Tab_Extra if SC2_IsExtraTabAvailable(false) removed it
+            -- 2) Show Extra tab ONLY if the Host has unlocked at least one Extra mode
             local tabGrid = nil
             if SafeIsValid(wls.Button_Tab_Story) then
                 tabGrid = wls.Button_Tab_Story:GetParent()
@@ -4197,54 +4314,51 @@ local function UnlockMultiplayerLevelSelect(wls)
             local extraCol = hasDlcTab and 2 or 1
 
             if SafeIsValid(wls.Button_Tab_Extra) then
-                local curParent = wls.Button_Tab_Extra:GetParent()
-                if not SafeIsValid(curParent) and SafeIsValid(tabGrid) then
-                    local slot = tabGrid:AddChildToUniformGrid(wls.Button_Tab_Extra, 0, extraCol)
-                    if SafeIsValid(slot) then
-                        slot:SetHorizontalAlignment(2) -- HAlign_Center
-                        slot:SetVerticalAlignment(2)   -- VAlign_Center
+                if unlock.hasAnyExtra then
+                    local curParent = wls.Button_Tab_Extra:GetParent()
+                    if not SafeIsValid(curParent) and SafeIsValid(tabGrid) then
+                        local slot = tabGrid:AddChildToUniformGrid(wls.Button_Tab_Extra, 0, extraCol)
+                        if SafeIsValid(slot) then
+                            slot:SetHorizontalAlignment(2) -- HAlign_Center
+                            slot:SetVerticalAlignment(2)   -- VAlign_Center
+                        end
                     end
+                    wls.Button_Tab_Extra:SetVisibility(0)
+                    pcall(function() wls.Button_Tab_Extra:SetIsEnabled(true) end)
+                else
+                    pcall(function() wls.Button_Tab_Extra:RemoveFromParent() end)
                 end
-                wls.Button_Tab_Extra:SetVisibility(0)
-                pcall(function() wls.Button_Tab_Extra:SetIsEnabled(true) end)
             end
             if SafeIsValid(wls.CanvasPanel_Tab) then
-                -- SelfHitTestInvisible (4): tab buttons stay clickable without eating clicks on stage panels below
-                wls.CanvasPanel_Tab:SetVisibility(4)
+                -- SelfHitTestInvisible (4) if any extra/DLC tab is visible; Collapsed (2) if Story-only
+                wls.CanvasPanel_Tab:SetVisibility((unlock.hasAnyExtra or hasDlcTab) and 4 or 2)
             end
-            -- Enable Q/E & LB/RB tab cycling into Extra tab
-            wls.DisplayExtraStageTab = true
+            wls.DisplayExtraStageTab = unlock.hasAnyExtra
 
-            -- 3) Unlock ALL 4 Extra modes: Magatama Challenge, Custom Game, Vanilla Marathon, Secret Room
-            --    (never mutates save-game Extra_* / Clear100% flags; UI-only button restore!)
-            local extraCnt = ensureVBoxButtons(wls.VerticalBox_ExtraMenu, {
-                "UMG_ButtonBase_MagatamaCharenge",
-                "UMG_ButtonBase_CustomGAme",
-                "UMG_ButtonBase_Marason",
-                "UMG_ButtonBase_SecretRoom",
+            -- 3) Show ONLY unlocked Extra modes (never expose locked SecretRoom/Gallery, CustomGame, Marathon, Magatama)
+            local extraCnt = syncVBoxButtons(wls.VerticalBox_ExtraMenu, {
+                { prop = "UMG_ButtonBase_MagatamaCharenge", unlocked = unlock.hasMagatama },
+                { prop = "UMG_ButtonBase_CustomGAme",       unlocked = unlock.hasCustom },
+                { prop = "UMG_ButtonBase_Marason",          unlocked = unlock.hasMarason },
+                { prop = "UMG_ButtonBase_SecretRoom",       unlocked = unlock.hasSecret },
             })
 
-            -- 4) Unlock ALL 8 Magatama Challenge courses
-            local magCnt = ensureVBoxButtons(wls.VerticalBox_MagatamaCharengeMenu, {
-                "UMG_ButtonBase_Magatama_1",
-                "UMG_ButtonBase_Magatama_2",
-                "UMG_ButtonBase_Magatama_3",
-                "UMG_ButtonBase_Magatama_4",
-                "UMG_ButtonBase_Magatama_5",
-                "UMG_ButtonBase_Magatama_6",
-                "UMG_ButtonBase_Magatama_7",
-                "UMG_ButtonBase_Magatama_8",
+            -- 4) Show Magatama Challenge courses ONLY if Extra_MagatamaCharenge is unlocked
+            local magSpecs = {}
+            for i = 1, 8 do
+                magSpecs[i] = { prop = "UMG_ButtonBase_Magatama_" .. tostring(i), unlocked = unlock.hasMagatama }
+            end
+            local magCnt = syncVBoxButtons(wls.VerticalBox_MagatamaCharengeMenu, magSpecs)
+
+            -- 5) Show ONLY unlocked Vanilla Marathon courses (Easy / Normal / Hard / VeryHard)
+            local marCnt = syncVBoxButtons(wls.VerticalBox_MarasonMenu, {
+                { prop = "UMG_ButtonBase_Marason_Couse1", unlocked = unlock.hasMarEasy },
+                { prop = "UMG_ButtonBase_Marason_Couse2", unlocked = unlock.hasMarNorm },
+                { prop = "UMG_ButtonBase_Marason_Couse3", unlocked = unlock.hasMarHard },
+                { prop = "UMG_ButtonBase_Marason_Couse4", unlocked = unlock.hasMarVHard },
             })
 
-            -- 5) Unlock ALL 4 Vanilla Marathon courses (Easy / Normal / Hard / VeryHard)
-            local marCnt = ensureVBoxButtons(wls.VerticalBox_MarasonMenu, {
-                "UMG_ButtonBase_Marason_Couse1",
-                "UMG_ButtonBase_Marason_Couse2",
-                "UMG_ButtonBase_Marason_Couse3",
-                "UMG_ButtonBase_Marason_Couse4",
-            })
-
-            -- Refresh UIManager button list for Story tab so keyboard/gamepad navigation reaches newly visible stages too
+            -- Refresh UIManager button list for Story tab so keyboard/gamepad navigation matches unlocked stages
             local ui = wls.UIManager
             if not SafeIsValid(ui) then ui = GetUIManager() end
             local curEx = 0
@@ -4266,11 +4380,11 @@ local function UnlockMultiplayerLevelSelect(wls)
                 end
             end
 
-            Log("Unlocked Multiplayer LevelSelect (story=%d/10, extra=%d/4, magatama=%d/8, marathon=%d/4, col=%d)",
+            Log("Synced Multiplayer LevelSelect by Host unlocks (story=%d/10, extra=%d/4, magatama=%d/8, marathon=%d/4, col=%d)",
                 storyCnt, extraCnt, magCnt, marCnt, extraCol)
         end)
         if not ok then
-            Log("ERROR unlocking Multiplayer LevelSelect: %s", tostring(err))
+            Log("ERROR syncing Multiplayer LevelSelect: %s", tostring(err))
         end
     end
 
@@ -4284,8 +4398,7 @@ local function TryRegisterAllHooks()
     MultiExpand.RegisterHooks()
     AdminMode.RegisterHooks()
     StageGimmickMod.RegisterHooks()
-    -- 0a. Native override: SC2_IsExtraTabAvailable -> true for Multiplayer Host!
-    -- Unlocks SetupUMG, Button_Tab_Extra click, and ChangeTabLeft/Right natively!
+    -- 0a. Native override: SC2_IsExtraTabAvailable -> true for Multiplayer Host ONLY when at least one Extra mode is unlocked!
     RegisterHookOnce("/Script/ShadowCorridor2.SC2LobbyWidget:SC2_IsExtraTabAvailable",
         function() end,
         function(self, WorldContextP)
@@ -4293,7 +4406,10 @@ local function TryRegisterAllHooks()
             local ctx = nil
             pcall(function() if WorldContextP then ctx = WorldContextP:get() end end)
             if IsMultiplayer(ctx) and IsRoomHost() then
-                return true
+                local unlock = ReadHostUnlockState(GetGameInstance())
+                if unlock.hasAnyExtra then
+                    return true
+                end
             end
         end
     )
@@ -4304,6 +4420,15 @@ local function TryRegisterAllHooks()
         local optMenu = self:get()
         if SafeIsValid(optMenu) then
             OptSoundUI.Setup(optMenu)
+        end
+    end)
+    RegisterHookOnce(optBase .. "BndEvt__Widget_OptionMenu_Button_Tab_Game_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature", function(self)
+        local optMenu = self:get()
+        if SafeIsValid(optMenu) then
+            OptSoundUI.Setup(optMenu)
+            DelayOnGameThread(30, function()
+                if SafeIsValid(optMenu) then OptSoundUI.SyncTabButtons(optMenu) end
+            end)
         end
     end)
     RegisterHookOnce(optBase .. "BndEvt__Widget_OptionMenu_Button_Tab_Sound_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature", function(self)
@@ -4320,7 +4445,7 @@ local function TryRegisterAllHooks()
             local optMenu = self:get()
             if SafeIsValid(optMenu) then
                 DelayOnGameThread(30, function()
-                    if SafeIsValid(optMenu) and OptSoundUI.IsSoundTabActive(optMenu) then
+                    if SafeIsValid(optMenu) and (OptSoundUI.IsSoundTabActive(optMenu) or OptSoundUI.IsGameTabActive(optMenu)) then
                         OptSoundUI.Setup(optMenu)
                         OptSoundUI.SyncTabButtons(optMenu)
                     end
@@ -4973,6 +5098,7 @@ local function TryRegisterAllHooks()
         MultiExpand.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loadBlack, isDeadRestart)
         AdminMode.OnLevelChange(gi, lvl, gm)
         StageGimmickMod.OnLevelChange(gi, lvl, gm)
+        KaguraChaos.OnLevelChange(gi, lvl, gm)
 
         if RT.ActiveRun then
             RT.ActiveRun.awaitingLoad = false
@@ -5598,6 +5724,9 @@ MultiExpand.Init({
     SyncStageGimmicksToGuest = function(pc, gs, gi, isRefresh)
         return StageGimmickMod.SyncActiveGimmicksToLateJoiner(pc, gs, gi, isRefresh)
     end,
+    IsKaguraChaosEnabled = function()
+        return KaguraChaos and KaguraChaos.IsEnabled and KaguraChaos.IsEnabled() or false
+    end,
 })
 
 StageGimmickMod.Init({
@@ -5647,6 +5776,7 @@ AdminMode.Init({
     MultiExpand = MultiExpand,
     StageGimmick = StageGimmickMod,
     SecurityShield = SecurityShield,
+    KaguraChaos = KaguraChaos,
     LEVEL_BASE1 = LEVEL_BASE1,
     LEVEL_BASE2 = LEVEL_BASE2,
     LEVEL_TITLE = LEVEL_TITLE,
@@ -5654,6 +5784,31 @@ AdminMode.Init({
     GAMEMODE_MAGATAMA = GAMEMODE_MAGATAMA,
     GAMEMODE_CUSTOM = GAMEMODE_CUSTOM,
     GAMEMODE_MARASON = GAMEMODE_MARASON,
+    GAMEMODE_CHARANGE = GAMEMODE_CHARANGE,
+})
+
+KaguraChaos.Init({
+    Log = Log,
+    Notify = Notify,
+    T = T,
+    SafeIsValid = SafeIsValid,
+    GetGameInstance = GetGameInstance,
+    GetGameState = GetGameState,
+    IsMultiplayer = IsMultiplayer,
+    IsRoomHost = IsRoomHost,
+    RegisterHookOnce = RegisterHookOnce,
+    IsModOutdated = IsModOutdated,
+    NotifyOutdatedMod = NotifyOutdatedMod,
+    IsAdminPanelOpen = AdminMode.IsOpen,
+    OnKaguraModeChanged = function(isOn)
+        if AdminMode and AdminMode.RefreshPanelIfOpen then
+            pcall(AdminMode.RefreshPanelIfOpen)
+        end
+        if RT.ActiveOpt and SafeIsValid(RT.ActiveOpt.opt) then
+            pcall(OptSoundUI.RefreshDials, RT.ActiveOpt)
+        end
+    end,
+    LEVEL_TITLE = LEVEL_TITLE,
     GAMEMODE_CHARANGE = GAMEMODE_CHARANGE,
 })
 

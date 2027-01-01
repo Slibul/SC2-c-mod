@@ -3286,7 +3286,7 @@ static size_t PopLuaStringCopy(const void* lua, int32_t idx, char* outBuf, size_
 static int Lua_GetVersion(const void* lua) {
     int64_t ver = 0;
     if (ScanSC2Binary()) {
-        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady && g_BaseTimeoutReady && g_VoicePreCapSiteAddr && g_FnRefreshVoiceHud && g_OffLocalTalking) ver = 121;
+        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady && g_BaseTimeoutReady && g_VoicePreCapSiteAddr && g_FnRefreshVoiceHud && g_OffLocalTalking) ver = 122;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady && g_BaseTimeoutReady) ver = 119;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady) ver = 117;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady) ver = 115;
@@ -3678,6 +3678,224 @@ static int Lua_GetLatestVersion(const void* lua) {
     return 2;
 }
 
+/* ============================================================================
+ * Fun Mode Helper: Patch Calta_HigeDandy Cooldown (Delay float) & Activation
+ * Probabilities (0.1 / 0.2 / 0.4 -> custom e.g. 0.05 / 0.10 / 0.20) in RAM.
+ * Strictly validates UFunction::Script TArray via VirtualQuery + EX_EndOfScript
+ * (0x53) + unique surrounding Kismet bytecode patterns (zero hardcoded offsets).
+ * ========================================================================== */
+static uintptr_t g_HigeDelayFnAddr   = 0;
+static uint8_t*  g_HigeDelayData     = NULL;
+static float*    g_HigeDelayFloatPtr = NULL;
+
+static uintptr_t g_HigeProbFnAddr    = 0;
+static uint8_t*  g_HigeProbData      = NULL;
+static float*    g_HigePBasePtr      = NULL;
+static float*    g_HigePCaffePtr     = NULL;
+static float*    g_HigePAddictPtr    = NULL;
+
+static int IsMemAccessOk(const void* addr, size_t len, int needWrite) {
+    if (!addr || (uintptr_t)addr < 0x10000ULL || len == 0) return 0;
+    uintptr_t cur = (uintptr_t)addr;
+    uintptr_t end = cur + len;
+    if (end < cur) return 0;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) != sizeof(mbi)) return 0;
+        if (mbi.State != MEM_COMMIT) return 0;
+        DWORD prot = mbi.Protect & 0xFF;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+        if (needWrite) {
+            if (prot != PAGE_READWRITE && prot != PAGE_WRITECOPY &&
+                prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY) return 0;
+        } else {
+            if (prot != PAGE_READONLY && prot != PAGE_READWRITE && prot != PAGE_WRITECOPY &&
+                prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY) return 0;
+        }
+        uintptr_t regionEnd = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (regionEnd <= cur) return 0;
+        cur = regionEnd;
+    }
+    return 1;
+}
+
+static float FabsF(float x) { return x < 0.0f ? -x : x; }
+
+static int ResolveHigeDelayPtr(uintptr_t fnAddr) {
+    if (!fnAddr) return 0;
+    if (fnAddr == g_HigeDelayFnAddr && g_HigeDelayFloatPtr &&
+        IsMemAccessOk(g_HigeDelayFloatPtr, sizeof(float), 1)) {
+        return 1;
+    }
+    g_HigeDelayFnAddr = 0;
+    g_HigeDelayData = NULL;
+    g_HigeDelayFloatPtr = NULL;
+    if (!IsMemAccessOk((const void*)fnAddr, 0xC0, 0)) return 0;
+
+    /* LatentActionInfo UUID for Calta_HigeDandy Delay(5.0f) in ExecuteUbergraph_BP_Player = 1182452253 (0x467ACA1D) */
+    static const uint8_t uuidPat[5] = { 0x1D, 0x1D, 0xCA, 0x7A, 0x46 };
+    for (uintptr_t off = 0x38; off <= 0xB0; off += 8) {
+        uint8_t* data = *(uint8_t* const*)(fnAddr + off);
+        int32_t  num  = *(const int32_t*)(fnAddr + off + 8);
+        int32_t  max  = *(const int32_t*)(fnAddr + off + 12);
+        if (!data || (uintptr_t)data < 0x10000ULL) continue;
+        if (num < 2000 || num > 500000 || max < num || max > num * 4 + 4096) continue;
+        if (!IsMemAccessOk(data, (size_t)num, 1)) continue;
+        if (data[num - 1] != 0x53) continue; /* EX_EndOfScript */
+
+        for (int32_t i = 48; i <= num - 5; ++i) {
+            if (memcmp(data + i, uuidPat, 5) != 0) continue;
+            /* Scan backwards 6..48 bytes for EX_Self(0x17) EX_FloatConst(0x1E) <float> EX_StructConst(0x2F) */
+            for (int32_t back = 7; back <= 48; ++back) {
+                int32_t p = i - back;
+                if (p < 0) break;
+                if (data[p] == 0x17 && data[p + 1] == 0x1E && data[p + 6] == 0x2F) {
+                    float curVal = 0.0f;
+                    memcpy(&curVal, data + p + 2, sizeof(float));
+                    if (curVal >= 0.0f && curVal <= 10.0f) {
+                        g_HigeDelayFnAddr = fnAddr;
+                        g_HigeDelayData = data;
+                        g_HigeDelayFloatPtr = (float*)(data + p + 2);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int ResolveHigeProbPtrs(uintptr_t fnAddr) {
+    if (!fnAddr) return 0;
+    if (fnAddr == g_HigeProbFnAddr && g_HigePBasePtr && g_HigePCaffePtr && g_HigePAddictPtr &&
+        IsMemAccessOk(g_HigePBasePtr, sizeof(float), 1) &&
+        IsMemAccessOk(g_HigePCaffePtr, sizeof(float), 1) &&
+        IsMemAccessOk(g_HigePAddictPtr, sizeof(float), 1)) {
+        return 1;
+    }
+    g_HigeProbFnAddr = 0;
+    g_HigeProbData = NULL;
+    g_HigePBasePtr = NULL;
+    g_HigePCaffePtr = NULL;
+    g_HigePAddictPtr = NULL;
+    if (!IsMemAccessOk((const void*)fnAddr, 0xC0, 0)) return 0;
+
+    for (uintptr_t off = 0x38; off <= 0xB0; off += 8) {
+        uint8_t* data = *(uint8_t* const*)(fnAddr + off);
+        int32_t  num  = *(const int32_t*)(fnAddr + off + 8);
+        int32_t  max  = *(const int32_t*)(fnAddr + off + 12);
+        if (!data || (uintptr_t)data < 0x10000ULL) continue;
+        if (num < 1000 || num > 100000 || max < num || max > num * 4 + 4096) continue;
+        if (!IsMemAccessOk(data, (size_t)num, 1)) continue;
+        if (data[num - 1] != 0x53) continue; /* EX_EndOfScript */
+
+        /* Look for EX_ByteConst(42 = Calta_Explore_Caffe) surrounded by 0.4f, 0.2f (before) and 0.1f (after) */
+        for (int32_t pos = 16; pos <= num - 8; ++pos) {
+            if (data[pos] != 0x24 || data[pos + 1] != 0x2A) continue;
+            float* pAddict = NULL;
+            float* pCaffe  = NULL;
+            float* pBase   = NULL;
+            int32_t lo = (pos > 180) ? (pos - 180) : 0;
+            for (int32_t j = lo; j <= pos - 5; ++j) {
+                if (data[j] != 0x1E) continue;
+                float v = 0.0f;
+                memcpy(&v, data + j + 1, sizeof(float));
+                if (!pAddict && (FabsF(v - 0.4f) < 0.002f || FabsF(v - 0.2f) < 0.002f)) {
+                    pAddict = (float*)(data + j + 1);
+                } else if (pAddict && !pCaffe) {
+                    float a = 0.0f;
+                    memcpy(&a, pAddict, sizeof(float));
+                    if (FabsF(v - a * 0.5f) < 0.002f) {
+                        pCaffe = (float*)(data + j + 1);
+                    }
+                }
+            }
+            if (!pAddict || !pCaffe) continue;
+            float cVal = 0.0f;
+            memcpy(&cVal, pCaffe, sizeof(float));
+            int32_t hi = (pos + 140 < num - 5) ? (pos + 140) : (num - 5);
+            for (int32_t j = pos + 2; j <= hi; ++j) {
+                if (data[j] != 0x1E) continue;
+                float v = 0.0f;
+                memcpy(&v, data + j + 1, sizeof(float));
+                if (FabsF(v - cVal * 0.5f) < 0.002f) {
+                    pBase = (float*)(data + j + 1);
+                    break;
+                }
+            }
+            if (pBase) {
+                g_HigeProbFnAddr = fnAddr;
+                g_HigeProbData = data;
+                g_HigePAddictPtr = pAddict;
+                g_HigePCaffePtr = pCaffe;
+                g_HigePBasePtr = pBase;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void RestoreHigeDefaults(void) {
+    if (g_HigeDelayFloatPtr && IsMemAccessOk(g_HigeDelayFloatPtr, sizeof(float), 1)) {
+        float d = 5.0f;
+        memcpy(g_HigeDelayFloatPtr, &d, sizeof(float));
+    }
+    if (g_HigePBasePtr && g_HigePCaffePtr && g_HigePAddictPtr &&
+        IsMemAccessOk(g_HigePBasePtr, sizeof(float), 1) &&
+        IsMemAccessOk(g_HigePCaffePtr, sizeof(float), 1) &&
+        IsMemAccessOk(g_HigePAddictPtr, sizeof(float), 1)) {
+        float p1 = 0.1f, p2 = 0.2f, p4 = 0.4f;
+        memcpy(g_HigePBasePtr,   &p1, sizeof(float));
+        memcpy(g_HigePCaffePtr,  &p2, sizeof(float));
+        memcpy(g_HigePAddictPtr, &p4, sizeof(float));
+    }
+    g_HigeDelayFnAddr = 0; g_HigeDelayData = NULL; g_HigeDelayFloatPtr = NULL;
+    g_HigeProbFnAddr  = 0; g_HigeProbData  = NULL; g_HigePBasePtr = NULL; g_HigePCaffePtr = NULL; g_HigePAddictPtr = NULL;
+}
+
+/* SC2Native_SetHigeConfig(bpExecAddr, higeFnAddr, delayMs, basePermille, caffePermille, addictPermille) -> (okDelay, okProb) */
+static int Lua_SetHigeConfig(const void* lua) {
+    int okDelay = 0, okProb = 0;
+    int32_t argc = pLuaGetStack(lua);
+    if (argc >= 6) {
+        uintptr_t bpExecAddr = (uintptr_t)pLuaGetInt(lua, 1);
+        uintptr_t higeFnAddr = (uintptr_t)pLuaGetInt(lua, 1);
+        int64_t   delayMs    = pLuaGetInt(lua, 1);
+        int64_t   basePm     = pLuaGetInt(lua, 1);
+        int64_t   caffePm    = pLuaGetInt(lua, 1);
+        int64_t   addictPm   = pLuaGetInt(lua, 1);
+
+        if (delayMs < 0) delayMs = 0;
+        if (delayMs > 10000) delayMs = 10000;
+        if (basePm < 0) basePm = 0;
+        if (basePm > 1000) basePm = 1000;
+        if (caffePm < 0) caffePm = 0;
+        if (caffePm > 1000) caffePm = 1000;
+        if (addictPm < 0) addictPm = 0;
+        if (addictPm > 1000) addictPm = 1000;
+
+        if (ResolveHigeDelayPtr(bpExecAddr)) {
+            /* Use 0.001f (1ms < 1 frame) when delayMs == 0 so UE5 FDelayAction always fires cleanly on next frame */
+            float dSec = (delayMs == 0) ? 0.001f : ((float)delayMs / 1000.0f);
+            memcpy(g_HigeDelayFloatPtr, &dSec, sizeof(float));
+            okDelay = 1;
+        }
+        if (ResolveHigeProbPtrs(higeFnAddr)) {
+            float fBase   = (float)basePm   / 1000.0f;
+            float fCaffe  = (float)caffePm  / 1000.0f;
+            float fAddict = (float)addictPm / 1000.0f;
+            memcpy(g_HigePBasePtr,   &fBase,   sizeof(float));
+            memcpy(g_HigePCaffePtr,  &fCaffe,  sizeof(float));
+            memcpy(g_HigePAddictPtr, &fAddict, sizeof(float));
+            okProb = 1;
+        }
+    }
+    pLuaSetBool(lua, (uint8_t)(okDelay ? 1 : 0));
+    pLuaSetBool(lua, (uint8_t)(okProb  ? 1 : 0));
+    return 2;
+}
+
 static int Lua_PollTranslation(const void* lua) {
     char lang[16];
     char ko[768];
@@ -3736,6 +3954,7 @@ static void RegisterAllLuaGlobals(const void* lua, const void* main_lua) {
     RegOne(target, "SC2Native_PollTranslation",         Lua_PollTranslation);
     RegOne(target, "SC2Native_CheckLatestVersion",      Lua_CheckLatestVersion);
     RegOne(target, "SC2Native_GetLatestVersion",        Lua_GetLatestVersion);
+    RegOne(target, "SC2Native_SetHigeConfig",           Lua_SetHigeConfig);
 }
 
 static void MyOnLuaStart5(void* mod, void* lua, void* main_lua, void* async_lua, void* hook_lua) {
@@ -3764,11 +3983,12 @@ __declspec(dllexport) void* start_mod(void) {
     g_ModConstructed = 1;
     pRegOnLuaStart5(g_ModStorage, MyOnLuaStart5);
     pRegOnLuaStart6(g_ModStorage, MyOnLuaStart6);
-    OutputDebugStringA("[SC2_LobbyNative] v121 start_mod complete; CustomExportFix + BaseTimeout(180s) + HD Voice + V-PTT HUD Icon + LatestVersionCheck + NetCompat + AllLobbies registered!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v122 start_mod complete; CustomExportFix + BaseTimeout(180s) + HD Voice + V-PTT HUD Icon + HigeFun + LatestVersionCheck + NetCompat + AllLobbies registered!\n");
     return (void*)g_ModStorage;
 }
 
 __declspec(dllexport) void uninstall_mod(void* mod) {
+    RestoreHigeDefaults();
     DoSetAllowVersionMismatch(0);
     DoSetBaseJoinTimeout(0);
     DoSetVoiceFilter(0, 0);

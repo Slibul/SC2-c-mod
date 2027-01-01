@@ -4487,6 +4487,9 @@ function M.EnsurePlayerLighter(pc, isLoc, forceSendGuest, silent)
         end
     end
     if isLoc then
+        if silent == true and Ctx and Ctx.IsKaguraChaosEnabled and Ctx.IsKaguraChaosEnabled() then
+            return false
+        end
         if hasLighter then return false end
         local okA = pcall(function() ps:AddItem(11, 1, 1.0, false, silent == true, true, {}) end)
         local afterList = InvUI.ReadArray(ps.ItemInventry_Light, false)

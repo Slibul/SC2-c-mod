@@ -668,6 +668,9 @@ local function GetButtonLabel(key)
             return T("[멀티] 전원 라이터 지급 (마라톤/누락 복구)")
         end
         return T("[긴급] 라이터 지급 (누락 복구)")
+    elseif key == "mKaguraChaos" then
+        local on = (Ctx.KaguraChaos and Ctx.KaguraChaos.IsEnabled and Ctx.KaguraChaos.IsEnabled()) == true
+        return T("[재미] 혼돈의 카구라 방울 모드: ") .. (on and T("ON (우클릭·마우스4/5)") or "OFF")
     elseif key == "mTitle" then
         return T("[멀티] EOS 방제 인원수 즉시 강제 갱신")
     elseif key == "mUnlock" then
@@ -711,6 +714,7 @@ local function RefreshPanelUI()
                 or (item.key == "mGuestPerf" and Ctx.MultiExpand and Ctx.MultiExpand.GetGuestPerfMode and Ctx.MultiExpand.GetGuestPerfMode() > 0)
                 or (item.key == "mLowSpec" and Ctx.MultiExpand and Ctx.MultiExpand.GetLowSpecPerfMode and Ctx.MultiExpand.GetLowSpecPerfMode() > 0)
                 or (item.key == "mResultAuto" and Ctx.MultiExpand and Ctx.MultiExpand.GetResultWaitAutoSkipSec and Ctx.MultiExpand.GetResultWaitAutoSkipSec() > 0)
+                or (item.key == "mKaguraChaos" and Ctx.KaguraChaos and Ctx.KaguraChaos.IsEnabled and Ctx.KaguraChaos.IsEnabled())
             local isResultAlert = ((item.key == "mSkipResult") and Ctx.MultiExpand and Ctx.MultiExpand.GetActiveResultWaitSummary
                 and Ctx.MultiExpand.GetActiveResultWaitSummary().active)
                 or ((item.key == "mVerMismatch") and Ctx.MultiExpand and Ctx.MultiExpand.IsVersionMismatchAllowed
@@ -925,6 +929,10 @@ local function ExecuteAdminAction(key)
                 Ctx.MultiExpand.HostGiveLighter(nil)
             end
         end
+    elseif key == "mKaguraChaos" then
+        if Ctx.KaguraChaos and Ctx.KaguraChaos.ToggleMode then
+            Ctx.KaguraChaos.ToggleMode()
+        end
     elseif key == "mTitle" then
         local ok = Ctx.MultiExpand and Ctx.MultiExpand.ForceSyncRoomTitleNow and Ctx.MultiExpand.ForceSyncRoomTitleNow()
         Ctx.Notify(T(ok and "EOS 방제 인원수 즉시 갱신 완료" or "현재 열린 호스트 EOS 로비가 없습니다."), 0)
@@ -1081,6 +1089,7 @@ local function BuildAdminOverlay(pc)
         "mAllLobbyScan",
         "mTooltips",
         "mStageGimmick",
+        "mKaguraChaos",
         "mLateJoinMode",
         "mVerMismatch",
         "mapPrev", "mapNext", "mapDiff", "mapMode", "mapLoad",
@@ -1592,11 +1601,21 @@ local function RefreshPublicLobbyBanner(curLvl)
     end)
 end
 
+function M.IsOpen()
+    return PanelOpen == true
+end
+
+function M.RefreshPanelIfOpen()
+    if PanelOpen then RefreshPanelUI() end
+end
+
 function M.DisableForOutdated()
     if PanelOpen then M.ClosePanel() end
     HudEnabled = false
     DestroyLiveHudWidget()
     DestroyLobbyBannerWidget()
+    if M.ForceDisableHigeFunMode then pcall(M.ForceDisableHigeFunMode) end
+    if Ctx and Ctx.KaguraChaos and Ctx.KaguraChaos.ForceDisable then pcall(Ctx.KaguraChaos.ForceDisable) end
 end
 
 function M.ToggleLiveStatusHud()
@@ -1708,10 +1727,330 @@ function M.RegisterHooks()
 end
 
 -- =============================================================================
--- 7. Background Poller (40ms Button Clicks + 400ms Guard & Telemetry Refresh)
+-- 6b. Fun Mode: Dandy Mustache (Calta_Explore_Hige) Fast Cooldown + Room Sync
+--   - Hotkey: Number 9 (Host toggles -> syncs to all modded guests via ClientSC2Call)
+--   - OFF (default): Vanilla 5.0s cooldown, 10% / 20% (Dark Blend) / 40% (+Caffeine)
+--   - ON:            2.5s cooldown (0.0s when wearing Hibana's Mask: Men_Zouonna!),
+--                    5% base / 10% (Dark Blend) / 20% (+Caffeine); good/bad & Yakumo intact
+--   - Hard-blocked on Title Screen, Score Attack, Outdated Mod, and while typing in chat/inputs.
+-- =============================================================================
+local HigeFun = {
+    enabled = false,
+    lastAppliedKey = "",
+    syncedGuestAddrs = {},
+    lastLevel = 0,
+    lastToggleAt = 0,
+    lastMaskState = nil,
+}
+
+local function IsTextInputFocusedForKey9()
+    local busy = false
+    -- 1) Block if SC2 Text Chat menu widget is open/visible
+    pcall(function()
+        local sub = FindFirstOf("SC2TextChatSubsystem")
+        if Ctx.SafeIsValid(sub) and Ctx.SafeIsValid(sub.Widget) then
+            if sub.Widget:IsVisible() == true then
+                busy = true
+            end
+        end
+    end)
+    if busy then return true end
+    -- 2) Block if any UMG text box currently holds keyboard focus (chat, password, seed, etc.)
+    for _, clsName in ipairs({ "EditableTextBox", "EditableText", "MultiLineEditableTextBox" }) do
+        pcall(function()
+            local list = FindAllOf(clsName)
+            if type(list) == "table" then
+                for _, w in ipairs(list) do
+                    if Ctx.SafeIsValid(w) and (w:HasKeyboardFocus() == true or w:HasAnyUserFocus() == true) then
+                        busy = true
+                        break
+                    end
+                end
+            end
+        end)
+        if busy then return true end
+    end
+    return false
+end
+
+local function IsLocalWearingHibanaMask(gi)
+    -- Authoritative check 1: SC2Character.SC2_AccessoryId on local BP_Player pawn
+    local accStr = ""
+    pcall(function()
+        if Ctx.SafeIsValid(gi) and Ctx.SafeIsValid(gi.PlayerPawn) then
+            local id = gi.PlayerPawn.SC2_AccessoryId
+            if id ~= nil then
+                if type(id) == "userdata" and id.ToString then
+                    accStr = tostring(id:ToString() or "")
+                else
+                    accStr = tostring(id)
+                end
+            end
+        end
+    end)
+    if accStr == "Men_Zouonna" then return true end
+    -- Authoritative check 2: SC2PlayerSkinLibrary:SC2_GetMyPlayerSkin(ctx, true) (bAccessory=true)
+    local libStr = ""
+    pcall(function()
+        local skinLib = StaticFindObject("/Script/ShadowCorridor2.Default__SC2PlayerSkinLibrary")
+        if Ctx.SafeIsValid(skinLib) and Ctx.SafeIsValid(gi) then
+            local id = skinLib:SC2_GetMyPlayerSkin(gi, true)
+            if id ~= nil then
+                if type(id) == "userdata" and id.ToString then
+                    libStr = tostring(id:ToString() or "")
+                else
+                    libStr = tostring(id)
+                end
+            end
+        end
+    end)
+    if libStr == "Men_Zouonna" then return true end
+    return false
+end
+
+local function ApplyLocalHigeFun(gi, forceClearCd)
+    if type(SC2Native_SetHigeConfig) ~= "function" then return false, false end
+    local bpExec = StaticFindObject("/Game/BluePrints/Player/BP_Player.BP_Player_C:ExecuteUbergraph_BP_Player")
+    local higeFn = StaticFindObject("/Game/BluePrints/Player/PlayerState_ShadowCorridor2.PlayerState_ShadowCorridor2_C:Calta_HigeDandy")
+    local bpAddr = Ctx.SafeIsValid(bpExec) and tonumber(bpExec:GetAddress()) or 0
+    local hgAddr = Ctx.SafeIsValid(higeFn) and tonumber(higeFn:GetAddress()) or 0
+    if bpAddr == 0 and hgAddr == 0 then return false, false end
+
+    local isMask = HigeFun.enabled and IsLocalWearingHibanaMask(gi) or false
+    local delayMs, basePm, caffePm, addictPm
+    if HigeFun.enabled then
+        delayMs = isMask and 0 or 2500
+        basePm, caffePm, addictPm = 50, 100, 200   -- 5% base / 10% Dark Blending / 20% +Caffeine
+    else
+        delayMs = 5000
+        basePm, caffePm, addictPm = 100, 200, 400  -- Vanilla 5.0s / 10% / 20% / 40%
+    end
+
+    local key = string.format("%d|%d|%d|%d", HigeFun.enabled and 1 or 0, delayMs, bpAddr, hgAddr)
+    if key == HigeFun.lastAppliedKey and (not forceClearCd) then
+        return true, isMask
+    end
+
+    local okD, okP = false, false
+    pcall(function()
+        okD, okP = SC2Native_SetHigeConfig(bpAddr, hgAddr, delayMs, basePm, caffePm, addictPm)
+    end)
+    if okD or okP then
+        HigeFun.lastAppliedKey = key
+        HigeFun.lastMaskState = isMask
+        Ctx.Log("HigeFun: Applied enabled=%s delayMs=%d mask=%s prob=%d/%d/%d%% (okD=%s okP=%s)",
+            tostring(HigeFun.enabled), delayMs, tostring(isMask),
+            math.floor(basePm / 10), math.floor(caffePm / 10), math.floor(addictPm / 10),
+            tostring(okD), tostring(okP))
+    end
+    if forceClearCd and HigeFun.enabled and Ctx.SafeIsValid(gi) and Ctx.SafeIsValid(gi.PlayerPawn) then
+        -- Immediately release any leftover 5.0s DoOnce gate (EntryPoint 818 -> Temp_bool_IsClosed_Variable_15 = False)
+        pcall(function() gi.PlayerPawn:ExecuteUbergraph_BP_Player(818) end)
+    end
+    return (okD and okP), isMask
+end
+
+local function BroadcastHigeFunToGuests(gi, notifyGuests, onlyUnsynced)
+    if not (Ctx.SafeIsValid(gi) and Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost()) then return 0 end
+    local sent = 0
+    local argOn = HigeFun.enabled and "1" or "0"
+    local argNotify = notifyGuests and "1" or "0"
+    pcall(function()
+        local pcs = FindAllOf("SC2PlayerController")
+        if type(pcs) ~= "table" then return end
+        for _, pc in ipairs(pcs) do
+            if Ctx.SafeIsValid(pc) then
+                local isLoc = false
+                pcall(function() isLoc = pc:IsLocalController() == true end)
+                if not isLoc then
+                    local addr = 0
+                    pcall(function() addr = tonumber(pc:GetAddress()) or 0 end)
+                    if (not onlyUnsynced) or (addr ~= 0 and not HigeFun.syncedGuestAddrs[addr]) then
+                        local ok = pcall(function()
+                            pc:ClientSC2Call(nil, FName("SC2_ModHigeFastCD"), {}, { argOn, argNotify })
+                        end)
+                        if ok and addr ~= 0 then
+                            HigeFun.syncedGuestAddrs[addr] = true
+                            sent = sent + 1
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    return sent
+end
+
+local function NotifyHigeFunState(isMask, fromHostSync)
+    if HigeFun.enabled then
+        if isMask then
+            Ctx.Notify(T(fromHostSync
+                and "[호스트 동기화] 댄디한 수염 단축 ON (히바나의 가면: 0초 / 발동 5%·커피 적용)"
+                or  "[9] 댄디한 수염 단축 ON (히바나의 가면: 0초 / 발동 5%·커피 적용)"), 0)
+        else
+            Ctx.Notify(T(fromHostSync
+                and "[호스트 동기화] 댄디한 수염 단축 ON (2.5초·히바나의 가면 0초 / 발동 5%·커피 적용)"
+                or  "[9] 댄디한 수염 단축 ON (2.5초·히바나의 가면 0초 / 발동 5%·커피 적용)"), 0)
+        end
+    else
+        Ctx.Notify(T(fromHostSync
+            and "[호스트 동기화] 댄디한 수염 단축 OFF (기본 5초 / 발동 10% 복원)"
+            or  "[9] 댄디한 수염 단축 OFF (기본 5초 / 발동 10% 복원)"), 0)
+    end
+end
+
+function M.ForceDisableHigeFunMode()
+    if HigeFun.enabled or HigeFun.lastAppliedKey ~= "" then
+        HigeFun.enabled = false
+        HigeFun.syncedGuestAddrs = {}
+        local gi = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+        ApplyLocalHigeFun(gi, false)
+    end
+end
+
+function M.ToggleHigeFunMode()
+    if not Ctx then return end
+    if Ctx.IsModOutdated and Ctx.IsModOutdated() then
+        if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+        return
+    end
+    local now = os.clock()
+    if (now - HigeFun.lastToggleAt) < 0.25 then return end
+    local gi = Ctx.GetGameInstance()
+    if not Ctx.SafeIsValid(gi) then return end
+    local curLvl = tonumber(gi.CurrentLevel) or 0
+    if curLvl == Ctx.LEVEL_TITLE then return end
+    if IsScoreAttackActive(gi) then return end
+    if IsTextInputFocusedForKey9() then return end
+
+    if Ctx.IsMultiplayer(gi) and (not Ctx.IsRoomHost()) then
+        HigeFun.lastToggleAt = now
+        Ctx.Notify(T("[9] 댄디한 수염 단축은 멀티플레이에서 호스트만 변경할 수 있습니다."), 0)
+        return
+    end
+
+    HigeFun.lastToggleAt = now
+    HigeFun.enabled = not HigeFun.enabled
+    HigeFun.syncedGuestAddrs = {}
+    local _, isMask = ApplyLocalHigeFun(gi, HigeFun.enabled)
+    BroadcastHigeFunToGuests(gi, true, false)
+    NotifyHigeFunState(isMask, false)
+end
+
+local function TickHigeFunMonitor(gi)
+    local curLvl = tonumber(gi.CurrentLevel) or 0
+    if curLvl == Ctx.LEVEL_TITLE or IsScoreAttackActive(gi) then
+        if HigeFun.enabled then
+            HigeFun.enabled = false
+            HigeFun.syncedGuestAddrs = {}
+            ApplyLocalHigeFun(gi, false)
+        end
+        HigeFun.lastLevel = curLvl
+        return
+    end
+    if curLvl ~= HigeFun.lastLevel then
+        HigeFun.lastLevel = curLvl
+        HigeFun.syncedGuestAddrs = {}
+        HigeFun.lastAppliedKey = ""
+    end
+    if HigeFun.enabled then
+        local prevMask = HigeFun.lastMaskState
+        local _, isMask = ApplyLocalHigeFun(gi, false)
+        if prevMask ~= nil and isMask ~= prevMask then
+            Ctx.Notify(T(isMask
+                and "[댄디한 수염] 히바나의 가면 착용 감지: 쿨타임 0초 적용 (발동 5%·커피 적용)"
+                or  "[댄디한 수염] 히바나의 가면 해제: 쿨타임 2.5초 적용 (발동 5%·커피 적용)"), 0)
+        end
+        if Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+            BroadcastHigeFunToGuests(gi, false, true)
+        end
+    end
+end
+
+-- =============================================================================
+-- 7. Background Poller (40ms Button Clicks + 600ms Guard & Telemetry Refresh)
 -- =============================================================================
 function M.Init(ctx)
     Ctx = ctx
+
+    -- Guest-side Host->Guest sync receiver for Key 9 Dandy Mustache Fun Mode
+    if Ctx.RegisterHookOnce then
+        Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2PlayerController:ClientSC2Call",
+            function(self, TargetP, FunctionNameP, ObjectArgsP, TextArgsP)
+                if Ctx.IsModOutdated and Ctx.IsModOutdated() then return end
+                local fnStr = ""
+                pcall(function()
+                    local fn = FunctionNameP and FunctionNameP:get()
+                    if fn ~= nil then
+                        fnStr = (type(fn) == "userdata" and fn.ToString) and tostring(fn:ToString() or "") or tostring(fn)
+                    end
+                end)
+                if fnStr ~= "SC2_ModHigeFastCD" then return end
+                local pc = nil
+                pcall(function() if self then pc = self:get() end end)
+                if not Ctx.SafeIsValid(pc) then return end
+                local isLoc = false
+                pcall(function() isLoc = pc:IsLocalController() == true end)
+                if (not isLoc) or Ctx.IsRoomHost() then return end
+
+                local argOn, argNotify = "0", "0"
+                pcall(function()
+                    local arr = TextArgsP and TextArgsP:get()
+                    if not arr then return end
+                    local function elemToStr(v)
+                        if v == nil then return "" end
+                        if type(v) == "userdata" and v.ToString then
+                            return tostring(v:ToString() or "")
+                        end
+                        return tostring(v)
+                    end
+                    if type(arr) == "table" then
+                        if arr[1] ~= nil then argOn = elemToStr(arr[1]) end
+                        if arr[2] ~= nil then argNotify = elemToStr(arr[2]) end
+                    elseif arr.ForEach then
+                        local k = 0
+                        arr:ForEach(function(_, elem)
+                            k = k + 1
+                            local v = elem and elem:get() or nil
+                            if k == 1 then argOn = elemToStr(v)
+                            elseif k == 2 then argNotify = elemToStr(v) end
+                        end)
+                    end
+                end)
+                local wantOn = (argOn == "1")
+                local wantNotify = (argNotify == "1")
+                ExecuteInGameThread(function()
+                    local gi = Ctx.GetGameInstance()
+                    if not Ctx.SafeIsValid(gi) or IsScoreAttackActive(gi) then return end
+                    local changed = (HigeFun.enabled ~= wantOn)
+                    HigeFun.enabled = wantOn
+                    local _, isMask = ApplyLocalHigeFun(gi, wantOn)
+                    if wantNotify or changed then
+                        NotifyHigeFunState(isMask, true)
+                    end
+                end)
+            end
+        )
+
+        -- Immediate Hibana Mask detection when changing accessories at Wardrobe
+        Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2Character:SC2_ApplyPlayerSkin",
+            function() end,
+            function(self)
+                if not HigeFun.enabled then return end
+                ExecuteInGameThread(function()
+                    local gi = Ctx.GetGameInstance()
+                    if not Ctx.SafeIsValid(gi) or not HigeFun.enabled then return end
+                    local prevMask = HigeFun.lastMaskState
+                    local _, isMask = ApplyLocalHigeFun(gi, false)
+                    if prevMask ~= nil and isMask ~= prevMask then
+                        Ctx.Notify(T(isMask
+                            and "[댄디한 수염] 히바나의 가면 착용 감지: 쿨타임 0초 적용 (발동 5%·커피 적용)"
+                            or  "[댄디한 수염] 히바나의 가면 해제: 쿨타임 2.5초 적용 (발동 5%·커피 적용)"), 0)
+                    end
+                end)
+            end
+        )
+    end
 
     -- 40ms clickable button edge-detect while Admin Panel is open (Game Thread only!)
     LoopOnGameThread(40, function()
@@ -1746,6 +2085,8 @@ function M.Init(ctx)
         local gi = Ctx.GetGameInstance()
         if not Ctx.SafeIsValid(gi) then return end
         local now = os.clock()
+        -- Fun Mode: Dandy Mustache Fast CD monitor (mask swap + late-join guest sync + Title/ScoreAttack auto-reset)
+        pcall(TickHigeFunMonitor, gi)
         -- Public Room List live total-player banner (auto-shows ONLY while Public Room List page is open!)
         pcall(RefreshPublicLobbyBanner, tonumber(gi.CurrentLevel) or 0)
         -- Read-only F2 Waiting Room & Calta HUD updates at 1.2s cadence (only mutates UMG on diff!)
@@ -1799,7 +2140,16 @@ function M.Init(ctx)
         end)
     end)
 
-    Ctx.Log("AdminMode: Initialized (F1 Admin Panel, F2 Waiting/Calta HUD; Host-only Admin in Multi)")
+    -- Number 9 hotkey: toggle Fun Dandy Mustache Fast Cooldown (2.5s / Hibana Mask 0s, 5% base + Coffee, Host->All sync)
+    pcall(function()
+        RegisterKeyBind(Key.NINE, function()
+            ExecuteInGameThread(function()
+                pcall(M.ToggleHigeFunMode)
+            end)
+        end)
+    end)
+
+    Ctx.Log("AdminMode: Initialized (F1 Admin Panel, F2 Waiting/Calta HUD, Key 9 Hige Fun CD; Host-only Admin in Multi)")
 end
 
 return M
