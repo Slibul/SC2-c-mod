@@ -13,7 +13,7 @@ local StageGimmickMod = require("stage_gimmick")
 local SecurityShield = require("security_shield")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.2.5"
+local MOD_VERSION = "2.2.6"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -719,6 +719,11 @@ RT.LastClickTime = 0
 RT.LastTabBtnPressed = false
 RT.LastStageTabBtnPressed = false
 RT.HookedFunctions = {}
+RT.ModOutdated = false
+RT.LatestVersionTag = ""
+RT.LastOutdatedNotifyAt = -999
+RT.VerCheckSettled = false
+RT.VerCheckRetryTriggered = false
 
 -- =============================================================================
 -- Formatting & Utility Helpers
@@ -2619,6 +2624,10 @@ local function SwitchToStagePresetTab(refs)
 end
 
 local function SetupMarathonTabWidgets(wcg)
+    if RT.ModOutdated then
+        if RT.NotifyOutdatedFn then RT.NotifyOutdatedFn(false) end
+        return
+    end
     local refs = BuildOrResolveMarathonWidgets(wcg)
     if not refs then return end
     RT.ActiveWCG = refs
@@ -3503,6 +3512,7 @@ function OptSoundUI.FlushAndSave()
 end
 
 function OptSoundUI.Setup(optMenu)
+    if RT.ModOutdated then return end
     if not SafeIsValid(optMenu) then return end
     local vb = optMenu.VerticalBox_SoundSettings
     if not SafeIsValid(vb) then return end
@@ -4094,6 +4104,10 @@ local function SetupNormalStageGimmickTab(wls)
 end
 
 local function UnlockMultiplayerLevelSelect(wls)
+    if RT.ModOutdated then
+        if RT.NotifyOutdatedFn then RT.NotifyOutdatedFn(false) end
+        return
+    end
     if not SafeIsValid(wls) then return end
     local addr = wls:GetAddress()
     local isMulti = IsMultiplayer(wls)
@@ -4252,6 +4266,7 @@ local function TryRegisterAllHooks()
     RegisterHookOnce("/Script/ShadowCorridor2.SC2LobbyWidget:SC2_IsExtraTabAvailable",
         function() end,
         function(self, WorldContextP)
+            if RT.ModOutdated then return end
             local ctx = nil
             pcall(function() if WorldContextP then ctx = WorldContextP:get() end end)
             if IsMultiplayer(ctx) and IsRoomHost() then
@@ -5303,6 +5318,10 @@ end)
 pcall(function()
     RegisterKeyBind(Key.F8, function()
         ExecuteInGameThread(function()
+            if RT.ModOutdated then
+                if RT.NotifyOutdatedFn then RT.NotifyOutdatedFn(true) end
+                return
+            end
             if not RT.ActiveRun or RT.ActiveRun.mode ~= 3 or RT.ActiveRun.transitioning then return end
             local gs = GetGameState()
             local gi = GetGameInstance()
@@ -5430,6 +5449,102 @@ SecurityShield.Init({
     DATA_DIR = C.DATA_DIR,
 })
 
+-- =============================================================================
+-- Mandatory Latest-Version Gate (disables outdated mod versions cleanly)
+-- =============================================================================
+local function IsModOutdated()
+    return RT.ModOutdated == true
+end
+
+local function CompareSemVer(remoteStr, localStr)
+    if type(remoteStr) ~= "string" or type(localStr) ~= "string" then return nil end
+    local r1, r2, r3 = remoteStr:gsub("^[vV]", ""):match("^(%d+)%.(%d+)%.?(%d*)")
+    local l1, l2, l3 = localStr:gsub("^[vV]", ""):match("^(%d+)%.(%d+)%.?(%d*)")
+    if not r1 or not l1 then return nil end
+    local rn1, rn2, rn3 = tonumber(r1) or 0, tonumber(r2) or 0, tonumber(r3) or 0
+    local ln1, ln2, ln3 = tonumber(l1) or 0, tonumber(l2) or 0, tonumber(l3) or 0
+    if rn1 ~= ln1 then return (rn1 > ln1) and 1 or -1 end
+    if rn2 ~= ln2 then return (rn2 > ln2) and 1 or -1 end
+    if rn3 ~= ln3 then return (rn3 > ln3) and 1 or -1 end
+    return 0
+end
+
+local function NotifyOutdatedMod(force)
+    if not RT.ModOutdated then return end
+    local now = os.clock()
+    local cd = force and 2.5 or 15.0
+    if (now - RT.LastOutdatedNotifyAt) < cd then return end
+    RT.LastOutdatedNotifyAt = now
+    local latest = (RT.LatestVersionTag ~= "" and RT.LatestVersionTag) or "latest"
+    Notify(T("[업데이트 필수] 구버전 모드(v%s)는 사용할 수 없습니다! 최신 버전(%s)을 설치해 주세요. (github.com/Slibul/SC2-c-mod/releases)", MOD_VERSION, latest), 0)
+end
+RT.NotifyOutdatedFn = NotifyOutdatedMod
+
+local function ActivateOutdatedLockout(latestTag)
+    if RT.ModOutdated then return end
+    RT.ModOutdated = true
+    RT.LatestVersionTag = tostring(latestTag or "")
+    RT.VerCheckSettled = true
+    Config.enabled = false
+    Config.multiExpandMode = 0
+    Config.normalStageGimmickEnabled = 0
+    Config.marathonStageGimmickEnabled = 0
+
+    -- Revert all SC2_LobbyNative runtime patches back to vanilla defaults
+    pcall(function() if type(SC2Native_SetMaxLobbyPlayers) == "function" then SC2Native_SetMaxLobbyPlayers(4) end end)
+    pcall(function() if type(SC2Native_SetBaseJoinTimeout) == "function" then SC2Native_SetBaseJoinTimeout(0) end end)
+    pcall(function() if type(SC2Native_SetVoiceFilter) == "function" then SC2Native_SetVoiceFilter(0, 0) end end)
+    pcall(function() if type(SC2Native_SetVoiceQuality) == "function" then SC2Native_SetVoiceQuality(0) end end)
+    pcall(function() if type(SC2Native_SetFixCustomExport) == "function" then SC2Native_SetFixCustomExport(false) end end)
+    pcall(function() if type(SC2Native_SetAllowVersionMismatch) == "function" then SC2Native_SetAllowVersionMismatch(false) end end)
+    pcall(function() if type(SC2Native_SetDisableHostMigration) == "function" then SC2Native_SetDisableHostMigration(false) end end)
+    pcall(function() if type(SC2Native_SetPreventHostAutoLeave) == "function" then SC2Native_SetPreventHostAutoLeave(false) end end)
+
+    if AdminMode and AdminMode.DisableForOutdated then
+        pcall(AdminMode.DisableForOutdated)
+    end
+    LogAlways("MOD LOCKED: Outdated version v%s detected (latest=%s). Update at https://github.com/Slibul/SC2-c-mod/releases", MOD_VERSION, RT.LatestVersionTag)
+    NotifyOutdatedMod(true)
+end
+
+local function PollLatestVersionOnce()
+    if RT.ModOutdated or RT.VerCheckSettled then return end
+    if type(SC2Native_GetLatestVersion) ~= "function" then return end
+    local ok, st, tag = pcall(SC2Native_GetLatestVersion)
+    if not ok then return end
+    st = tonumber(st) or 0
+    if st == 0 and type(SC2Native_CheckLatestVersion) == "function" then
+        pcall(SC2Native_CheckLatestVersion)
+        return
+    end
+    if st == 2 and type(tag) == "string" and tag ~= "" then
+        local cmp = CompareSemVer(tag, MOD_VERSION)
+        if cmp == 1 then
+            ActivateOutdatedLockout(tag)
+        else
+            RT.VerCheckSettled = true
+            RT.LatestVersionTag = tag
+            LogAlways("Version check OK: local=v%s, latest=%s", MOD_VERSION, tag)
+        end
+    elseif st == -1 then
+        RT.VerCheckSettled = true
+        Log("Version check unavailable (offline or network timeout)")
+    end
+end
+
+local function TriggerVersionCheckRetry()
+    if RT.ModOutdated or (RT.VerCheckSettled and RT.LatestVersionTag ~= "") then return end
+    if RT.VerCheckRetryTriggered then return end
+    RT.VerCheckRetryTriggered = true
+    RT.VerCheckSettled = false
+    if type(SC2Native_CheckLatestVersion) == "function" then
+        pcall(SC2Native_CheckLatestVersion)
+    end
+end
+
+-- Check immediately in case SC2_LobbyNative finished before Lua loaded
+PollLatestVersionOnce()
+
 MultiExpand.Init({
     Config = Config,
     SaveConfig = SaveConfig,
@@ -5450,6 +5565,9 @@ MultiExpand.Init({
     ReadMapGenerateData = ReadMapGenerateData,
     WriteMapGenerateData = WriteMapGenerateData,
     RegisterHookOnce = RegisterHookOnce,
+    IsModOutdated = IsModOutdated,
+    NotifyOutdatedMod = NotifyOutdatedMod,
+    TriggerVersionCheckRetry = TriggerVersionCheckRetry,
     LEVEL_BASE1 = LEVEL_BASE1,
     LEVEL_BASE2 = LEVEL_BASE2,
     LEVEL_TITLE = LEVEL_TITLE,
@@ -5473,6 +5591,7 @@ StageGimmickMod.Init({
     IsRoomHost = IsRoomHost,
     StageName = StageName,
     RegisterHookOnce = RegisterHookOnce,
+    IsModOutdated = IsModOutdated,
     GAMEMODE_MAIN = GAMEMODE_MAIN,
     GAMEMODE_CUSTOM = GAMEMODE_CUSTOM,
     GAMEMODE_MARASON = GAMEMODE_MARASON,
@@ -5498,6 +5617,8 @@ AdminMode.Init({
     IsRoomHost = IsRoomHost,
     StageName = StageName,
     RegisterHookOnce = RegisterHookOnce,
+    IsModOutdated = IsModOutdated,
+    NotifyOutdatedMod = NotifyOutdatedMod,
     SyncGameStateSeedForCustomLoad = SyncGameStateSeedForCustomLoad,
     EnsureMultiPresetForAdminCustom = EnsureMultiPresetForAdminCustom,
     MultiExpand = MultiExpand,
@@ -5512,6 +5633,24 @@ AdminMode.Init({
     GAMEMODE_MARASON = GAMEMODE_MARASON,
     GAMEMODE_CHARANGE = GAMEMODE_CHARANGE,
 })
+
+-- Poll async GitHub latest-version check cleanly on Game Thread + periodic outdated notice on Title/Base
+LoopOnGameThread(750, function()
+    if not RT.VerCheckSettled then
+        PollLatestVersionOnce()
+    elseif RT.ModOutdated then
+        local gi = GetGameInstance()
+        local curLvl = SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
+        if curLvl == LEVEL_TITLE or curLvl == LEVEL_BASE1 or curLvl == LEVEL_BASE2 then
+            NotifyOutdatedMod(false)
+        end
+    elseif RT.LatestVersionTag == "" and (not RT.VerCheckRetryTriggered) then
+        local gi = GetGameInstance()
+        if SafeIsValid(gi) and IsMultiplayer(gi) then
+            TriggerVersionCheckRetry()
+        end
+    end
+end)
 
 -- Immediate scan for UE4SS Ctrl+R hot-reload support
 ExecuteInGameThread(function()

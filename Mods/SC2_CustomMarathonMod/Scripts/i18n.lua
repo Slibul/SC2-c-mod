@@ -2304,6 +2304,78 @@ local ENTRIES = {
         "[安全防御] 检测到异常存档重置(%s) -> 已冻结存档写入30秒！",
         "[安全防禦] 偵測到異常存檔重置(%s) -> 已凍結存檔寫入30秒！",
     },
+    ["[보안 방어] 비정상적인 세이브 초기화(%s) 감지 -> 재시작 전까지 세이브 덮어쓰기 영구 차단!"] = {
+        "[Security Shield] Suspicious save reset (%s) detected -> Save writes locked until restart!",
+        "[セキュリティ防御] 異常なセーブ初期化(%s)を検知 -> 再起動までセーブ上書きを永久遮断！",
+        "[安全防御] 检测到异常存档重置(%s) -> 重启前永久拦截存档覆盖！",
+        "[安全防禦] 偵測到異常存檔重置(%s) -> 重啟前永久攔截存檔覆蓋！",
+    },
+    ["[보안 방어] 원격 입력 차단(DisableInput) 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote input disable attempt (DisableInput)!",
+        "[セキュリティ防御] リモート入力遮断(DisableInput)試行を遮断しました！",
+        "[安全防御] 已拦截远程输入禁用尝试(DisableInput)！",
+        "[安全防禦] 已攔截遠端輸入停用嘗試(DisableInput)！",
+    },
+    ["[보안 방어] 원격 이동 입력 차단 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote move-input lock attempt!",
+        "[セキュリティ防御] リモート移動入力ロック試行を遮断しました！",
+        "[安全防御] 已拦截远程移动输入锁定尝试！",
+        "[安全防禦] 已攔截遠端移動輸入鎖定嘗試！",
+    },
+    ["[보안 방어] 원격 시점 입력 차단 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote look-input lock attempt!",
+        "[セキュリティ防御] リモート視点入力ロック試行を遮断しました！",
+        "[安全防御] 已拦截远程视角输入锁定尝试！",
+        "[安全防禦] 已攔截遠端視角輸入鎖定嘗試！",
+    },
+    ["[보안 방어] 원격 UI 입력 잠금 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote UI input-lock attempt!",
+        "[セキュリティ防御] リモートUI入力ロック試行を遮断しました！",
+        "[安全防御] 已拦截远程UI输入锁定尝试！",
+        "[安全防禦] 已攔截遠端UI輸入鎖定嘗試！",
+    },
+    ["[보안 방어] 원격 시네마틱 입력 잠금 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote cinematic input-lock attempt!",
+        "[セキュリティ防御] リモートシネマティック入力ロック試行を遮断しました！",
+        "[安全防御] 已拦截远程过场输入锁定尝试！",
+        "[安全防禦] 已攔截遠端過場輸入鎖定嘗試！",
+    },
+    ["[보안 방어] 원격 시간 배속 변조 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote global time-dilation tamper attempt!",
+        "[セキュリティ防御] リモート時間速度改ざん試行を遮断しました！",
+        "[安全防御] 已拦截远程全局时间倍率篡改尝试！",
+        "[安全防禦] 已攔截遠端全域時間倍率竄改嘗試！",
+    },
+    ["[보안 방어] 원격 강제 일시정지 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote forced pause attempt!",
+        "[セキュリティ防御] リモート強制一時停止試行を遮断しました！",
+        "[安全防御] 已拦截远程强制暂停尝试！",
+        "[安全防禦] 已攔截遠端強制暫停嘗試！",
+    },
+    ["[보안 방어] 원격 2D 사운드 도배 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote 2D sound spam attempt!",
+        "[セキュリティ防御] リモート2Dサウンド連打試行を遮断しました！",
+        "[安全防御] 已拦截远程2D音效洪泛尝试！",
+        "[安全防禦] 已攔截遠端2D音效洪泛嘗試！",
+    },
+    ["[보안 방어] 비정상 원격 사운드 볼륨(%s)을 차단했습니다!"] = {
+        "[Security Shield] Clamped abnormal remote sound volume (%s)!",
+        "[セキュリティ防御] 異常なリモート音量(%s)を制限しました！",
+        "[安全防御] 已拦截异常远程音量(%s)！",
+        "[安全防禦] 已攔截異常遠端音量(%s)！",
+    },
+    ["[보안 방어] 원격 UI 삭제 시도를 차단했습니다!"] = {
+        "[Security Shield] Blocked remote UI wipe attempt!",
+        "[セキュリティ防御] リモートUI削除試行を遮断しました！",
+        "[安全防御] 已拦截远程UI清除尝试！",
+        "[安全防禦] 已攔截遠端UI清除嘗試！",
+    },
+    ["[업데이트 필수] 구버전 모드(v%s)는 사용할 수 없습니다! 최신 버전(%s)을 설치해 주세요. (github.com/Slibul/SC2-c-mod/releases)"] = {
+        "[Update Required] Outdated mod (v%s) is disabled! Please install the latest version (%s). (github.com/Slibul/SC2-c-mod/releases)",
+        "[アップデート必須] 旧バージョンMOD(v%s)は使用できません！最新版(%s)をインストールしてください。(github.com/Slibul/SC2-c-mod/releases)",
+        "[必须更新] 旧版本模组(v%s)已停用！请安装最新版本(%s)。(github.com/Slibul/SC2-c-mod/releases)",
+        "[必須更新] 舊版本模組(v%s)已停用！請安裝最新版本(%s)。(github.com/Slibul/SC2-c-mod/releases)",
+    },
 
     -- Voice Quality (Low-Lag HD Opus)
     ["마이크 음질 (저렉 HD)"] = {

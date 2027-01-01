@@ -670,6 +670,7 @@ local function IsScoreAttackActive(gi)
 end
 
 function M.CanRun(gi)
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then return false end
     if not Ctx or not Ctx.SafeIsValid(gi) then return false end
     -- Allow Custom Game (customStageGimmick), Normal MainGame (normalStageGimmick when normalStageGimmickEnabled == 1),
     -- OR Vanilla Marathon (GAMEMODE_MARASON == 3 when marathonStageGimmickEnabled == 1[normal] or 2[custom]).
@@ -957,6 +958,7 @@ local function EnqueueGuestRpc(pc, fn, optEpoch, optCost, optLowPriority)
 end
 
 local function FlushGuestRpcQueues()
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then return end
     if next(State.guestRpcQueues) == nil then return end
     local curEpoch = State.levelEpoch
     local MAX_COST_PER_TICK = 10

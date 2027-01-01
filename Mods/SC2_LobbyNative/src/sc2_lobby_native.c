@@ -89,6 +89,9 @@ typedef int       (*Fn_OpusEncode)(void* opusEnc, const int16_t* pcm, int frameS
 typedef void      (*Fn_SendVoice)(void* voiceSub, int32_t capturedBytes);
 typedef void      (*Fn_ReportVoiceNoise)(void* voiceSub, float amp);
 typedef float     (*Fn_GetVoiceAmp)(void* voiceCap);
+typedef uint32_t  (*Fn_GetCaptureState)(void* voiceCap, uint32_t* outBytesAvail);
+typedef void*     (*Fn_GetVoiceWorld)(void* voiceSub);
+typedef void      (*Fn_RefreshVoiceHud)(void* voiceSub);
 typedef short     (WINAPI *Fn_GetAsyncKeyState)(int vKey);
 typedef HWND      (WINAPI *Fn_GetForegroundWindow)(void);
 typedef DWORD     (WINAPI *Fn_GetWindowThreadProcessId)(HWND hWnd, LPDWORD lpdwProcessId);
@@ -131,9 +134,17 @@ static Fn_OpusEncode             g_FnOpusEncode = NULL;
 static uint8_t*                  g_OpusEncodeStub = NULL;
 static uint8_t*                  g_VoiceTickSiteAddr = NULL;
 static uint8_t                   g_VoiceTickOrigBytes[32];
+static uint8_t*                  g_VoicePreCapSiteAddr = NULL;
+static uint8_t                   g_VoicePreCapOrigBytes[32];
 static Fn_SendVoice              g_FnSendVoice = NULL;
 static Fn_ReportVoiceNoise       g_FnReportVoiceNoise = NULL;
+static Fn_GetVoiceWorld          g_FnGetVoiceWorld = NULL;
+static Fn_RefreshVoiceHud        g_FnRefreshVoiceHud = NULL;
 static uint32_t                  g_OffTransceiver = 0x249;
+static uint32_t                  g_OffLocalTalking = 0;
+static uint32_t                  g_OffLocalTalkTime = 0;
+static uint32_t                  g_OffWorldTimeSec = 0;
+static volatile int32_t          g_PttIconForced = 0;
 static Fn_GetAsyncKeyState       g_FnGetAsyncKeyState = NULL;
 static Fn_GetForegroundWindow    g_FnGetForegroundWindow = NULL;
 static Fn_GetWindowThreadProcessId g_FnGetWindowThreadProcessId = NULL;
@@ -889,8 +900,8 @@ static int ScanSC2Binary(void) {
             memcpy(g_VoiceTickOrigBytes, hit, 32);
             g_FnSendVoice = (Fn_SendVoice)ResolveRel32(hit + 3, 5);
             g_FnReportVoiceNoise = (Fn_ReportVoiceNoise)ResolveRel32(hit + 27, 5);
-            /* Auto-discover USC2VoiceChatSubsystem::bTransceiver (+0x249) inside g_FnSendVoice:
-             *   80 bf [off32] 00  75 ??  0f 57 c0  66 0f 2f 87 */
+            /* Auto-discover USC2VoiceChatSubsystem::bTransceiver (+0x249), bIsLocalTalking (+0x238),
+             * LocalLastTalkTime (+0x220), UWorld::TimeSeconds (+0x858), GetWorld & RefreshVoiceHud inside g_FnSendVoice */
             if (g_FnSendVoice) {
                 const uint8_t* sv = (const uint8_t*)g_FnSendVoice;
                 for (size_t k = 0x100; k < 0x260; ++k) {
@@ -902,6 +913,53 @@ static int ScanSC2Binary(void) {
                         if (off >= 0x180 && off <= 0x400) {
                             g_OffTransceiver = off;
                         }
+                        break;
+                    }
+                }
+                for (size_t k = 0x100; k < 0x220; ++k) {
+                    if (sv[k] == 0x48 && sv[k + 1] == 0x8b && sv[k + 2] == 0xcf && sv[k + 3] == 0xe8 &&
+                        sv[k + 8] == 0x80 && sv[k + 9] == 0xbf && sv[k + 14] == 0x00 &&
+                        sv[k + 15] == 0x48 && sv[k + 16] == 0x8b && sv[k + 17] == 0xd8 &&
+                        sv[k + 18] == 0x48 && sv[k + 19] == 0x8b && sv[k + 20] == 0x88 &&
+                        sv[k + 25] == 0x48 && sv[k + 26] == 0x89 && sv[k + 27] == 0x8f &&
+                        sv[k + 32] == 0x75) {
+                        uint32_t offTalk = 0, offWTime = 0, offLast = 0;
+                        memcpy(&offTalk,  sv + k + 10, 4);
+                        memcpy(&offWTime, sv + k + 21, 4);
+                        memcpy(&offLast,  sv + k + 28, 4);
+                        size_t jneEnd = k + 34 + (size_t)sv[k + 33];
+                        if (offTalk >= 0x180 && offTalk <= 0x400 &&
+                            offLast >= 0x180 && offLast <= 0x400 &&
+                            offWTime >= 0x400 && offWTime <= 0x1200 &&
+                            jneEnd >= k + 42 && jneEnd < 0x280 &&
+                            sv[jneEnd - 8] == 0x48 && sv[jneEnd - 7] == 0x8b && sv[jneEnd - 6] == 0xcf && sv[jneEnd - 5] == 0xe8) {
+                            g_FnGetVoiceWorld   = (Fn_GetVoiceWorld)ResolveRel32(sv + k + 3, 5);
+                            g_FnRefreshVoiceHud = (Fn_RefreshVoiceHud)ResolveRel32(sv + jneEnd - 5, 5);
+                            g_OffLocalTalking   = offTalk;
+                            g_OffWorldTimeSec   = offWTime;
+                            g_OffLocalTalkTime  = offLast;
+                        }
+                        break;
+                    }
+                }
+            }
+            /* Locate per-tick VoiceCapture->GetCaptureState block (32B) just before g_VoiceTickSiteAddr:
+             *   48 8b 8f b8 01 00 00  44 89 74 24 70  48 85 c9  0f 84 ?? ?? ?? ??
+             *   48 8b 01  48 8d 54 24 70  ff 50 38  83 f8 02 */
+            if (hit > textStart + 0x180) {
+                for (size_t back = 0x40; back <= 0x160; ++back) {
+                    const uint8_t* pc = hit - back;
+                    if (pc[0] == 0x48 && pc[1] == 0x8b && pc[2] == 0x8f &&
+                        pc[3] == 0xb8 && pc[4] == 0x01 && pc[5] == 0x00 && pc[6] == 0x00 &&
+                        pc[7] == 0x44 && pc[8] == 0x89 && pc[9] == 0x74 && pc[10] == 0x24 && pc[11] == 0x70 &&
+                        pc[12] == 0x48 && pc[13] == 0x85 && pc[14] == 0xc9 &&
+                        pc[15] == 0x0f && pc[16] == 0x84 &&
+                        pc[21] == 0x48 && pc[22] == 0x8b && pc[23] == 0x01 &&
+                        pc[24] == 0x48 && pc[25] == 0x8d && pc[26] == 0x54 && pc[27] == 0x24 && pc[28] == 0x70 &&
+                        pc[29] == 0xff && pc[30] == 0x50 && pc[31] == 0x38 &&
+                        pc[32] == 0x83 && pc[33] == 0xf8 && pc[34] == 0x02) {
+                        g_VoicePreCapSiteAddr = (uint8_t*)pc;
+                        memcpy(g_VoicePreCapOrigBytes, pc, 32);
                         break;
                     }
                 }
@@ -1314,6 +1372,53 @@ static int MyOpusEncode(void* opusEnc, const int16_t* pcm, int frameSize, uint8_
     return g_FnOpusEncode(opusEnc, outPcm, frameSize, outBuf, maxDataBytes);
 }
 
+static uint32_t OnVoicePreCapture(void* voiceSub, uint32_t* outBytesAvail) {
+    if (outBytesAvail) *outBytesAvail = 0;
+    if (!voiceSub) return 0;
+
+    /* Runs on EVERY tick of USC2VoiceChatSubsystem::Tick — even when the room is completely silent!
+     * Immediately lights up native HUD voice icon (Widget_VoiceChatState::Image_Voice) & SC2_IsPlayerTalking
+     * while holding V in PTT mode, and clears it cleanly on release (mic-mute state respected by RefreshVoiceHud). */
+    if (g_FnRefreshVoiceHud && g_OffLocalTalking != 0) {
+        int vHeld = 0;
+        if (g_VoicePttMode != 0 && g_FnGetAsyncKeyState && IsGameWindowForeground()) {
+            vHeld = ((g_FnGetAsyncKeyState(0x56 /* 'V' */) & 0x8000) != 0) ? 1 : 0;
+        }
+        if (vHeld) {
+            if (g_FnGetVoiceWorld && g_OffWorldTimeSec != 0 && g_OffLocalTalkTime != 0) {
+                void* world = g_FnGetVoiceWorld(voiceSub);
+                if (world) {
+                    double wt = *(double*)((uint8_t*)world + g_OffWorldTimeSec);
+                    *(double*)((uint8_t*)voiceSub + g_OffLocalTalkTime) = wt;
+                }
+            }
+            ((uint8_t*)voiceSub)[g_OffLocalTalking] = 1;
+            g_PttIconForced = 1;
+            g_FnRefreshVoiceHud(voiceSub);
+        } else if (g_PttIconForced) {
+            DWORD nowMs = GetTickCount();
+            int tailDone = (g_VoicePttMode == 0) || (g_LastVoiceGateOpen == 0) || ((int32_t)(nowMs - g_PttHoldUntilMs) > 0);
+            if (tailDone) {
+                g_PttIconForced = 0;
+                int transOn = (((uint8_t*)voiceSub)[g_OffTransceiver] != 0) ? 1 : 0;
+                if (!transOn) {
+                    ((uint8_t*)voiceSub)[g_OffLocalTalking] = 0;
+                    if (g_OffLocalTalkTime != 0) {
+                        *(double*)((uint8_t*)voiceSub + g_OffLocalTalkTime) = -1.0;
+                    }
+                    g_FnRefreshVoiceHud(voiceSub);
+                }
+            }
+        }
+    }
+
+    void* cap = *(void**)((uint8_t*)voiceSub + 0x1b8);
+    if (!cap) return 0;
+    void** vtbl = *(void***)cap;
+    if (!vtbl || !vtbl[0x38 / 8]) return 0;
+    return ((Fn_GetCaptureState)vtbl[0x38 / 8])(cap, outBytesAvail);
+}
+
 static void OnVoiceTick(void* voiceSub, int32_t capturedBytes) {
     if (!voiceSub) return;
     /* Read live USC2VoiceChatSubsystem::bTransceiver (+0x249) BEFORE encoding so holding T (Transceiver)
@@ -1382,6 +1487,7 @@ static int DoSetVoiceFilter(int noiseGate, int pttMode) {
     g_GateGain = 0.0f;
     g_HpfPrevX = 0.0f;
     g_HpfPrevY = 0.0f;
+    if (pttMode == 0) g_PttIconForced = 0;
 
     int needPatch = (noiseGate != 0 || pttMode != 0) ? 1 : 0;
     if (!needPatch) {
@@ -1396,6 +1502,11 @@ static int DoSetVoiceFilter(int noiseGate, int pttMode) {
             memcpy(g_VoiceTickSiteAddr, g_VoiceTickOrigBytes, 32);
             VirtualProtect(g_VoiceTickSiteAddr, 32, oldP, &dummy);
             FlushInstructionCache(GetCurrentProcess(), g_VoiceTickSiteAddr, 32);
+        }
+        if (g_VoicePreCapSiteAddr && VirtualProtect(g_VoicePreCapSiteAddr, 32, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_VoicePreCapSiteAddr, g_VoicePreCapOrigBytes, 32);
+            VirtualProtect(g_VoicePreCapSiteAddr, 32, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_VoicePreCapSiteAddr, 32);
         }
         g_VoiceFilterPatched = 0;
         return 1;
@@ -1433,6 +1544,23 @@ static int DoSetVoiceFilter(int noiseGate, int pttMode) {
             memcpy(g_VoiceTickSiteAddr, pTick, 32);
             VirtualProtect(g_VoiceTickSiteAddr, 32, oldP, &dummy);
             FlushInstructionCache(GetCurrentProcess(), g_VoiceTickSiteAddr, 32);
+        }
+    }
+
+    /* 3. Patch 32-byte per-tick GetCaptureState site: mov rcx, rdi; lea rdx, [rsp+0x70]; mov rax, &OnVoicePreCapture; call rax; 12x NOP */
+    if (g_VoicePreCapSiteAddr && g_FnRefreshVoiceHud && g_OffLocalTalking != 0) {
+        uint8_t pPre[32];
+        memset(pPre, 0x90, 32);
+        pPre[0] = 0x48; pPre[1] = 0x8b; pPre[2] = 0xcf;                         /* mov rcx, rdi */
+        pPre[3] = 0x48; pPre[4] = 0x8d; pPre[5] = 0x54; pPre[6] = 0x24; pPre[7] = 0x70; /* lea rdx, [rsp+0x70] */
+        pPre[8] = 0x48; pPre[9] = 0xb8;                                          /* mov rax, imm64 */
+        uintptr_t preFn = (uintptr_t)&OnVoicePreCapture;
+        memcpy(pPre + 10, &preFn, 8);
+        pPre[18] = 0xff; pPre[19] = 0xd0;                                        /* call rax */
+        if (VirtualProtect(g_VoicePreCapSiteAddr, 32, PAGE_EXECUTE_READWRITE, &oldP)) {
+            memcpy(g_VoicePreCapSiteAddr, pPre, 32);
+            VirtualProtect(g_VoicePreCapSiteAddr, 32, oldP, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), g_VoicePreCapSiteAddr, 32);
         }
     }
 
@@ -2163,10 +2291,15 @@ typedef BOOL         (WINAPI *Fn_WinHttpReceiveResponse)(HINTERNET_WH hReq, void
 typedef BOOL         (WINAPI *Fn_WinHttpQueryDataAvailable)(HINTERNET_WH hReq, DWORD* outAvail);
 typedef BOOL         (WINAPI *Fn_WinHttpReadData)(HINTERNET_WH hReq, void* buf, DWORD toRead, DWORD* outRead);
 typedef BOOL         (WINAPI *Fn_WinHttpCloseHandle)(HINTERNET_WH h);
+typedef BOOL         (WINAPI *Fn_WinHttpSetOption)(HINTERNET_WH h, DWORD opt, LPVOID buf, DWORD len);
+typedef BOOL         (WINAPI *Fn_WinHttpQueryHeaders)(HINTERNET_WH hReq, DWORD infoLevel, const uint16_t* name, LPVOID buf, LPDWORD bufLen, LPDWORD idx);
 
-#define SC2_WINHTTP_ACCESS_AUTO    4U
-#define SC2_WINHTTP_ACCESS_DEFAULT 0U
-#define SC2_WINHTTP_FLAG_SECURE    0x00800000U
+#define SC2_WINHTTP_ACCESS_AUTO            4U
+#define SC2_WINHTTP_ACCESS_DEFAULT         0U
+#define SC2_WINHTTP_FLAG_SECURE            0x00800000U
+#define SC2_WINHTTP_OPT_DISABLE_FEATURE    63U
+#define SC2_WINHTTP_DISABLE_REDIRECTS      0x00000002U
+#define SC2_WINHTTP_QUERY_LOCATION         33U
 
 static HMODULE                     g_hWinHttp = NULL;
 static Fn_WinHttpOpen              pWinHttpOpen = NULL;
@@ -2178,6 +2311,8 @@ static Fn_WinHttpReceiveResponse   pWinHttpReceiveResponse = NULL;
 static Fn_WinHttpQueryDataAvailable pWinHttpQueryAvail = NULL;
 static Fn_WinHttpReadData          pWinHttpReadData = NULL;
 static Fn_WinHttpCloseHandle       pWinHttpClose = NULL;
+static Fn_WinHttpSetOption         pWinHttpSetOption = NULL;
+static Fn_WinHttpQueryHeaders      pWinHttpQueryHeaders = NULL;
 static int                         g_WinHttpLoaded = 0;
 
 static int EnsureWinHttpLoaded(void) {
@@ -2196,6 +2331,8 @@ static int EnsureWinHttpLoaded(void) {
     pWinHttpQueryAvail      = (Fn_WinHttpQueryDataAvailable)GetProcAddress(g_hWinHttp, "WinHttpQueryDataAvailable");
     pWinHttpReadData        = (Fn_WinHttpReadData)         GetProcAddress(g_hWinHttp, "WinHttpReadData");
     pWinHttpClose           = (Fn_WinHttpCloseHandle)      GetProcAddress(g_hWinHttp, "WinHttpCloseHandle");
+    pWinHttpSetOption       = (Fn_WinHttpSetOption)        GetProcAddress(g_hWinHttp, "WinHttpSetOption");
+    pWinHttpQueryHeaders    = (Fn_WinHttpQueryHeaders)     GetProcAddress(g_hWinHttp, "WinHttpQueryHeaders");
     if (pWinHttpOpen && pWinHttpSetTimeouts && pWinHttpConnect && pWinHttpOpenRequest &&
         pWinHttpSendRequest && pWinHttpReceiveResponse && pWinHttpQueryAvail &&
         pWinHttpReadData && pWinHttpClose) {
@@ -2892,6 +3029,172 @@ static int PollTranslateJob(int32_t jobId, char* outLang, size_t langCap, char* 
 }
 
 /* ============================================================================
+ * 2c. Non-Blocking GitHub Latest-Release Version Check (Slibul/SC2-c-mod)
+ * Primary: GitHub REST API /releases/latest ("tag_name")
+ * Fallback: github.com /releases/latest Location redirect header (0 API limit)
+ * ========================================================================== */
+static volatile LONG g_VerStatus = 0;       /* 0=idle, 1=pending, 2=ok, -1=error */
+static char          g_VerLatestTag[64];
+static HANDLE        g_VerThread = NULL;
+
+static int IsValidVersionTag(const char* s) {
+    if (!s || !s[0]) return 0;
+    int hasDigit = 0, hasDot = 0;
+    for (size_t i = 0; s[i] && i < 32; ++i) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') hasDigit = 1;
+        else if (c == '.') hasDot = 1;
+        else if (i == 0 && (c == 'v' || c == 'V')) continue;
+        else if (c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) continue;
+        else return 0;
+    }
+    return hasDigit && hasDot;
+}
+
+static int PerformLatestVersionCheck(char* outTag, size_t tagCap) {
+    outTag[0] = '\0';
+    if (!EnsureWinHttpLoaded()) return 0;
+
+    static const uint16_t kUA[]       = { 'S','C','2','C','u','s','t','o','m','M','a','r','a','t','h','o','n','M','o','d','/','2','.','2','.','6',0 };
+    static const uint16_t kVerb[]     = { 'G','E','T',0 };
+    static const uint16_t kApiHost[]  = { 'a','p','i','.','g','i','t','h','u','b','.','c','o','m',0 };
+    static const uint16_t kApiPath[]  = { '/','r','e','p','o','s','/','S','l','i','b','u','l','/','S','C','2','-','c','-','m','o','d','/','r','e','l','e','a','s','e','s','/','l','a','t','e','s','t',0 };
+    static const uint16_t kApiHdr[]   = { 'A','c','c','e','p','t',':',' ','a','p','p','l','i','c','a','t','i','o','n','/','v','n','d','.','g','i','t','h','u','b','+','j','s','o','n','\r','\n',0 };
+    static const uint16_t kWebHost[]  = { 'g','i','t','h','u','b','.','c','o','m',0 };
+    static const uint16_t kWebPath[]  = { '/','S','l','i','b','u','l','/','S','C','2','-','c','-','m','o','d','/','r','e','l','e','a','s','e','s','/','l','a','t','e','s','t',0 };
+
+    HINTERNET_WH hSess = pWinHttpOpen(kUA, SC2_WINHTTP_ACCESS_AUTO, NULL, NULL, 0);
+    if (!hSess) hSess = pWinHttpOpen(kUA, SC2_WINHTTP_ACCESS_DEFAULT, NULL, NULL, 0);
+    if (!hSess) return 0;
+    pWinHttpSetTimeouts(hSess, 3000, 3000, 3000, 4000);
+
+    int ok = 0;
+
+    /* 1. Primary: GitHub REST API JSON "tag_name" */
+    HINTERNET_WH hConn = pWinHttpConnect(hSess, kApiHost, 443, 0);
+    if (hConn) {
+        HINTERNET_WH hReq = pWinHttpOpenRequest(hConn, kVerb, kApiPath, NULL, NULL, NULL, SC2_WINHTTP_FLAG_SECURE);
+        if (hReq) {
+            if (pWinHttpSendRequest(hReq, kApiHdr, (DWORD)-1, NULL, 0, 0, 0) &&
+                pWinHttpReceiveResponse(hReq, NULL)) {
+                char respBuf[16384];
+                size_t total = 0;
+                while (total + 1 < sizeof(respBuf)) {
+                    DWORD avail = 0;
+                    if (!pWinHttpQueryAvail(hReq, &avail) || avail == 0) break;
+                    DWORD room = (DWORD)(sizeof(respBuf) - 1 - total);
+                    if (avail > room) avail = room;
+                    DWORD got = 0;
+                    if (!pWinHttpReadData(hReq, respBuf + total, avail, &got) || got == 0) break;
+                    total += (size_t)got;
+                    if (total >= 2048) break; /* tag_name is always near the start of GitHub release JSON */
+                }
+                respBuf[total] = '\0';
+                if (total > 16) {
+                    const char* tv = FindJsonKeyVal(respBuf, respBuf + total, "tag_name");
+                    if (tv && *tv == '"') {
+                        size_t pos = 0;
+                        const char* p = tv;
+                        if (ParseJsonStringAppend(&p, respBuf + total, outTag, tagCap, &pos) && IsValidVersionTag(outTag)) {
+                            ok = 1;
+                        } else {
+                            outTag[0] = '\0';
+                        }
+                    }
+                }
+            }
+            pWinHttpClose(hReq);
+        }
+        pWinHttpClose(hConn);
+    }
+
+    /* 2. Fallback (zero API rate limit): github.com /releases/latest -> HTTP 302 Location header */
+    if (!ok && pWinHttpSetOption && pWinHttpQueryHeaders) {
+        HINTERNET_WH hConn2 = pWinHttpConnect(hSess, kWebHost, 443, 0);
+        if (hConn2) {
+            HINTERNET_WH hReq2 = pWinHttpOpenRequest(hConn2, kVerb, kWebPath, NULL, NULL, NULL, SC2_WINHTTP_FLAG_SECURE);
+            if (hReq2) {
+                DWORD disRedir = SC2_WINHTTP_DISABLE_REDIRECTS;
+                pWinHttpSetOption(hReq2, SC2_WINHTTP_OPT_DISABLE_FEATURE, &disRedir, sizeof(disRedir));
+                if (pWinHttpSendRequest(hReq2, NULL, 0, NULL, 0, 0, 0) &&
+                    pWinHttpReceiveResponse(hReq2, NULL)) {
+                    uint16_t wLoc[512];
+                    DWORD wBytes = sizeof(wLoc) - 2;
+                    if (pWinHttpQueryHeaders(hReq2, SC2_WINHTTP_QUERY_LOCATION, NULL, wLoc, &wBytes, NULL) && wBytes >= 8) {
+                        wLoc[wBytes / 2] = 0;
+                        char locUtf8[512];
+                        int nUtf8 = WideCharToMultiByte(CP_UTF8, 0, (LPCWSTR)wLoc, -1, locUtf8, (int)sizeof(locUtf8), NULL, NULL);
+                        if (nUtf8 > 0) {
+                            const char* tagPos = strstr(locUtf8, "/tag/");
+                            if (tagPos) {
+                                tagPos += 5;
+                                size_t k = 0;
+                                while (tagPos[k] && tagPos[k] != '?' && tagPos[k] != '#' && tagPos[k] != '/' && k + 1 < tagCap) {
+                                    outTag[k] = tagPos[k];
+                                    k++;
+                                }
+                                outTag[k] = '\0';
+                                if (IsValidVersionTag(outTag)) {
+                                    ok = 1;
+                                } else {
+                                    outTag[0] = '\0';
+                                }
+                            }
+                        }
+                    }
+                }
+                pWinHttpClose(hReq2);
+            }
+            pWinHttpClose(hConn2);
+        }
+    }
+
+    pWinHttpClose(hSess);
+    return ok;
+}
+
+static DWORD WINAPI VerCheckWorkerProc(LPVOID param) {
+    (void)param;
+    char tag[64];
+    tag[0] = '\0';
+    if (PerformLatestVersionCheck(tag, sizeof(tag))) {
+        strncpy(g_VerLatestTag, tag, sizeof(g_VerLatestTag) - 1);
+        g_VerLatestTag[sizeof(g_VerLatestTag) - 1] = '\0';
+        InterlockedExchange(&g_VerStatus, 2);
+    } else {
+        InterlockedExchange(&g_VerStatus, -1);
+    }
+    return 0;
+}
+
+static int StartVersionCheckAsync(void) {
+    LONG cur = InterlockedCompareExchange(&g_VerStatus, 1, 0);
+    if (cur == 1) return 1;
+    if (cur == 2) return 2;
+    if (cur == -1) {
+        if (InterlockedCompareExchange(&g_VerStatus, 1, -1) != -1) return (int)g_VerStatus;
+    }
+    if (g_VerThread) {
+        CloseHandle(g_VerThread);
+        g_VerThread = NULL;
+    }
+    g_VerThread = CreateThread(NULL, 0, VerCheckWorkerProc, NULL, 0, NULL);
+    if (!g_VerThread) {
+        InterlockedExchange(&g_VerStatus, -1);
+        return -1;
+    }
+    return 1;
+}
+
+static void StopVersionCheckWorker(void) {
+    if (g_VerThread) {
+        WaitForSingleObject(g_VerThread, 1000);
+        CloseHandle(g_VerThread);
+        g_VerThread = NULL;
+    }
+}
+
+/* ============================================================================
  * 3. UE4SS.dll Dynamic C++ Mod & LuaMadeSimple Bridge
  * ========================================================================== */
 typedef struct {
@@ -2983,7 +3286,8 @@ static size_t PopLuaStringCopy(const void* lua, int32_t idx, char* outBuf, size_
 static int Lua_GetVersion(const void* lua) {
     int64_t ver = 0;
     if (ScanSC2Binary()) {
-        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady && g_BaseTimeoutReady) ver = 119;
+        if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady && g_BaseTimeoutReady && g_VoicePreCapSiteAddr && g_FnRefreshVoiceHud && g_OffLocalTalking) ver = 121;
+        else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady && g_BaseTimeoutReady) ver = 119;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady && g_VoiceFilterReady) ver = 117;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady && g_VoiceQualityReady) ver = 115;
         else if (g_MapSyncReady && g_AntiGhostReady && g_AutoLeaveGuardReady && g_CustomExportFixReady && g_NetCompatReady && g_AllLobbiesReady) ver = 114;
@@ -3360,6 +3664,20 @@ static int Lua_TranslateToKoAsync(const void* lua) {
     return 3;
 }
 
+static int Lua_CheckLatestVersion(const void* lua) {
+    int st = StartVersionCheckAsync();
+    pLuaSetInt(lua, (int64_t)st);
+    return 1;
+}
+
+static int Lua_GetLatestVersion(const void* lua) {
+    LONG st = g_VerStatus;
+    const char* tag = (st == 2) ? g_VerLatestTag : "";
+    pLuaSetInt(lua, (int64_t)st);
+    pLuaSetStr(lua, tag, (uint64_t)strlen(tag));
+    return 2;
+}
+
 static int Lua_PollTranslation(const void* lua) {
     char lang[16];
     char ko[768];
@@ -3416,6 +3734,8 @@ static void RegisterAllLuaGlobals(const void* lua, const void* main_lua) {
     RegOne(target, "SC2Native_TranslateAsync",          Lua_TranslateAsync);
     RegOne(target, "SC2Native_TranslateToKoAsync",      Lua_TranslateToKoAsync);
     RegOne(target, "SC2Native_PollTranslation",         Lua_PollTranslation);
+    RegOne(target, "SC2Native_CheckLatestVersion",      Lua_CheckLatestVersion);
+    RegOne(target, "SC2Native_GetLatestVersion",        Lua_GetLatestVersion);
 }
 
 static void MyOnLuaStart5(void* mod, void* lua, void* main_lua, void* async_lua, void* hook_lua) {
@@ -3438,12 +3758,13 @@ __declspec(dllexport) void* start_mod(void) {
     DoSetBaseJoinTimeout(180);
     DoSetVoiceQuality(1, NULL, NULL, NULL);
     DoSetVoiceFilter(2, 0);
+    StartVersionCheckAsync();
     memset(g_ModStorage, 0, sizeof(g_ModStorage));
     pModCtor(g_ModStorage);
     g_ModConstructed = 1;
     pRegOnLuaStart5(g_ModStorage, MyOnLuaStart5);
     pRegOnLuaStart6(g_ModStorage, MyOnLuaStart6);
-    OutputDebugStringA("[SC2_LobbyNative] v119 start_mod complete; CustomExportFix(reg-indep) + BaseTimeout(180s) + HD Low-Lag Voice + NoiseGate/HPF + V-PTT(Transceiver auto-open) + NetCompat + AllLobbies registered!\n");
+    OutputDebugStringA("[SC2_LobbyNative] v121 start_mod complete; CustomExportFix + BaseTimeout(180s) + HD Voice + V-PTT HUD Icon + LatestVersionCheck + NetCompat + AllLobbies registered!\n");
     return (void*)g_ModStorage;
 }
 
@@ -3457,6 +3778,7 @@ __declspec(dllexport) void uninstall_mod(void* mod) {
         g_OpusEncodeStub = NULL;
     }
     ReleaseAllLobbiesSearch();
+    StopVersionCheckWorker();
     StopTranslatorWorker();
     if (mod && g_ModConstructed && pModDtor) {
         DoSetMaxLobbyPlayers(4);

@@ -1,16 +1,18 @@
 -- =============================================================================
--- security_shield.lua — Save-Wipe + Input-Hijack + PC/Account Protection Shield
+-- security_shield.lua — Comprehensive Multiplayer Defense Shield
 -- Shadow Corridor 2 (UE 5.8.3) — Purely Defensive (Host + Guest)
 --
 -- Scope:
 --   - Save deletion / wipe / reset / blank-overwrite protection & GVAS backups
---   - Player input / control hijack protection (Host & Guest cannot lock, spoof,
---     or drive another player's movement, camera, actions, items, or UI input)
+--   - Player input / control hijack protection (Host & Guest)
+--   - Critical actor destruction, time-freeze/pause, movement freeze & forced warp defense
+--   - Guest cross-player targeting, ServerSC2CallOnAllPlayers abuse & forced map-travel block
+--   - GameUserSettings graphics/INI tampering, UI destruction, spawn/audio DoS rate-limiting
+--   - Target==nil GameInstance/Medal handler bounds (SC2_GameInstanceIntAdd / SC2_MedalAdd)
 --   - PC/Client direct threats: LaunchURL, ExecuteConsoleCommand, ConsoleCommand,
 --     ServerExec, QuitGame, QuitEditor
---   - Account/Save tampering: Achievements, Clear/Record writes, KeyConfig, StorySave
 --   - Excluded by design (0% false positives): Radio, TextChat, Magatama autosaves,
---     normal gameplay RPCs, map travel / lobby leave / session kick functions.
+--     Host map travel / lobby leave / session kick, legitimate stage_gimmick & vanilla RPCs.
 -- =============================================================================
 
 local M = {}
@@ -63,6 +65,19 @@ local State = {
     lastAlertByKey = {},
     recentBlocks = {},      -- latest 12 blocked command entries for F1 panel inspection
     blockLogPath = nil,     -- Data\security_blocks.log (persistent history)
+
+    -- Sliding-window DoS & abuse rate limiters (reset on session/lobby transitions)
+    spawnRate2s = {},       -- [senderKey] = { ts... }
+    spawnRate10s = {},      -- [senderKey] = { ts... }
+    soundRate2s = {},       -- [senderKey] = { ts... }
+    warpRate5s = {},        -- [senderKey] = { ts... }
+    pullRate5s = {},        -- [senderKey] = { ts... }
+    giAddRate10s = {},      -- [senderKey] = { ts... }
+    ashRate2s = {},         -- [senderKey] = { ts... }
+    ashRate10s = {},        -- [senderKey] = { ts... }
+    voiceRate2s = {},       -- [senderKey] = { ts... }
+    storyRate5s = {},       -- [senderKey] = { ts... }
+    pickupRate2s = {},      -- [senderKey] = { ts... }
 }
 
 -- =============================================================================
@@ -135,29 +150,19 @@ local BLOCKED_WIPE_FN_EXACT = {
     ["uncrouch"] = true,
     ["possess"] = true,
     ["unpossess"] = true,
-    ["disablecontroll/stopcamelashake"] = true,
     ["switchcontrolltoui"] = true,
     ["lockinput"] = true,
-    ["setblockingpause"] = true,
     ["disablecaltamap"] = true,
-    ["disablecompas"] = true,
-    ["bindplayer"] = true,
     ["allwaysoff"] = true,
     ["useitem"] = true,
-    ["uselightitem"] = true,
-    ["useitemaiming"] = true,
-    ["subitem"] = true,
     ["replaceitem"] = true,
     ["drop overflow item"] = true,
     ["itembuttonhold"] = true,
     ["itemselect"] = true,
     ["switchiteminventry_currentto0"] = true,
     ["quickturn"] = true,
-    ["setmanualcrouch"] = true,
-    ["crouchchancel"] = true,
     ["interacthold"] = true,
     ["cliantinteractbrige"] = true,
-    ["lookattarget"] = true,
     ["lookcompas"] = true,
     ["dance"] = true,
     ["cursorleft"] = true,
@@ -169,8 +174,6 @@ local BLOCKED_WIPE_FN_EXACT = {
     ["disablemovement"] = true,
     ["setmovementmode"] = true,
     ["stopmovementimmediately"] = true,
-    ["setactortickenabled"] = true,
-    ["setcustomtimedilation"] = true,
     ["clearallmappings"] = true,
     ["removemappingcontext"] = true,
     ["injectinputforaction"] = true,
@@ -192,12 +195,178 @@ local BLOCKED_WIPE_FN_EXACT = {
     ["quitgame"] = true,
     ["quiteditor"] = true,
 
+    -- Critical Actor / Component Destruction, Global Time Freeze & Forced Random Warp
+    ["destroycomponent"] = true,
+    ["setglobaltimedilation"] = true,
+    ["setgamepaused"] = true,
+    ["warp to random room"] = true,
+
+    -- GameUserSettings Permanent Graphics / Resolution / INI Tampering
+    ["setscreenresolution"] = true,
+    ["setfullscreenmode"] = true,
+    ["setpreferredfullscreenmode"] = true,
+    ["setframeratelimit"] = true,
+    ["applysettings"] = true,
+    ["applynonresolutionsettings"] = true,
+    ["applyresolutionsettings"] = true,
+    ["savesettings"] = true,
+    ["settonormaldefaults"] = true,
+    ["settodefaults"] = true,
+    ["resetcurrentsettings"] = true,
+    ["setvsyncenabled"] = true,
+    ["setoverallscalabilitylevel"] = true,
+    ["setresolutionscalevalue"] = true,
+    ["setresolutionscalevalueex"] = true,
+    ["setresolutionscalenormalized"] = true,
+    ["setviewdistancequality"] = true,
+    ["setshadowquality"] = true,
+    ["setantialiasingquality"] = true,
+    ["settexturequality"] = true,
+    ["setvisualeffectquality"] = true,
+    ["setpostprocessingquality"] = true,
+    ["setfoliagequality"] = true,
+    ["setshadingquality"] = true,
+    ["setglobalilluminationquality"] = true,
+    ["setreflectionquality"] = true,
+    ["setdynamicresolutionenabled"] = true,
+    ["setaudioqualitylevel"] = true,
+
+    -- UI Destruction & Persistent 2D Audio Component Spawn Bomb
+    ["removeallwidgets"] = true,
+    ["removefromparent"] = true,
+    ["removefromviewport"] = true,
+    ["setrenderopacity"] = true,
+    ["spawnsound2d"] = true,
+
     -- Recursive RPC reflection (prevents Guest -> Host -> Vanilla Guest attack bounce)
     ["clientsc2call"] = true,
     ["serversc2call"] = true,
     ["serversc2callonallplayers"] = true,
     ["clientactoranimevent"] = true,
     ["sc2_callonserver"] = true,
+}
+
+-- Functions unconditionally blocked when sent by a remote Guest (Host legitimate paths remain untouched)
+local GUEST_BLOCKED_FN_EXACT = {
+    -- Actor destruction, tick/dilation & visibility tampering (Host stage_gimmick / future mods may use on non-player actors)
+    ["k2_destroyactor"] = true,
+    ["setvisibility"] = true,
+    ["setactortickenabled"] = true,
+    ["setcustomtimedilation"] = true,
+
+    -- Vanilla Host->Guest enemy-grab / item / lighter / crouch sync (legitimate from Host, ALWAYS blocked from Guest!)
+    ["bindplayer"] = true,
+    ["lookattarget"] = true,
+    ["disablecontroll/stopcamelashake"] = true,
+    ["disablecompas"] = true,
+    ["crouchchancel"] = true,
+    ["setblockingpause"] = true,
+    ["subitem"] = true,
+    ["uselightitem"] = true,
+    ["useitemaiming"] = true,
+    ["setmanualcrouch"] = true,
+
+    -- Forced map travel & session/gameover triggers (Host transitions/kicks stay allowed)
+    ["openlevel"] = true,
+    ["openlevelbyobjectreference"] = true,
+    ["servertravel"] = true,
+    ["clienttravel"] = true,
+    ["restartlevel"] = true,
+    ["dead_restartlevel"] = true,
+    ["loadlevelstream"] = true,
+    ["clientloadlevelstream"] = true,
+    ["startlevel"] = true,
+    ["returntotitle"] = true,
+    ["displaygameovermenu"] = true,
+    ["magatamacharengegameover"] = true,
+    ["magatamacharengequit"] = true,
+    ["sc2_runreset"] = true,
+    ["sc2_runtakeoverrestart"] = true,
+
+    -- Movement freeze, forced pull & forced teleportation
+    ["sc2_setmovementfrozen"] = true,
+    ["sc2_pullpawn"] = true,
+    ["sc2_setpawnlocation"] = true,
+    ["sc2_eventwarp"] = true,
+    ["k2_setactorlocation"] = true,
+    ["k2_setactortransform"] = true,
+    ["k2_setactorlocationandrotation"] = true,
+    ["k2_teleportto"] = true,
+    ["teleport"] = true,
+
+    -- Target==nil GameInstance stat/medal special C++ handlers (Host-only)
+    ["sc2_gameinstanceintadd"] = true,
+    ["sc2_medaladd"] = true,
+}
+
+-- Gameplay/state-mutating functions blocked when a Guest targets another player, a global manager, or broadcasts to AllPlayers
+local GUEST_CROSS_PLAYER_BLOCKED_FN = {
+    ["dead"] = true,
+    ["adddamage"] = true,
+    ["killtriger"] = true,
+    ["killplayer"] = true,
+    ["kill"] = true,
+    ["suicide"] = true,
+    ["die"] = true,
+    ["setlife"] = true,
+    ["addkegare"] = true,
+    ["addsan"] = true,
+    ["clearinventory"] = true,
+    ["removeitem"] = true,
+    ["dropitem"] = true,
+    ["additem"] = true,
+    ["addlifecandle"] = true,
+    ["healhealth"] = true,
+    ["setactorhiddeningame"] = true,
+    ["setactorenablecollision"] = true,
+    ["sc2_setvarfromtext"] = true,
+    ["sc2_setboolbyname"] = true,
+    ["sc2_setboolvar"] = true,
+    ["sc2_setvaronself"] = true,
+    ["sc2_syncvar"] = true,
+    ["syncvar"] = true,
+}
+
+-- Sensitive player/match state properties that Guests cannot mutate on other players or GameState
+local GUEST_PROTECTED_STATE_PROPS = {
+    ["health"] = true,
+    ["life"] = true,
+    ["lifecandle"] = true,
+    ["kegareamount"] = true,
+    ["kegare"] = true,
+    ["san"] = true,
+    ["sanamount"] = true,
+    ["stamina"] = true,
+    ["inkegare_allmap"] = true,
+    ["isdead"] = true,
+    ["isdead_waitingrevive"] = true,
+    ["isdeadwaighttime"] = true,
+    ["iteminventry"] = true,
+    ["iteminventory"] = true,
+    ["magatamaamounts"] = true,
+    ["magatamacharengetimer"] = true,
+    ["magatamacarengetimer"] = true,
+    ["magatamacarengetimer_counter"] = true,
+    ["gameover"] = true,
+    ["currentlevel"] = true,
+    ["currentsaveslot"] = true,
+}
+
+-- Raw UE teleport functions never legitimately sent by Host onto a player actor
+local CLIENT_RAW_TELEPORT_FN = {
+    ["k2_setactorlocation"] = true,
+    ["k2_setactortransform"] = true,
+    ["k2_setactorlocationandrotation"] = true,
+    ["k2_teleportto"] = true,
+    ["teleport"] = true,
+}
+
+-- Sound RPCs subject to volume sanity check + sliding-window flood rate limiting
+local AUDIO_RPC_FN_EXACT = {
+    ["playsound2d"] = true,
+    ["sc2_playsoundatlocation"] = true,
+    ["sc2_pawnsound"] = true,
+    ["sc2_playsound2dlocal"] = true,
 }
 
 -- Case-insensitive substring safety nets
@@ -209,6 +378,7 @@ local BLOCKED_WIPE_FN_SUBSTRINGS = {
     "setinputmode_", "ignoremoveinput", "ignorelookinput",
     "consolecommand", "launchurl", "quitgame", "quiteditor", "serverexec",
     "sc2_callshared", "sc2_callonplayer", "sc2_callonpawncopies",
+    "sc2_callonowner", "sc2_callonallplayers", "sc2_callonnearbyallies", "sc2_callbodyanimfunction",
 }
 
 -- Sensitive input/control/options properties that remote RPCs must NOT lock or tamper with
@@ -308,6 +478,31 @@ local function ReadHookTArrayElement(param, idx1)
     return ok and val or nil
 end
 
+local function GetHookTArrayNum(param)
+    if not param then return 0 end
+    local ok, n = pcall(function()
+        local arr = param:get()
+        if not arr then return 0 end
+        if type(arr) == "table" then return #arr end
+        if arr.GetArrayNum then return tonumber(arr:GetArrayNum()) or 0 end
+        return tonumber(#arr) or 0
+    end)
+    return (ok and n) or 0
+end
+
+local function EmptyHookTArray(param)
+    if not param then return false end
+    return pcall(function()
+        local arr = param:get()
+        if not arr then return end
+        if arr.Empty then
+            arr:Empty()
+        elseif type(arr) == "table" then
+            param:set({})
+        end
+    end)
+end
+
 local function NeutralizeObjParam(param)
     if not param then return false end
     local ok = false
@@ -337,6 +532,11 @@ end
 local function NeutralizeBoolParam(param, val)
     if not param then return false end
     return pcall(function() param:set(val == true) end)
+end
+
+local function NeutralizeFloatParam(param, val)
+    if not param then return false end
+    return pcall(function() param:set(tonumber(val) or 1.0) end)
 end
 
 local function GetPCDisplayName(pc)
@@ -650,14 +850,182 @@ local function IsSaveObjectStr(fullLower, clsLower)
         or s:find("enhancedinput", 1, true) then
         return true, "InputSys"
     end
+    if s:find("gameusersettings", 1, true) then
+        return true, "GameUserSettings"
+    end
+    if s:find("worldsettings", 1, true) then
+        return true, "WorldSettings"
+    end
     return false, nil
 end
 
--- Inspects save-wipe / save-reset / input-hijack / PC-threat / RPC-reflection RPCs (Host + Guest)
+local function IsPlayerActorStr(fullLower, clsLower)
+    if fullLower == "" and clsLower == "" then return false end
+    local s = fullLower .. " " .. clsLower
+    return s:find("playercontroller", 1, true) ~= nil
+        or s:find("bp_player", 1, true) ~= nil
+        or s:find("sc2character", 1, true) ~= nil
+        or s:find("sc2snailcharacter", 1, true) ~= nil
+        or s:find("playerstate", 1, true) ~= nil
+end
+
+local function IsGlobalManagerStr(fullLower, clsLower)
+    if fullLower == "" and clsLower == "" then return false end
+    local s = fullLower .. " " .. clsLower
+    return s:find("gamestate", 1, true) ~= nil
+        or s:find("gamemode", 1, true) ~= nil
+        or s:find("uimanager", 1, true) ~= nil
+        or s:find("mapgeneratemanager", 1, true) ~= nil
+        or s:find("bp_hud", 1, true) ~= nil
+        or s:find("/script/engine.hud", 1, true) ~= nil
+end
+
+local function IsProtectedActorStr(fullLower, clsLower)
+    if fullLower == "" and clsLower == "" then return false end
+    if IsPlayerActorStr(fullLower, clsLower) or IsGlobalManagerStr(fullLower, clsLower) then
+        return true
+    end
+    local s = fullLower .. " " .. clsLower
+    return s:find("gameinstance", 1, true) ~= nil
+        or s:find("worldsettings", 1, true) ~= nil
+        or s:find("cameramanager", 1, true) ~= nil
+        or s:find("voicechatsubsystem", 1, true) ~= nil
+        or s:find("localplayer", 1, true) ~= nil
+end
+
+local function IsUiOrPlayerTargetStr(fullLower, clsLower)
+    if fullLower == "" and clsLower == "" then return false end
+    if IsPlayerActorStr(fullLower, clsLower) then return true end
+    local s = fullLower .. " " .. clsLower
+    return s:find("userwidget", 1, true) ~= nil
+        or s:find("widget_", 1, true) ~= nil
+        or s:find("uimanager", 1, true) ~= nil
+        or s:find("/script/umg.", 1, true) ~= nil
+        or s:find("sc2chat", 1, true) ~= nil
+        or s:find("sc2voice", 1, true) ~= nil
+        or s:find("sc2textchat", 1, true) ~= nil
+        or s:find("cameramanager", 1, true) ~= nil
+        or s:find("/script/engine.hud", 1, true) ~= nil
+end
+
+local function IsTargetOtherPlayer(senderPC, targetObj)
+    if not SafeIsValid(targetObj) then return false end
+    local tFullLow = SafeGetFullName(targetObj):lower()
+    local tClsLow = SafeGetClassName(targetObj):lower()
+    if not IsPlayerActorStr(tFullLow, tClsLow) then return false end
+    local tAddr = SafeGetAddr(targetObj)
+    if tAddr == 0 then return false end
+    if not SafeIsValid(senderPC) then return true end
+    if SafeGetAddr(senderPC) == tAddr then return false end
+    local owned = false
+    pcall(function()
+        if SafeGetAddr(senderPC.PlayerState) == tAddr then owned = true; return end
+        if SafeGetAddr(senderPC.Pawn) == tAddr then owned = true; return end
+        if SafeGetAddr(senderPC.AcknowledgedPawn) == tAddr then owned = true; return end
+    end)
+    return not owned
+end
+
+local function CheckSlidingRate(bucketMap, key, windowSec, maxCount)
+    local now = os.clock()
+    local list = bucketMap[key]
+    if not list then
+        list = { now }
+        bucketMap[key] = list
+        return false
+    end
+    local cutoff = now - windowSec
+    local w = 1
+    for i = 1, #list do
+        if list[i] >= cutoff then
+            list[w] = list[i]
+            w = w + 1
+        end
+    end
+    for i = w, #list do list[i] = nil end
+    list[w] = now
+    return w > maxCount
+end
+
+local function HasInvalidWarpCoords(textArgsP)
+    if not textArgsP then return false end
+    for i = 1, 3 do
+        local raw = ReadHookTArrayElement(textArgsP, i)
+        if raw == nil then break end
+        local s = ToLuaStr(raw):lower()
+        if s:find("nan", 1, true) or s:find("inf", 1, true) then
+            return true
+        end
+        for numStr in s:gmatch("[-+]?%d+%.?%d*") do
+            local n = tonumber(numStr)
+            if n and (n ~= n or math.abs(n) > 150000.0) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function CheckAudioRpcAbuse(dir, pc, fnLower, textArgsP)
+    if textArgsP then
+        for i = 1, 4 do
+            local raw = ReadHookTArrayElement(textArgsP, i)
+            if raw == nil then break end
+            local s = ToLuaStr(raw)
+            if s ~= "" and not s:find("=", 1, true) then
+                local v = tonumber(s)
+                if v ~= nil then
+                    if v ~= v or v < 0.0 or v > 4.0 then
+                        return true, "audio_vol:" .. tostring(v)
+                    end
+                elseif s:lower():find("nan", 1, true) or s:lower():find("inf", 1, true) then
+                    return true, "audio_vol_nan"
+                end
+            end
+        end
+    end
+    local key = (dir == "Server") and ("g:" .. tostring(SafeGetAddr(pc))) or "host"
+    local maxCount = (dir == "Server") and 10 or 24
+    if CheckSlidingRate(State.soundRate2s, key, 2.0, maxCount) then
+        return true, "audio_flood"
+    end
+    return false, nil
+end
+
+local function EvaluateSpawnRpc(dir, pc, actorCls)
+    if SafeIsValid(actorCls) then
+        local cFullLow = SafeGetFullName(actorCls):lower()
+        local cClsLow = SafeGetClassName(actorCls):lower()
+        if IsProtectedActorStr(cFullLow, cClsLow) then
+            return true, "spawn_protected_class"
+        end
+    end
+    local key = (dir == "Server") and ("g:" .. tostring(SafeGetAddr(pc))) or "host"
+    local lim2s = (dir == "Server") and 8 or 45
+    local lim10s = (dir == "Server") and 20 or 120
+    if CheckSlidingRate(State.spawnRate2s, key, 2.0, lim2s) then
+        return true, "spawn_flood_2s"
+    end
+    if CheckSlidingRate(State.spawnRate10s, key, 10.0, lim10s) then
+        return true, "spawn_flood_10s"
+    end
+    return false, nil
+end
+
+local function IsProtectedGuestStateProp(propLower)
+    if propLower == "" then return false end
+    if GUEST_PROTECTED_STATE_PROPS[propLower] then return true end
+    if propLower:sub(1, 13) == "iteminventry_" or propLower:sub(1, 14) == "iteminventory_" then
+        return true
+    end
+    return false
+end
+
+-- Inspects save-wipe / input-hijack / actor-destroy / freeze / warp / cross-target / DoS / PC-threat RPCs (Host + Guest)
 local function EvaluateSaveWipeRpc(dir, rpcKind, pc, targetObj, fnStr, objArgsP, textArgsP)
     local fnLower = (fnStr or ""):lower()
 
-    -- 1. Save-wipe / save-reset / input-hijack / PC-threat / recursive RPC reflection
+    -- 1. Unconditionally blocked functions (save-wipe, input-hijack, Graphics/UserSettings, UI destroy, time-freeze, PC threats, RPC reflection)
     local badFn, fnReason = IsBlockedWipeFunctionName(fnLower)
     if badFn then
         return true, fnReason
@@ -674,45 +1042,203 @@ local function EvaluateSaveWipeRpc(dir, rpcKind, pc, targetObj, fnStr, objArgsP,
         end
     end
 
-    -- 2. Direct RPC targeting GameInstance, SaveGame, or ResetStory widget (never legitimately sent over RPC)
+    -- 1c. Guest-only forbidden functions (K2_DestroyActor, SetVisibility, forced map travel, gameover, freeze/warp, GI IntAdd/MedalAdd)
+    if dir == "Server" and GUEST_BLOCKED_FN_EXACT[fnLower] then
+        return true, "guest_forbidden_fn:" .. fnLower
+    end
+
+    -- 1d. Host-side conditional protections (zero false positives on legitimate vanilla/mod gameplay!)
+    if dir == "Client" then
+        -- SC2_SetMovementFrozen: vanilla Host uses "false" to unfreeze on grab-release/revive; block "true" freeze!
+        if fnLower == "sc2_setmovementfrozen" then
+            local arg1 = ToLuaStr(ReadHookTArrayElement(textArgsP, 1)):lower()
+            if arg1 ~= "false" and arg1 ~= "0" then
+                return true, "host_move_freeze:" .. arg1
+            end
+        end
+
+        -- K2_DestroyActor from Host: allow on non-player gimmick actors (stage_gimmick.lua), BLOCK on critical actors or nil target!
+        if fnLower == "k2_destroyactor" then
+            if not SafeIsValid(targetObj) then
+                if rpcKind == "ClientSC2Call" then
+                    return true, "destroy_nil_target"
+                end
+            else
+                if IsProtectedActorStr(SafeGetFullName(targetObj):lower(), SafeGetClassName(targetObj):lower()) then
+                    return true, "destroy_protected_actor"
+                end
+            end
+        end
+
+        -- SetVisibility from Host: allow on StaticMeshComponent (stage_gimmick.lua), BLOCK on HUD/Widgets/UIManager/Player!
+        if fnLower == "setvisibility" then
+            if not SafeIsValid(targetObj) then
+                return true, "vis_nil_target"
+            end
+            if IsUiOrPlayerTargetStr(SafeGetFullName(targetObj):lower(), SafeGetClassName(targetObj):lower()) then
+                return true, "vis_ui_or_player"
+            end
+        end
+
+        -- Raw UE teleport functions on player actors (never legitimately sent by Host)
+        if CLIENT_RAW_TELEPORT_FN[fnLower] then
+            if SafeIsValid(targetObj) and IsPlayerActorStr(SafeGetFullName(targetObj):lower(), SafeGetClassName(targetObj):lower()) then
+                return true, "host_raw_teleport:" .. fnLower
+            end
+            if HasInvalidWarpCoords(textArgsP) then
+                return true, "host_oob_teleport"
+            end
+        end
+
+        -- SetActorTickEnabled / SetCustomTimeDilation from Host: allow on non-player gimmick/enemy actors, BLOCK on protected/player actors!
+        if fnLower == "setactortickenabled" or fnLower == "setcustomtimedilation" then
+            if not SafeIsValid(targetObj) then
+                return true, "host_tick_nil:" .. fnLower
+            end
+            if IsProtectedActorStr(SafeGetFullName(targetObj):lower(), SafeGetClassName(targetObj):lower()) then
+                return true, "host_tick_protected:" .. fnLower
+            end
+        end
+
+        -- SC2_SetPawnLocation / SC2_EventWarp: allow legitimate level-start/revive/F5-gather/event warps, block OOB/NaN & spam flood!
+        if fnLower == "sc2_setpawnlocation" or fnLower == "sc2_eventwarp" then
+            if HasInvalidWarpCoords(textArgsP) then
+                return true, "host_oob_warp:" .. fnLower
+            end
+            if CheckSlidingRate(State.warpRate5s, "host", 5.0, 8) then
+                return true, "host_warp_flood:" .. fnLower
+            end
+        end
+
+        -- SC2_PullPawn: allow legitimate grab pulls, block OOB/NaN void pulls & continuous drag spam!
+        if fnLower == "sc2_pullpawn" then
+            if HasInvalidWarpCoords(textArgsP) then
+                return true, "host_oob_pull"
+            end
+            if CheckSlidingRate(State.pullRate5s, "host", 5.0, 8) then
+                return true, "host_pull_flood"
+            end
+        end
+
+        -- Target==nil GameInstance/Medal handlers: allow small positive increments (1..5), block negative wipes, huge values & floods!
+        if fnLower == "sc2_gameinstanceintadd" or fnLower == "sc2_medaladd" then
+            local delta = tonumber(ToLuaStr(ReadHookTArrayElement(textArgsP, 2)))
+            if delta == nil or delta ~= delta or delta <= 0 or delta > 5 then
+                return true, "gi_add_range:" .. tostring(delta)
+            end
+            if CheckSlidingRate(State.giAddRate10s, "host", 10.0, 6) then
+                return true, "gi_add_flood"
+            end
+        end
+    end
+
+    -- 1e. Audio flood / absurd volume multiplier protection (Host + Guest)
+    if AUDIO_RPC_FN_EXACT[fnLower] then
+        local badAudio, audioReason = CheckAudioRpcAbuse(dir, pc, fnLower, textArgsP)
+        if badAudio then
+            return true, audioReason
+        end
+    end
+
+    -- 2. Direct RPC targeting GameInstance, SaveGame, GameUserSettings, WorldSettings, InputSys, or ResetStory widget
+    local tFullLow, tClsLow = "", ""
     if SafeIsValid(targetObj) then
-        local tFullLow = SafeGetFullName(targetObj):lower()
-        local tClsLow = SafeGetClassName(targetObj):lower()
+        tFullLow = SafeGetFullName(targetObj):lower()
+        tClsLow = SafeGetClassName(targetObj):lower()
         local isSaveObj, objTag = IsSaveObjectStr(tFullLow, tClsLow)
         if isSaveObj then
             return true, "target_" .. objTag
         end
     end
 
-    -- 3. Property-mutation RPCs targeting GameInstance/SaveGame OR locking/tampering player input & controls
+    -- 2b. Guest cross-player targeting, global-manager tampering & ServerSC2CallOnAllPlayers broadcast protection
+    if dir == "Server" then
+        if rpcKind == "ServerSC2CallOnAllPlayers" then
+            if GUEST_CROSS_PLAYER_BLOCKED_FN[fnLower] then
+                return true, "guest_allplayers_abuse:" .. fnLower
+            end
+        elseif GUEST_CROSS_PLAYER_BLOCKED_FN[fnLower] then
+            local checkObj = targetObj
+            if fnLower == "sc2_setvarfromtext" or fnLower == "sc2_setboolbyname" or fnLower == "sc2_setboolvar" then
+                local argObj = ReadHookTArrayElement(objArgsP, 1)
+                if SafeIsValid(argObj) then checkObj = argObj end
+            end
+            if IsTargetOtherPlayer(pc, checkObj) then
+                return true, "guest_cross_player:" .. fnLower
+            end
+            if SafeIsValid(checkObj) then
+                local cFull = SafeGetFullName(checkObj):lower()
+                local cCls = SafeGetClassName(checkObj):lower()
+                if IsGlobalManagerStr(cFull, cCls) then
+                    return true, "guest_manager_abuse:" .. fnLower
+                end
+            elseif fnLower == "dead" or fnLower == "adddamage" or fnLower == "killtriger" or fnLower == "killplayer" then
+                return true, "guest_nil_harm:" .. fnLower
+            end
+        elseif SafeIsValid(targetObj) and tClsLow:find("playercontroller", 1, true) then
+            if IsTargetOtherPlayer(pc, targetObj) then
+                return true, "guest_cross_pc:" .. fnLower
+            end
+        end
+    end
+
+    -- 3. Property-mutation RPCs targeting protected objects, locking player input, or Guest mutating sensitive state on others
+    --    Covers SC2_SetVarFromText, SC2_SetBoolByName, SC2_SetBoolVar, SC2_SetVarOnSelf, SC2_SyncVar (multi-pair!), and ServerSC2Item:SyncVar
     if fnLower == "sc2_setvarfromtext"
         or fnLower == "sc2_setboolbyname"
         or fnLower == "sc2_setboolvar"
         or fnLower == "sc2_setvaronself"
+        or fnLower == "sc2_syncvar"
         or (rpcKind == "ServerSC2Item" and fnLower == "syncvar") then
         local mutObj = targetObj
-        if fnLower ~= "syncvar" and fnLower ~= "sc2_setvaronself" then
+        if fnLower ~= "syncvar" and fnLower ~= "sc2_syncvar" and fnLower ~= "sc2_setvaronself" then
             local argObj = ReadHookTArrayElement(objArgsP, 1)
             if SafeIsValid(argObj) then mutObj = argObj end
         end
+        local mutIsOtherOrMgr = false
         if SafeIsValid(mutObj) then
-            local mSave, mTag = IsSaveObjectStr(SafeGetFullName(mutObj):lower(), SafeGetClassName(mutObj):lower())
+            local mFullLow = SafeGetFullName(mutObj):lower()
+            local mClsLow = SafeGetClassName(mutObj):lower()
+            local mSave, mTag = IsSaveObjectStr(mFullLow, mClsLow)
             if mSave then
                 return true, "setvar_target_" .. mTag
             end
-        end
-        local propName = ToLuaStr(ReadHookTArrayElement(textArgsP, 1)):lower()
-        local propVal = ToLuaStr(ReadHookTArrayElement(textArgsP, 2)):lower()
-        local rule = BLOCKED_INPUT_MUT_PROPS[propName]
-        if rule == "always" then
-            return true, "input_prop:" .. propName
-        elseif rule == "block_true_or_guest" then
-            if dir == "Server" or (propVal ~= "false" and propVal ~= "0") then
-                return true, "input_lock:" .. propName .. "=" .. propVal
+            if dir == "Server" then
+                if IsTargetOtherPlayer(pc, mutObj) then
+                    return true, "guest_setvar_other_player"
+                end
+                if IsGlobalManagerStr(mFullLow, mClsLow) then
+                    return true, "guest_setvar_manager"
+                end
             end
-        elseif rule == "allow_host_zero_only" then
-            if dir == "Server" or (propVal ~= "0" and propVal ~= "newenumerator0") then
-                return true, "mobility_lock:" .. propVal
+        elseif dir == "Server" then
+            mutIsOtherOrMgr = true
+        end
+
+        local numText = GetHookTArrayNum(textArgsP)
+        if fnLower == "sc2_syncvar" and numText > 32 then
+            return true, "syncvar_pair_flood:" .. tostring(numText)
+        end
+        local maxPairStart = (fnLower == "sc2_syncvar") and math.min(numText, 32) or 1
+        if maxPairStart < 1 then maxPairStart = 1 end
+        for idx = 1, maxPairStart, 2 do
+            local propName = ToLuaStr(ReadHookTArrayElement(textArgsP, idx)):lower()
+            local propVal = ToLuaStr(ReadHookTArrayElement(textArgsP, idx + 1)):lower()
+            if propName == "" and idx > 1 then break end
+            if dir == "Server" and mutIsOtherOrMgr and IsProtectedGuestStateProp(propName) then
+                return true, "guest_state_prop:" .. propName
+            end
+            local rule = BLOCKED_INPUT_MUT_PROPS[propName]
+            if rule == "always" then
+                return true, "input_prop:" .. propName
+            elseif rule == "block_true_or_guest" then
+                if dir == "Server" or (propVal ~= "false" and propVal ~= "0") then
+                    return true, "input_lock:" .. propName .. "=" .. propVal
+                end
+            elseif rule == "allow_host_zero_only" then
+                if dir == "Server" or (propVal ~= "0" and propVal ~= "newenumerator0") then
+                    return true, "mobility_lock:" .. propVal
+                end
             end
         end
     end
@@ -1048,6 +1574,17 @@ end
 
 function M.ResetSessionState()
     State.quarantinedGuests = {}
+    State.spawnRate2s = {}
+    State.spawnRate10s = {}
+    State.soundRate2s = {}
+    State.warpRate5s = {}
+    State.pullRate5s = {}
+    State.giAddRate10s = {}
+    State.ashRate2s = {}
+    State.ashRate10s = {}
+    State.voiceRate2s = {}
+    State.storyRate5s = {}
+    State.pickupRate2s = {}
 end
 
 -- =============================================================================
@@ -1115,7 +1652,10 @@ function M.RegisterHooks()
             if not isInc then return end
 
             local actorCls = SafeGetObj(ActorClassP)
-            local blocked, reason = EvaluateSaveWipeRpc("Client", "ClientSC2Spawn", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
+            local blocked, reason = EvaluateSpawnRpc("Client", pc, actorCls)
+            if not blocked then
+                blocked, reason = EvaluateSaveWipeRpc("Client", "ClientSC2Spawn", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
+            end
             if blocked then
                 local cFull = SafeGetFullName(actorCls)
                 NeutralizeObjParam(ActorClassP)
@@ -1273,7 +1813,10 @@ function M.RegisterHooks()
             end
 
             local actorCls = SafeGetObj(ActorClassP)
-            local blocked, reason = EvaluateSaveWipeRpc("Server", "ServerSC2Spawn", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
+            local blocked, reason = EvaluateSpawnRpc("Server", pc, actorCls)
+            if not blocked then
+                blocked, reason = EvaluateSaveWipeRpc("Server", "ServerSC2Spawn", pc, actorCls, fnStr, ObjectArgsP, TextArgsP)
+            end
             if blocked then
                 local cFull = SafeGetFullName(actorCls)
                 NeutralizeObjParam(ActorClassP)
@@ -1500,6 +2043,198 @@ function M.RegisterHooks()
         LogSec("HARD-BLOCKED SetCinematicMode(true) inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
         AppendBlockRecord("Sink", "SetCinematicMode", "Remote", tostring(State.currentRpcFnLower), "", "true", "remote_cinematic_lock")
         AlertUser("sink_cinematic", T("[보안 방어] 원격 시네마틱 입력 잠금 시도를 차단했습니다!"))
+    end)
+
+    -- 24..28. Direct Engine Time-Freeze / Pause / Audio-Bomb / UI-Wipe Hard Shields (ONLY inside remote RPC!)
+    R("/Script/Engine.GameplayStatics:SetGlobalTimeDilation", function(selfP, WorldContextObjectP, TimeDilationP)
+        if not IsInsideRemoteRpc() then return end
+        local val = 1.0
+        pcall(function() val = tonumber(TimeDilationP and TimeDilationP:get()) or 1.0 end)
+        if val >= 0.99 and val <= 1.01 then return end
+        NeutralizeFloatParam(TimeDilationP, 1.0)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED SetGlobalTimeDilation(%s) inside remote RPC (fn='%s')", tostring(val), tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "SetGlobalTimeDilation", "Remote", tostring(State.currentRpcFnLower), "", tostring(val), "remote_time_freeze")
+        AlertUser("sink_timedil", T("[보안 방어] 원격 시간 배속 변조 시도를 차단했습니다!"))
+    end)
+
+    R("/Script/Engine.GameplayStatics:SetGamePaused", function(selfP, WorldContextObjectP, bPausedP)
+        if not IsInsideRemoteRpc() then return end
+        local val = false
+        pcall(function() val = bPausedP and (bPausedP:get() == true) or false end)
+        if not val then return end
+        NeutralizeBoolParam(bPausedP, false)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED SetGamePaused(true) inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "SetGamePaused", "Remote", tostring(State.currentRpcFnLower), "", "true", "remote_pause")
+        AlertUser("sink_pause", T("[보안 방어] 원격 강제 일시정지 시도를 차단했습니다!"))
+    end)
+
+    R("/Script/Engine.GameplayStatics:SpawnSound2D", function(selfP, WorldContextObjectP, SoundP)
+        if not IsInsideRemoteRpc() then return end
+        NeutralizeObjParam(SoundP)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED SpawnSound2D inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "SpawnSound2D", "Remote", tostring(State.currentRpcFnLower), "", "", "remote_audio_spawn")
+        AlertUser("sink_spawnsnd", T("[보안 방어] 원격 2D 사운드 도배 시도를 차단했습니다!"))
+    end)
+
+    R("/Script/Engine.GameplayStatics:PlaySound2D", function(selfP, WorldContextObjectP, SoundP, VolumeMultiplierP)
+        if not IsInsideRemoteRpc() then return end
+        local vol = 1.0
+        pcall(function() vol = tonumber(VolumeMultiplierP and VolumeMultiplierP:get()) or 1.0 end)
+        if vol ~= vol or vol < 0.0 or vol > 2.0 then
+            NeutralizeFloatParam(VolumeMultiplierP, 1.0)
+            State.blockedCount = State.blockedCount + 1
+            LogSec("CLAMPED PlaySound2D(vol=%s -> 1.0) inside remote RPC (fn='%s')", tostring(vol), tostring(State.currentRpcFnLower))
+            AppendBlockRecord("Sink", "PlaySound2D", "Remote", tostring(State.currentRpcFnLower), "", "vol=" .. tostring(vol), "remote_audio_vol")
+            AlertUser("sink_sndvol", T("[보안 방어] 비정상 원격 사운드 볼륨(%s)을 차단했습니다!", tostring(vol)))
+        end
+    end)
+
+    R("/Script/UMG.WidgetLayoutLibrary:RemoveAllWidgets", function(selfP, WorldContextObjectP)
+        if not IsInsideRemoteRpc() then return end
+        NeutralizeObjParam(WorldContextObjectP)
+        State.blockedCount = State.blockedCount + 1
+        LogSec("HARD-BLOCKED RemoveAllWidgets inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
+        AppendBlockRecord("Sink", "RemoveAllWidgets", "Remote", tostring(State.currentRpcFnLower), "", "", "remote_ui_wipe")
+        AlertUser("sink_uiwipe", T("[보안 방어] 원격 UI 삭제 시도를 차단했습니다!"))
+    end)
+
+    -- -------------------------------------------------------------------------
+    -- Layer 2C: Dedicated SC2 RPC Hardening (AshSpawn, Voice DoS, StoryView/Report, SharedPickup)
+    -- -------------------------------------------------------------------------
+
+    -- 29. ClientSpawnEnemyAsh(AshClass, Transform, ByCandle, BySakuikazuchi)
+    R("/Script/ShadowCorridor2.SC2PlayerController:ClientSpawnEnemyAsh", function(selfP, AshClassP)
+        local pc = SafeGetObj(selfP)
+        if not IsIncomingFromRemoteHost(pc) then return end
+        local ashCls = SafeGetObj(AshClassP)
+        local blocked, reason = false, nil
+        if SafeIsValid(ashCls) then
+            local cFull = SafeGetFullName(ashCls):lower()
+            local cCls = SafeGetClassName(ashCls):lower()
+            if IsProtectedActorStr(cFull, cCls) or select(1, IsSaveObjectStr(cFull, cCls)) then
+                blocked, reason = true, "ash_protected_class"
+            end
+        end
+        if not blocked and CheckSlidingRate(State.ashRate2s, "host", 2.0, 20) then
+            blocked, reason = true, "ash_flood_2s"
+        end
+        if not blocked and CheckSlidingRate(State.ashRate10s, "host", 10.0, 60) then
+            blocked, reason = true, "ash_flood_10s"
+        end
+        if blocked then
+            local cFull = SafeGetFullName(ashCls)
+            NeutralizeObjParam(AshClassP)
+            RecordBlock("Client", "ClientSpawnEnemyAsh", pc, "ClientSpawnEnemyAsh", cFull, reason, nil, nil)
+        end
+    end)
+
+    -- 30. ServerSC2Voice(Data, bTransceiver) — blocks oversized voice bombs (>16KB) & packet floods (>180/2s per Guest)
+    R("/Script/ShadowCorridor2.SC2PlayerController:ServerSC2Voice", function(selfP, DataP)
+        local pc = SafeGetObj(selfP)
+        if not IsIncomingFromRemoteGuest(pc) then return end
+        if CheckGuestQuarantine(pc, "ServerSC2Voice") then
+            EmptyHookTArray(DataP)
+            return
+        end
+        local byteLen = GetHookTArrayNum(DataP)
+        if byteLen > 16384 then
+            EmptyHookTArray(DataP)
+            RecordBlock("Server", "ServerSC2Voice", pc, "ServerSC2Voice", "bytes=" .. tostring(byteLen), "voice_oversize", nil, nil)
+            return
+        end
+        local key = "gv:" .. tostring(SafeGetAddr(pc))
+        if CheckSlidingRate(State.voiceRate2s, key, 2.0, 180) then
+            EmptyHookTArray(DataP)
+            RecordBlock("Server", "ServerSC2Voice", pc, "ServerSC2Voice", "bytes=" .. tostring(byteLen), "voice_flood", nil, nil)
+        end
+    end)
+
+    -- 31. ClientSC2Voice(Talker, Data, bRadio) — blocks oversized voice bombs (>16KB) & per-talker floods (>180/2s)
+    R("/Script/ShadowCorridor2.SC2PlayerController:ClientSC2Voice", function(selfP, TalkerP, DataP)
+        local pc = SafeGetObj(selfP)
+        if not IsIncomingFromRemoteHost(pc) then return end
+        local byteLen = GetHookTArrayNum(DataP)
+        if byteLen > 16384 then
+            EmptyHookTArray(DataP)
+            RecordBlock("Client", "ClientSC2Voice", pc, "ClientSC2Voice", "bytes=" .. tostring(byteLen), "voice_oversize", nil, nil)
+            return
+        end
+        local talker = SafeGetObj(TalkerP)
+        local key = "cv:" .. tostring(SafeGetAddr(talker))
+        if CheckSlidingRate(State.voiceRate2s, key, 2.0, 180) then
+            EmptyHookTArray(DataP)
+            RecordBlock("Client", "ClientSC2Voice", pc, "ClientSC2Voice", SafeGetFullName(talker), "voice_flood", nil, nil)
+        end
+    end)
+
+    -- 32. ClientSC2StoryView(Names, Values, bSkipAfterResult) — blocks oversized flag arrays (>128) & floods (>12/5s)
+    R("/Script/ShadowCorridor2.SC2PlayerController:ClientSC2StoryView", function(selfP, NamesP, ValuesP)
+        local pc = SafeGetObj(selfP)
+        if not IsIncomingFromRemoteHost(pc) then return end
+        local nNames = GetHookTArrayNum(NamesP)
+        local nVals = GetHookTArrayNum(ValuesP)
+        if nNames > 128 or nVals > 128 then
+            EmptyHookTArray(NamesP)
+            EmptyHookTArray(ValuesP)
+            RecordBlock("Client", "ClientSC2StoryView", pc, "ClientSC2StoryView", "n=" .. tostring(nNames), "story_oversize", nil, nil)
+            return
+        end
+        if CheckSlidingRate(State.storyRate5s, "host", 5.0, 12) then
+            EmptyHookTArray(NamesP)
+            EmptyHookTArray(ValuesP)
+            RecordBlock("Client", "ClientSC2StoryView", pc, "ClientSC2StoryView", "n=" .. tostring(nNames), "story_flood", nil, nil)
+        end
+    end)
+
+    -- 33. ServerSC2StoryReport(Names, Values) — drops quarantined Guests, blocks oversized arrays (>128) & floods (>12/5s)
+    R("/Script/ShadowCorridor2.SC2PlayerController:ServerSC2StoryReport", function(selfP, NamesP, ValuesP)
+        local pc = SafeGetObj(selfP)
+        if not IsIncomingFromRemoteGuest(pc) then return end
+        if CheckGuestQuarantine(pc, "ServerSC2StoryReport") then
+            EmptyHookTArray(NamesP)
+            EmptyHookTArray(ValuesP)
+            return
+        end
+        local nNames = GetHookTArrayNum(NamesP)
+        local nVals = GetHookTArrayNum(ValuesP)
+        if nNames > 128 or nVals > 128 then
+            EmptyHookTArray(NamesP)
+            EmptyHookTArray(ValuesP)
+            RecordBlock("Server", "ServerSC2StoryReport", pc, "ServerSC2StoryReport", "n=" .. tostring(nNames), "story_oversize", nil, nil)
+            return
+        end
+        local key = "gs:" .. tostring(SafeGetAddr(pc))
+        if CheckSlidingRate(State.storyRate5s, key, 5.0, 12) then
+            EmptyHookTArray(NamesP)
+            EmptyHookTArray(ValuesP)
+            RecordBlock("Server", "ServerSC2StoryReport", pc, "ServerSC2StoryReport", "n=" .. tostring(nNames), "story_flood", nil, nil)
+        end
+    end)
+
+    -- 34. ServerSC2SharedPickup(Kind, Arg) — drops quarantined Guests, blocks absurd values (|Arg|>10000) & floods (>20/2s)
+    R("/Script/ShadowCorridor2.SC2PlayerController:ServerSC2SharedPickup", function(selfP, KindP, ArgP)
+        local pc = SafeGetObj(selfP)
+        if not IsIncomingFromRemoteGuest(pc) then return end
+        if CheckGuestQuarantine(pc, "ServerSC2SharedPickup") then
+            NeutralizeNameParam(KindP)
+            return
+        end
+        local argVal = 0
+        pcall(function() argVal = tonumber(ArgP and ArgP:get()) or 0 end)
+        local kindStr = ToLuaStr(KindP)
+        if argVal ~= argVal or math.abs(argVal) > 10000 then
+            NeutralizeNameParam(KindP)
+            RecordBlock("Server", "ServerSC2SharedPickup", pc, kindStr, "arg=" .. tostring(argVal), "pickup_arg_abuse", nil, nil)
+            return
+        end
+        local key = "gp:" .. tostring(SafeGetAddr(pc))
+        if CheckSlidingRate(State.pickupRate2s, key, 2.0, 20) then
+            NeutralizeNameParam(KindP)
+            RecordBlock("Server", "ServerSC2SharedPickup", pc, kindStr, "arg=" .. tostring(argVal), "pickup_flood", nil, nil)
+        end
     end)
 
     -- -------------------------------------------------------------------------

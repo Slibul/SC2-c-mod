@@ -4223,6 +4223,7 @@ end
 
 local NativeInitApplied = false
 local function EnsureNativeHelperApplied()
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then return end
     if NativeInitApplied then return end
     if M.HasNativeHelper() then
         NativeInitApplied = true
@@ -5534,6 +5535,7 @@ function MizuchiFix.RegisterHooks()
 end
 
 local function RunHostMonitorTick()
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then return end
     EnsureNativeHelperApplied()
     local now = os.clock()
     -- Poll incoming chat & room-title auto-translations for BOTH Host AND Guests (even if multiExpandMode == 0!)
@@ -9872,6 +9874,7 @@ function M.IsGuestReadyForStageRpcs(pc)
 end
 
 function M.ApplyVoiceQualityMode(reinitMic)
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then return false, 16000, 20000, 1 end
     local mode = 1
     if Ctx and Ctx.Config and Ctx.Config.voiceQualityMode ~= nil then
         mode = math.floor((tonumber(Ctx.Config.voiceQualityMode) or 1) + 0.5)
@@ -9928,6 +9931,7 @@ function M.ApplyVoiceQualityMode(reinitMic)
 end
 
 function M.ApplyVoiceFilterMode()
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then return false, 0, 0 end
     local ng = 2
     local ptt = 0
     if Ctx and Ctx.Config then
@@ -10030,6 +10034,10 @@ function M.Init(ctx)
     pcall(function()
         RegisterKeyBind(Key.F3, function()
             ExecuteInGameThread(function()
+                if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+                    if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+                    return
+                end
                 pcall(M.HostManualReopenOrPulseLobby)
             end)
         end)
@@ -10037,6 +10045,10 @@ function M.Init(ctx)
     pcall(function()
         RegisterKeyBind(Key.F4, function()
             ExecuteInGameThread(function()
+                if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+                    if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+                    return
+                end
                 pcall(M.HostForceResyncVoidGuests)
             end)
         end)
@@ -10044,6 +10056,10 @@ function M.Init(ctx)
     pcall(function()
         RegisterKeyBind(Key.F5, function()
             ExecuteInGameThread(function()
+                if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+                    if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+                    return
+                end
                 pcall(M.HostGatherAndUnstuckAll)
             end)
         end)
@@ -10051,6 +10067,10 @@ function M.Init(ctx)
     pcall(function()
         RegisterKeyBind(Key.F6, function()
             ExecuteInGameThread(function()
+                if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+                    if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+                    return
+                end
                 pcall(function() M.HostForceReleaseResultWait(false) end)
             end)
         end)
@@ -10058,6 +10078,10 @@ function M.Init(ctx)
     pcall(function()
         RegisterKeyBind(Key.F7, function()
             ExecuteInGameThread(function()
+                if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+                    if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+                    return
+                end
                 pcall(function() M.LocalForcePlayableRecovery(false) end)
             end)
         end)

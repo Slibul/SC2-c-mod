@@ -1584,7 +1584,18 @@ local function RefreshPublicLobbyBanner(curLvl)
     end)
 end
 
+function M.DisableForOutdated()
+    if PanelOpen then M.ClosePanel() end
+    HudEnabled = false
+    DestroyLiveHudWidget()
+    DestroyLobbyBannerWidget()
+end
+
 function M.ToggleLiveStatusHud()
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+        if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+        return
+    end
     local gi = Ctx.GetGameInstance()
     local curLvl = Ctx.SafeIsValid(gi) and (tonumber(gi.CurrentLevel) or 0) or 0
     if curLvl == Ctx.LEVEL_TITLE then
@@ -1655,6 +1666,11 @@ function M.ClosePanel()
 end
 
 function M.TogglePanel()
+    if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+        M.DisableForOutdated()
+        if Ctx.NotifyOutdatedMod then Ctx.NotifyOutdatedMod(true) end
+        return
+    end
     if PanelOpen then
         M.ClosePanel()
     else
@@ -1715,6 +1731,10 @@ function M.Init(ctx)
     local lastHudRefreshAt = 0
     local lastPanelRefreshAt = 0
     LoopOnGameThread(600, function()
+        if Ctx and Ctx.IsModOutdated and Ctx.IsModOutdated() then
+            M.DisableForOutdated()
+            return
+        end
         local gi = Ctx.GetGameInstance()
         if not Ctx.SafeIsValid(gi) then return end
         local now = os.clock()
