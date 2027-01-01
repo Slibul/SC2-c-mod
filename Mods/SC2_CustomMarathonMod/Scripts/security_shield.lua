@@ -231,12 +231,11 @@ local BLOCKED_WIPE_FN_EXACT = {
     ["setdynamicresolutionenabled"] = true,
     ["setaudioqualitylevel"] = true,
 
-    -- UI Destruction & Persistent 2D Audio Component Spawn Bomb
+    -- UI Destruction
     ["removeallwidgets"] = true,
     ["removefromparent"] = true,
     ["removefromviewport"] = true,
     ["setrenderopacity"] = true,
-    ["spawnsound2d"] = true,
 
     -- Recursive RPC reflection (prevents Guest -> Host -> Vanilla Guest attack bounce)
     ["clientsc2call"] = true,
@@ -359,14 +358,6 @@ local CLIENT_RAW_TELEPORT_FN = {
     ["k2_setactorlocationandrotation"] = true,
     ["k2_teleportto"] = true,
     ["teleport"] = true,
-}
-
--- Sound RPCs subject to volume sanity check + sliding-window flood rate limiting
-local AUDIO_RPC_FN_EXACT = {
-    ["playsound2d"] = true,
-    ["sc2_playsoundatlocation"] = true,
-    ["sc2_pawnsound"] = true,
-    ["sc2_playsound2dlocal"] = true,
 }
 
 -- Case-insensitive substring safety nets
@@ -966,32 +957,6 @@ local function HasInvalidWarpCoords(textArgsP)
     return false
 end
 
-local function CheckAudioRpcAbuse(dir, pc, fnLower, textArgsP)
-    if textArgsP then
-        for i = 1, 4 do
-            local raw = ReadHookTArrayElement(textArgsP, i)
-            if raw == nil then break end
-            local s = ToLuaStr(raw)
-            if s ~= "" and not s:find("=", 1, true) then
-                local v = tonumber(s)
-                if v ~= nil then
-                    if v ~= v or v < 0.0 or v > 4.0 then
-                        return true, "audio_vol:" .. tostring(v)
-                    end
-                elseif s:lower():find("nan", 1, true) or s:lower():find("inf", 1, true) then
-                    return true, "audio_vol_nan"
-                end
-            end
-        end
-    end
-    local key = (dir == "Server") and ("g:" .. tostring(SafeGetAddr(pc))) or "host"
-    local maxCount = (dir == "Server") and 10 or 24
-    if CheckSlidingRate(State.soundRate2s, key, 2.0, maxCount) then
-        return true, "audio_flood"
-    end
-    return false, nil
-end
-
 local function EvaluateSpawnRpc(dir, pc, actorCls)
     if SafeIsValid(actorCls) then
         local cFullLow = SafeGetFullName(actorCls):lower()
@@ -1132,14 +1097,6 @@ local function EvaluateSaveWipeRpc(dir, rpcKind, pc, targetObj, fnStr, objArgsP,
         end
     end
 
-    -- 1e. Audio flood / absurd volume multiplier protection (Host + Guest)
-    if AUDIO_RPC_FN_EXACT[fnLower] then
-        local badAudio, audioReason = CheckAudioRpcAbuse(dir, pc, fnLower, textArgsP)
-        if badAudio then
-            return true, audioReason
-        end
-    end
-
     -- 2. Direct RPC targeting GameInstance, SaveGame, GameUserSettings, WorldSettings, InputSys, or ResetStory widget
     local tFullLow, tClsLow = "", ""
     if SafeIsValid(targetObj) then
@@ -1216,10 +1173,11 @@ local function EvaluateSaveWipeRpc(dir, rpcKind, pc, targetObj, fnStr, objArgsP,
         end
 
         local numText = GetHookTArrayNum(textArgsP)
-        if fnLower == "sc2_syncvar" and numText > 32 then
+        -- Vanilla SC2 PlayerState join snapshot legitimately sends ~46..60 elements (23..30 key-value pairs) via SC2_SyncVar
+        if fnLower == "sc2_syncvar" and numText > 128 then
             return true, "syncvar_pair_flood:" .. tostring(numText)
         end
-        local maxPairStart = (fnLower == "sc2_syncvar") and math.min(numText, 32) or 1
+        local maxPairStart = (fnLower == "sc2_syncvar") and math.min(numText, 128) or 1
         if maxPairStart < 1 then maxPairStart = 1 end
         for idx = 1, maxPairStart, 2 do
             local propName = ToLuaStr(ReadHookTArrayElement(textArgsP, idx)):lower()
@@ -1991,10 +1949,13 @@ function M.RegisterHooks()
     -- 19..23. Direct Engine Input-Lock Hard Shields (Defense-in-Depth: ONLY block when called inside remote RPC!)
     R("/Script/Engine.Actor:DisableInput", function(selfP, PlayerControllerP)
         if not IsInsideRemoteRpc() then return end
+        local fnLow = tostring(State.currentRpcFnLower or "")
+        -- Vanilla SC2 enemy grab cutscenes legitimately lock player input briefly via Host RPC
+        if fnLow == "sc2_shadowgrabapproved" or fnLow == "sc2_enemygrab" then return end
         NeutralizeObjParam(PlayerControllerP)
         State.blockedCount = State.blockedCount + 1
-        LogSec("HARD-BLOCKED Actor:DisableInput inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
-        AppendBlockRecord("Sink", "DisableInput", "Remote", tostring(State.currentRpcFnLower), SafeGetFullName(SafeGetObj(selfP)), "", "remote_input_lock")
+        LogSec("HARD-BLOCKED Actor:DisableInput inside remote RPC (fn='%s')", fnLow)
+        AppendBlockRecord("Sink", "DisableInput", "Remote", fnLow, SafeGetFullName(SafeGetObj(selfP)), "", "remote_input_lock")
         AlertUser("sink_disableinput", T("[보안 방어] 원격 입력 차단(DisableInput) 시도를 차단했습니다!"))
     end)
 
@@ -2068,28 +2029,6 @@ function M.RegisterHooks()
         LogSec("HARD-BLOCKED SetGamePaused(true) inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
         AppendBlockRecord("Sink", "SetGamePaused", "Remote", tostring(State.currentRpcFnLower), "", "true", "remote_pause")
         AlertUser("sink_pause", T("[보안 방어] 원격 강제 일시정지 시도를 차단했습니다!"))
-    end)
-
-    R("/Script/Engine.GameplayStatics:SpawnSound2D", function(selfP, WorldContextObjectP, SoundP)
-        if not IsInsideRemoteRpc() then return end
-        NeutralizeObjParam(SoundP)
-        State.blockedCount = State.blockedCount + 1
-        LogSec("HARD-BLOCKED SpawnSound2D inside remote RPC (fn='%s')", tostring(State.currentRpcFnLower))
-        AppendBlockRecord("Sink", "SpawnSound2D", "Remote", tostring(State.currentRpcFnLower), "", "", "remote_audio_spawn")
-        AlertUser("sink_spawnsnd", T("[보안 방어] 원격 2D 사운드 도배 시도를 차단했습니다!"))
-    end)
-
-    R("/Script/Engine.GameplayStatics:PlaySound2D", function(selfP, WorldContextObjectP, SoundP, VolumeMultiplierP)
-        if not IsInsideRemoteRpc() then return end
-        local vol = 1.0
-        pcall(function() vol = tonumber(VolumeMultiplierP and VolumeMultiplierP:get()) or 1.0 end)
-        if vol ~= vol or vol < 0.0 or vol > 2.0 then
-            NeutralizeFloatParam(VolumeMultiplierP, 1.0)
-            State.blockedCount = State.blockedCount + 1
-            LogSec("CLAMPED PlaySound2D(vol=%s -> 1.0) inside remote RPC (fn='%s')", tostring(vol), tostring(State.currentRpcFnLower))
-            AppendBlockRecord("Sink", "PlaySound2D", "Remote", tostring(State.currentRpcFnLower), "", "vol=" .. tostring(vol), "remote_audio_vol")
-            AlertUser("sink_sndvol", T("[보안 방어] 비정상 원격 사운드 볼륨(%s)을 차단했습니다!", tostring(vol)))
-        end
     end)
 
     R("/Script/UMG.WidgetLayoutLibrary:RemoveAllWidgets", function(selfP, WorldContextObjectP)

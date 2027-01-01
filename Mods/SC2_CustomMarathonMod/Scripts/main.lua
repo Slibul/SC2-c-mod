@@ -14,7 +14,7 @@ local SecurityShield = require("security_shield")
 local KaguraChaos = require("kagura_chaos")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.3.2"
+local MOD_VERSION = "2.3.3"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -3804,7 +3804,9 @@ local function RegisterHookOnce(funcPath, cbOrPre, optNativePost)
     end
 
     local isNative = funcPath:sub(1, 8) == "/Script/"
-    local hasPost = isNative and (type(optNativePost) == "function")
+    -- Always attach both pre+post dispatchers on /Script/ native hooks so later modules (e.g. SecurityShield)
+    -- can safely register a post callback even if another module attached a pre-only callback first!
+    local hasPost = isNative
     local entry = {
         isNative = isNative,
         hasPost = hasPost,
@@ -3815,7 +3817,7 @@ local function RegisterHookOnce(funcPath, cbOrPre, optNativePost)
     if type(cbOrPre) == "function" then
         entry.pre[1] = WrapHookCallback(funcPath, cbOrPre)
     end
-    if hasPost then
+    if isNative and type(optNativePost) == "function" then
         entry.post[1] = WrapHookCallback(funcPath .. ":post", optNativePost)
     end
 

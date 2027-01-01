@@ -4,7 +4,7 @@
 --   - Default: OFF (toggle via Admin Mode F1, or Settings -> Gameplay if Moustache Dandy unlocked)
 --   - When ON: removes local Lighter; Right-Click / Mouse 4 / Mouse 5 / Numpad 0 shakes bell
 --   - When OFF: restores local Lighter
---   - Cooldown: 2.5s default / 0s when wearing Hibana's Mask (Men_Zouonna)
+--   - Cooldown: 2.0s default / 0s when wearing Hibana's Mask (Men_Zouonna)
 --   - Trigger chance: 5% (1/20) per shake
 --   - 12-slot non-repeating MultiGate per stage (exact SC1 pool)
 --   - Hard-blocked on Title Screen, Score Attack, Outdated Mod, menus, and text input
@@ -101,6 +101,8 @@ local State = {
     spawnedProps      = {},
     spawnedEnemies    = {},
     savedLightState   = {}, -- [actorAddr] = { actor, plVis, plInt, subVis, subInt, rectVis, rectInt }
+    guestPrewarmedAt  = {}, -- [pcAddr] = os.clock()
+    cachedLocalPC     = nil,
 }
 
 -- Verified Struct_Item_Inventry field name & Struct_AllCaltas Hige Dandy field name
@@ -170,7 +172,7 @@ local function HasLighterInInventory(ps)
     return hasLighter, isHoldingLighter
 end
 
-local function IsAnyUiBlockingInput(pc, gs)
+local function IsAnyUiBlockingInput(pc, gs, curLvl)
     if Ctx and Ctx.IsAdminPanelOpen and Ctx.IsAdminPanelOpen() then return true end
     local cursorShown = false
     if Ctx.SafeIsValid(pc) then
@@ -187,17 +189,30 @@ local function IsAnyUiBlockingInput(pc, gs)
     if paused then return true end
     local menuOpen = false
     pcall(function()
-        for _, clsName in ipairs({
-            "Widget_OptionMenu_C",
-            "Widget_LevelSelect_C",
-            "Widget_CustomGame_C",
-            "Widget_CaltaSetting_C",
-            "Widget_CaltaSetting_Optional_C",
-            "Widget_GoalResult_C",
-            "Widget_Marason_Result_C",
-            "Widget_Marason_Result_Dead_C",
-            "SC2LobbyWidget",
-        }) do
+        local lvl = tonumber(curLvl) or 0
+        local list
+        if lvl >= 4 then
+            local isGoal = false
+            if Ctx.SafeIsValid(gs) then
+                pcall(function() isGoal = (gs.IsGoal == true) end)
+            end
+            list = isGoal
+                and { "Widget_OptionMenu_C", "Widget_CaltaSetting_Optional_C", "Widget_GoalResult_C", "Widget_Marason_Result_C", "Widget_Marason_Result_Dead_C" }
+                or  { "Widget_OptionMenu_C", "Widget_CaltaSetting_Optional_C" }
+        else
+            list = {
+                "Widget_OptionMenu_C",
+                "Widget_LevelSelect_C",
+                "Widget_CustomGame_C",
+                "Widget_CaltaSetting_C",
+                "Widget_CaltaSetting_Optional_C",
+                "Widget_GoalResult_C",
+                "Widget_Marason_Result_C",
+                "Widget_Marason_Result_Dead_C",
+                "SC2LobbyWidget",
+            }
+        end
+        for _, clsName in ipairs(list) do
             local w = FindFirstOf(clsName)
             if Ctx.SafeIsValid(w) then
                 local inVp = false
@@ -266,18 +281,25 @@ end
 
 local function GetLocalPCAndPawn(gi)
     local pc, pawn, ps = nil, nil, nil
-    pcall(function()
-        local pcs = FindAllOf("SC2PlayerController")
-        if type(pcs) == "table" then
-            for _, c in ipairs(pcs) do
-                if Ctx.SafeIsValid(c) then
-                    local isLoc = false
-                    pcall(function() isLoc = c:IsLocalController() == true end)
-                    if isLoc then pc = c; break end
+    if Ctx.SafeIsValid(State.cachedLocalPC) then
+        local isLoc = false
+        pcall(function() isLoc = State.cachedLocalPC:IsLocalController() == true end)
+        if isLoc then pc = State.cachedLocalPC end
+    end
+    if not Ctx.SafeIsValid(pc) then
+        pcall(function()
+            local pcs = FindAllOf("SC2PlayerController")
+            if type(pcs) == "table" then
+                for _, c in ipairs(pcs) do
+                    if Ctx.SafeIsValid(c) then
+                        local isLoc = false
+                        pcall(function() isLoc = c:IsLocalController() == true end)
+                        if isLoc then pc = c; State.cachedLocalPC = c; break end
+                    end
                 end
             end
-        end
-    end)
+        end)
+    end
     if Ctx.SafeIsValid(pc) then
         pcall(function() pawn = pc:K2_GetPawn() end)
         if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
@@ -360,33 +382,144 @@ end
 -- =============================================================================
 -- Visual & Audio Effects (Bell Sound, Temporary Bell Glow, SC1 Glitch Pulse)
 -- =============================================================================
+local function PrewarmGuestKaguraAssets(optPC)
+    local gi = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+    if not (Ctx and Ctx.SafeIsValid(gi) and Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost()) then return false end
+    local objs = {}
+    local seen = {}
+    local function push(path)
+        local o = LoadObjectSafe(path)
+        if Ctx.SafeIsValid(o) then
+            local a = 0
+            pcall(function() a = tonumber(o:GetAddress()) or 0 end)
+            if a ~= 0 and not seen[a] then
+                seen[a] = true
+                objs[#objs + 1] = o
+            end
+        end
+    end
+    push(ASSETS.SFX_BELL)
+    push(ASSETS.SFX_BELL_PROC)
+    push(ASSETS.SM_RAKUGAKI)
+    push(ASSETS.MAT_RAKUGAKI)
+    for _, mp in ipairs(ASSETS.MASKS) do push(mp) end
+    if #objs == 0 then return false end
+
+    local now = os.clock()
+    local function warmOne(pc)
+        if not IsActorAlive(pc) then return end
+        local addr = 0
+        pcall(function() addr = tonumber(pc:GetAddress()) or 0 end)
+        for i = 1, #objs, 4 do
+            local chunk = {}
+            for j = i, math.min(#objs, i + 3) do chunk[#chunk + 1] = objs[j] end
+            pcall(function()
+                -- Target==nil SC2_SetBoolVar is a verified no-op that loads UObjects into UE5 FNetGUIDCache on Vanilla & Modded guests!
+                pc:ClientSC2Call(nil, FName("SC2_SetBoolVar"), chunk, {})
+            end)
+        end
+        if addr ~= 0 then State.guestPrewarmedAt[addr] = now end
+    end
+
+    if Ctx.SafeIsValid(optPC) then
+        warmOne(optPC)
+    else
+        ForEachRemoteGuestPC(warmOne)
+    end
+    return true
+end
+
+local function SendBell2DSoundToGuestPC(pc, sfx, fallbackLoc)
+    if (not IsActorAlive(pc)) or (not Ctx.SafeIsValid(sfx)) then return end
+    local pawn = nil
+    pcall(function() pawn = pc:K2_GetPawn() end)
+    if not Ctx.SafeIsValid(pawn) then pcall(function() pawn = pc.Pawn end) end
+    local isSC2Char = false
+    if Ctx.SafeIsValid(pawn) then
+        local pfn = ""
+        pcall(function() pfn = pawn:GetFullName() end)
+        if type(pfn) == "string" and pfn:find("BP_Player", 1, true) and (not pfn:find("Snail", 1, true)) then
+            isSC2Char = true
+        end
+    end
+    if isSC2Char and IsActorAlive(pawn) then
+        -- Official SC2 native 2D local sound RPC (heard clearly across the entire map on Vanilla & Modded guests!)
+        local ok = pcall(function()
+            pc:ClientSC2Call(pawn, FName("SC2_PlaySound2DLocal"), { sfx }, { "1.0" })
+        end)
+        if ok then return end
+    end
+    -- Fallback (e.g. Snail / spectator): play at that guest's own pawn/camera location so they hear it clearly too
+    local gLoc = nil
+    if Ctx.SafeIsValid(pawn) then
+        pcall(function()
+            local al = pawn:K2_GetActorLocation()
+            if al then gLoc = { X = tonumber(al.X) or 0, Y = tonumber(al.Y) or 0, Z = tonumber(al.Z) or 0 } end
+        end)
+    end
+    if not gLoc then
+        pcall(function()
+            local cm = pc.PlayerCameraManager
+            if Ctx.SafeIsValid(cm) and cm.GetCameraLocation then
+                local cl = cm:GetCameraLocation()
+                if cl then gLoc = { X = tonumber(cl.X) or 0, Y = tonumber(cl.Y) or 0, Z = tonumber(cl.Z) or 0 } end
+            end
+        end)
+    end
+    local loc = gLoc or fallbackLoc or { X = 0.0, Y = 0.0, Z = 0.0 }
+    local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0, loc.Y or 0, loc.Z or 0)
+    pcall(function()
+        pc:ClientSC2Call(nil, FName("SC2_PlaySoundAtLocation"), { sfx }, { locStr })
+    end)
+end
+
 local function PlayBellSound(gs, assetPath, loc, isProc)
-    if not Ctx.SafeIsValid(gs) then return end
+    if not Ctx.SafeIsValid(gs) then return false end
     local gsStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local sfx = LoadObjectSafe(assetPath)
-    if not (Ctx.SafeIsValid(gsStatics) and Ctx.SafeIsValid(sfx)) then return end
+    if not (Ctx.SafeIsValid(gsStatics) and Ctx.SafeIsValid(sfx)) then return false end
     local fn = ""
     pcall(function() fn = sfx:GetFullName() end)
     if type(fn) ~= "string" or (not (fn:sub(1, 5) == "Sound" or fn:sub(1, 9) == "MetaSound")) then
-        return
+        return false
     end
     pcall(function()
         gsStatics:PlaySound2D(gs, sfx, isProc and 1.0 or 0.9, isProc and 1.05 or 1.0, 0.0, nil, nil, true)
     end)
-    -- Replicate sound to guests at Host position (throttled >= 0.45s so zero-CD mask spam never hits audio rate limits)
+    -- Replicate 2D sound to ALL guests (with FNetGUIDCache prewarm so every stage & hub works even for Vanilla Guests!)
     local gi = Ctx.GetGameInstance()
     if Ctx.SafeIsValid(gi) and Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
         local now = os.clock()
         if isProc or (now - State.lastRemoteSfxAt >= 0.45) then
             State.lastRemoteSfxAt = now
-            local locStr = string.format("(X=%.1f,Y=%.1f,Z=%.1f)", loc.X or 0, loc.Y or 0, loc.Z or 0)
+            local myEpoch = State.levelEpoch
+            local coldPCs = {}
             ForEachRemoteGuestPC(function(pc)
-                pcall(function()
-                    pc:ClientSC2Call(nil, FName("SC2_PlaySoundAtLocation"), { sfx }, { locStr })
-                end)
+                local addr = 0
+                pcall(function() addr = tonumber(pc:GetAddress()) or 0 end)
+                local warmAge = now - (tonumber(State.guestPrewarmedAt[addr]) or -999.0)
+                if warmAge <= 42.0 then
+                    SendBell2DSoundToGuestPC(pc, sfx, loc)
+                else
+                    PrewarmGuestKaguraAssets(pc)
+                    coldPCs[#coldPCs + 1] = pc
+                end
             end)
+            if #coldPCs > 0 then
+                local sfxPath = assetPath
+                local fbLoc = loc
+                DelayOnGameThread(260, function()
+                    if State.levelEpoch ~= myEpoch then return end
+                    local sfxNow = LoadObjectSafe(sfxPath)
+                    if not Ctx.SafeIsValid(sfxNow) then return end
+                    for _, cpc in ipairs(coldPCs) do
+                        SendBell2DSoundToGuestPC(cpc, sfxNow, fbLoc)
+                    end
+                end)
+            end
         end
     end
+    return true
 end
 
 local function SpawnBellGlowLight(gs, pawn)
@@ -1098,6 +1231,8 @@ end
 
 local function RemoveLocalLighter(gi)
     if not Ctx.SafeIsValid(gi) then return false end
+    -- NEVER remove Lighter on a Multiplayer Guest!
+    if Ctx.IsMultiplayer(gi) and (not Ctx.IsRoomHost()) then return false end
     local curLvl = tonumber(gi.CurrentLevel) or 0
     if curLvl == (Ctx.LEVEL_TITLE or 0) then return false end
     local _, _, ps = GetLocalPCAndPawn(gi)
@@ -1166,6 +1301,7 @@ function M.SetEnabled(wantOn, silent)
         if not State.poolInitialized then ResetStagePool() end
         if Ctx.SafeIsValid(gi) then
             RemoveLocalLighter(gi)
+            PrewarmGuestKaguraAssets(nil)
         end
         if not silent then
             Ctx.Notify(T("[혼돈의 카구라 방울 모드] ON (라이터 제거 · 우클릭/마우스4·5/Num0으로 흔들기)"), 0)
@@ -1199,12 +1335,40 @@ function M.ForceDisable()
     end
 end
 
+local function HandleGuestAutoDisable(gi)
+    if not (Ctx and Ctx.SafeIsValid(gi)) then return false end
+    if not (Ctx.IsMultiplayer(gi) and (not Ctx.IsRoomHost())) then return false end
+    if not State.enabled then return false end
+    State.enabled = false
+    DestroyActorSafe(State.bellLightActor)
+    State.bellLightActor = nil
+    RestoreLocalLighter(gi)
+    local myEpoch = State.levelEpoch
+    for _, delayMs in ipairs({ 700, 1800 }) do
+        DelayOnGameThread(delayMs, function()
+            if State.levelEpoch ~= myEpoch then return end
+            local giNow = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+            if Ctx and Ctx.SafeIsValid(giNow) and Ctx.IsMultiplayer(giNow) and (not Ctx.IsRoomHost()) then
+                RestoreLocalLighter(giNow)
+            end
+        end)
+    end
+    Ctx.Notify(T("[혼돈의 카구라 방울 모드] 게스트 입장 감지: 자동 OFF (라이터 복구)"), 0)
+    Ctx.Log("KaguraChaos: Auto-disabled on Guest join and restored Lighter")
+    if Ctx.OnKaguraModeChanged then
+        pcall(Ctx.OnKaguraModeChanged, false)
+    end
+    return true
+end
+
 function M.OnLevelChange(gi, lvl, gm)
     State.levelEpoch = State.levelEpoch + 1
     local lvlNum = tonumber(lvl) or -1
     local gmNum = tonumber(gm) or -1
     State.lastLevel = lvlNum
     State.lastShakeAt = 0.0
+    State.guestPrewarmedAt = {}
+    State.cachedLocalPC = nil
     CleanupAllSpawned()
     ResetStagePool()
     if lvlNum == (Ctx and Ctx.LEVEL_TITLE or 0) or gmNum == (Ctx and Ctx.GAMEMODE_CHARANGE or 4) then
@@ -1216,15 +1380,20 @@ function M.OnLevelChange(gi, lvl, gm)
         end
         return
     end
+    if HandleGuestAutoDisable(gi) then return end
     if State.enabled and lvlNum >= 2 then
-        -- Strip default starting Lighter granted by StartupGamePlay on stage entry
+        -- Strip default starting Lighter granted by StartupGamePlay & prewarm guest audio/mesh NetGUIDs on stage entry
         local myEpoch = State.levelEpoch
         for _, delayMs in ipairs({ 600, 1800 }) do
             DelayOnGameThread(delayMs, function()
                 if State.levelEpoch ~= myEpoch or (not State.enabled) then return end
                 local giNow = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
                 if Ctx and Ctx.SafeIsValid(giNow) then
+                    if HandleGuestAutoDisable(giNow) then return end
                     RemoveLocalLighter(giNow)
+                    if delayMs == 1800 then
+                        PrewarmGuestKaguraAssets(nil)
+                    end
                 end
             end)
         end
@@ -1240,24 +1409,22 @@ function M.ShakeBell(fromMouse)
     end
     local gi = Ctx.GetGameInstance()
     if not Ctx.SafeIsValid(gi) then return end
+    if HandleGuestAutoDisable(gi) then return end
     local curLvl = tonumber(gi.CurrentLevel) or 0
     if curLvl == (Ctx.LEVEL_TITLE or 0) then return end
     if IsScoreAttackActive(gi) then
         M.ForceDisable()
         return
     end
-    if IsTextInputFocused() then return end
+    if (not fromMouse) and IsTextInputFocused() then return end
 
     local gs = Ctx.GetGameState()
     local pc, pawn, ps = GetLocalPCAndPawn(gi)
-    if IsAnyUiBlockingInput(pc, gs) then return end
+    if IsAnyUiBlockingInput(pc, gs, curLvl) then return end
 
     local now = os.clock()
     if Ctx.IsMultiplayer(gi) and (not Ctx.IsRoomHost()) then
-        if (not fromMouse) and (now - State.lastGuestNoticeAt >= 1.5) then
-            State.lastGuestNoticeAt = now
-            Ctx.Notify(T("[혼돈의 카구라 방울 모드] 멀티플레이에서는 호스트만 흔들 수 있습니다."), 0)
-        end
+        HandleGuestAutoDisable(gi)
         return
     end
 
@@ -1266,13 +1433,13 @@ function M.ShakeBell(fromMouse)
         ResetStagePool()
     end
 
-    -- SC1 Cooldown: 2.5s default, 0s when wearing Hibana's Mask (Men_Zouonna)
+    if not (Ctx.SafeIsValid(gs) and Ctx.SafeIsValid(pawn)) then return end
+
+    -- Cooldown: 2.0s default, 0s when wearing Hibana's Mask (Men_Zouonna)
     local hasMask = IsLocalWearingHibanaMask(gi)
-    local cdSec = hasMask and 0.10 or 2.5
+    local cdSec = hasMask and 0.10 or 2.0
     if (now - State.lastShakeAt) < cdSec then return end
     State.lastShakeAt = now
-
-    if not (Ctx.SafeIsValid(gs) and Ctx.SafeIsValid(pawn)) then return end
 
     local camLoc = GetCameraPosAndForward(pawn)
     -- Every shake rings the bell + emits the golden Kagura light (SC1 exact feel!)
@@ -1354,6 +1521,21 @@ function M.Init(ctx)
     ResetStagePool()
 
     if Ctx.RegisterHookOnce then
+        -- Detect Guest room join immediately + after NetMode/Pawn settle (ClientRestart fires on remote travel)
+        Ctx.RegisterHookOnce("/Script/Engine.PlayerController:ClientRestart", function()
+            if not State.enabled then return end
+            local checkGuest = function()
+                if not State.enabled then return end
+                local gi = Ctx.GetGameInstance()
+                if Ctx.SafeIsValid(gi) then
+                    HandleGuestAutoDisable(gi)
+                end
+            end
+            ExecuteInGameThread(checkGuest)
+            DelayOnGameThread(800, checkGuest)
+            DelayOnGameThread(2000, checkGuest)
+        end)
+
         Ctx.RegisterHookOnce("/Script/ShadowCorridor2.SC2PlayerController:ClientSC2Call",
             function(self, TargetP, FunctionNameP, ObjectArgsP, TextArgsP)
                 if Ctx.IsModOutdated and Ctx.IsModOutdated() then return end
@@ -1407,6 +1589,21 @@ function M.Init(ctx)
         )
     end
 
+    -- Register all 8 Shift/Ctrl/Alt modifier combinations so bell works while sprinting (Shift) or crouching (Ctrl)!
+    -- NOTE: Must use `false` (NOT `nil`) at index 1 because Lua `ipairs` stops at the first `nil`!
+    local modCombos = { false }
+    if ModifierKey then
+        modCombos = {
+            false,
+            { ModifierKey.SHIFT },
+            { ModifierKey.CONTROL },
+            { ModifierKey.ALT },
+            { ModifierKey.SHIFT, ModifierKey.CONTROL },
+            { ModifierKey.SHIFT, ModifierKey.ALT },
+            { ModifierKey.CONTROL, ModifierKey.ALT },
+            { ModifierKey.SHIFT, ModifierKey.CONTROL, ModifierKey.ALT },
+        }
+    end
     for _, bind in ipairs({
         { key = Key.RIGHT_MOUSE_BUTTON, fromMouse = true },
         { key = Key.XBUTTON_ONE,        fromMouse = true },
@@ -1415,18 +1612,25 @@ function M.Init(ctx)
     }) do
         if bind.key then
             local fm = bind.fromMouse
-            pcall(function()
-                RegisterKeyBind(bind.key, function()
-                    if not State.enabled then return end
-                    ExecuteInGameThread(function()
-                        M.ShakeBell(fm)
-                    end)
+            local cb = function()
+                if not State.enabled then return end
+                ExecuteInGameThread(function()
+                    M.ShakeBell(fm)
                 end)
-            end)
+            end
+            for _, mods in ipairs(modCombos) do
+                pcall(function()
+                    if type(mods) == "table" then
+                        RegisterKeyBind(bind.key, mods, cb)
+                    else
+                        RegisterKeyBind(bind.key, cb)
+                    end
+                end)
+            end
         end
     end
 
-    Ctx.Log("KaguraChaos: Initialized (Default=OFF, Inputs=RMB/Mouse4/Mouse5/Num0, CD=2.5s / Hibana Mask=0s, Prob=5%%, 12-slot SC1 pool)")
+    Ctx.Log("KaguraChaos: Initialized (Default=OFF, Inputs=RMB/Mouse4/Mouse5/Num0 [all modifiers], CD=2.0s / Hibana Mask=0s, Prob=5%%, 12-slot SC1 pool)")
 end
 
 return M
