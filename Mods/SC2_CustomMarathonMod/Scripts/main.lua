@@ -13,7 +13,7 @@ local StageGimmickMod = require("stage_gimmick")
 local SecurityShield = require("security_shield")
 
 local MOD_NAME = "SC2_CustomMarathonMod"
-local MOD_VERSION = "2.2.6"
+local MOD_VERSION = "2.3.0"
 local ENABLE_STAGE_TABLE_OVERRIDES = false -- Disabled: never modify DataTable_MapGenerate / DataTable_MapGenerate_Multi
 
 local function T(key, ...)
@@ -258,6 +258,11 @@ C.VOICE_NOISE_GATE_LABELS = {
     [3] = "강 (주변 말소리 강력 차단)",
 }
 
+C.BLOCK_INSTAGE_JOIN_LABELS = {
+    [0] = "OFF (게임 중 난입 허용)",
+    [1] = "ON (거점에서만 난입 허용)",
+}
+
 C.VOICE_PTT_LABELS = {
     [0] = "OFF (상시 마이크)",
     [1] = "ON (V키 누르고 말하기)",
@@ -388,6 +393,7 @@ local function DefaultConfig()
         lateJoinWarpMode = 1,  -- 0=Start Room, 1=Warp to Host after map loads
         lateJoinSpawnMode = 0, -- 0=Alive Spawn (default), 1=Snail/Spectator (Boss=Spectator), 2=Snail Only (Boss=Alive)
         lateJoinLobbyMode = 1, -- 0=Manual F3 reopen, 1=Auto reopen EOS lobby in-game for continuous late-join!
+        blockInStageJoin = 1,  -- 1=ON (default: block late-join during active stages, reopen in Base), 0=OFF (allow mid-stage join)
         allowVersionMismatch = 0, -- 0=OFF (safe vanilla version check), 1=ON (allow different-version Guests with warning!)
         maxLobbyPlayers = 4,   -- Exact max player limit (2..64; default 4 vanilla, editable in config.json, Custom Tab 7, and F1 panel!)
         maxLobbyPlayersIdx = 0,-- Legacy fallback (0=4, 1=8, 2=12, 3=16)
@@ -541,6 +547,9 @@ I18n.Init(Config)
         end
         if cfg.lateJoinLobbyMode ~= nil then
             Config.lateJoinLobbyMode = tonumber(cfg.lateJoinLobbyMode) or 0
+        end
+        if cfg.blockInStageJoin ~= nil then
+            Config.blockInStageJoin = (tonumber(cfg.blockInStageJoin) == 0) and 0 or 1
         end
         if cfg.allowVersionMismatch ~= nil then
             Config.allowVersionMismatch = (tonumber(cfg.allowVersionMismatch) == 1) and 1 or 0
@@ -2111,6 +2120,7 @@ local function BuildOrResolveMarathonWidgets(wcg)
         refs.dialMultiCarry    = addDialTo(vb, refs.controls, "multiCarry",    T("멀티 마라톤 인계"), 0, 0, 1, 4.0)
         refs.dialMultiExpand   = addDialTo(vb, refs.controls, "multiExpand",   T("5인+ / 난입 지원"), 0, 0, 1, 4.0)
         refs.dialLateJoinLobby = addDialTo(vb, refs.controls, "lateJoinLobby", T("난입 로비 재개방"), 0, 0, 1, 4.0)
+        refs.dialBlockInStage  = addDialTo(vb, refs.controls, "blockInStageJoin", T("게임 중 난입 불가"), 0, 0, 1, 4.0)
         refs.dialMaxLobby      = addDialTo(vb, refs.controls, "maxLobby",      T("방 최대 인원"),     0, 2, 64, 4.0)
         refs.dialRoomTitleCnt  = addDialTo(vb, refs.controls, "roomTitleCnt",  T("방제 인원수 표시"), 0, 0, 1, 4.0)
         refs.dialRoomTitleTr   = addDialTo(vb, refs.controls, "roomTitleTr",   T("방제 자동번역"),   0, 0, 1, 4.0)
@@ -2206,6 +2216,8 @@ local function FormatCustomDialLabel(dialObj)
         label = C.MULTI_EXPAND_LABELS[val] and T(C.MULTI_EXPAND_LABELS[val]) or tostring(val)
     elseif key == "lateJoinLobby" then
         label = C.LATE_JOIN_LOBBY_LABELS[val] and T(C.LATE_JOIN_LOBBY_LABELS[val]) or tostring(val)
+    elseif key == "blockInStageJoin" then
+        label = C.BLOCK_INSTAGE_JOIN_LABELS[val] and T(C.BLOCK_INSTAGE_JOIN_LABELS[val]) or tostring(val)
     elseif key == "maxLobby" then
         label = FormatMaxLobbyLabel(val)
     elseif key == "roomTitleCnt" then
@@ -2272,6 +2284,7 @@ local function RefreshMarathonPanelUI(refs)
     syncDialTitle(refs.dialMultiCarry,    "멀티 마라톤 인계")
     syncDialTitle(refs.dialMultiExpand,   "5인+ / 난입 지원")
     syncDialTitle(refs.dialLateJoinLobby, "난입 로비 재개방")
+    syncDialTitle(refs.dialBlockInStage,  "게임 중 난입 불가")
     syncDialTitle(refs.dialMaxLobby,      "방 최대 인원")
     syncDialTitle(refs.dialRoomTitleCnt,  "방제 인원수 표시")
     syncDialTitle(refs.dialRoomTitleTr,   "방제 자동번역")
@@ -2304,6 +2317,10 @@ local function RefreshMarathonPanelUI(refs)
     FormatCustomDialLabel(refs.dialMultiCarry)
     FormatCustomDialLabel(refs.dialMultiExpand)
     FormatCustomDialLabel(refs.dialLateJoinLobby)
+    pcall(function()
+        if SafeIsValid(refs.dialBlockInStage) then refs.dialBlockInStage.IntVal = Config.blockInStageJoin end
+    end)
+    FormatCustomDialLabel(refs.dialBlockInStage)
     FormatCustomDialLabel(refs.dialMaxLobby)
     FormatCustomDialLabel(refs.dialRoomTitleCnt)
     FormatCustomDialLabel(refs.dialRoomTitleTr)
@@ -2659,6 +2676,7 @@ local function SetupMarathonTabWidgets(wcg)
         setupDial(refs.dialMultiCarry, Config.multiCarryover, 4, T("멀티 마라톤 인계"))
         setupDial(refs.dialMultiExpand, Config.multiExpandMode, 4, T("5인+ / 난입 지원"))
         setupDial(refs.dialLateJoinLobby, Config.lateJoinLobbyMode, 4, T("난입 로비 재개방"))
+        setupDial(refs.dialBlockInStage, Config.blockInStageJoin, 4, T("게임 중 난입 불가"))
         setupDial(refs.dialMaxLobby, ClampMaxLobbyPlayers(Config.maxLobbyPlayers), 4, T("방 최대 인원"))
         setupDial(refs.dialRoomTitleCnt, Config.dynamicRoomTitleMode, 4, T("방제 인원수 표시"))
         setupDial(refs.dialRoomTitleTr, Config.autoTranslateRoomTitle, 4, T("방제 자동번역"))
@@ -3215,6 +3233,11 @@ local function SyncDialToConfig(dialObj)
         Config.multiExpandMode = val; changed = true
     elseif key == "lateJoinLobby" then
         Config.lateJoinLobbyMode = val; changed = true
+    elseif key == "blockInStageJoin" then
+        Config.blockInStageJoin = (val == 0) and 0 or 1; changed = true
+        if MultiExpand and MultiExpand.ApplyBlockInStageJoin then
+            MultiExpand.ApplyBlockInStageJoin(true)
+        end
     elseif key == "maxLobby" then
         local maxP = ClampMaxLobbyPlayers(val)
         Config.maxLobbyPlayers = maxP

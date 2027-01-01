@@ -3055,7 +3055,7 @@ static int PerformLatestVersionCheck(char* outTag, size_t tagCap) {
     outTag[0] = '\0';
     if (!EnsureWinHttpLoaded()) return 0;
 
-    static const uint16_t kUA[]       = { 'S','C','2','C','u','s','t','o','m','M','a','r','a','t','h','o','n','M','o','d','/','2','.','2','.','6',0 };
+    static const uint16_t kUA[]       = { 'S','C','2','C','u','s','t','o','m','M','a','r','a','t','h','o','n','M','o','d','/','2','.','3','.','0',0 };
     static const uint16_t kVerb[]     = { 'G','E','T',0 };
     static const uint16_t kApiHost[]  = { 'a','p','i','.','g','i','t','h','u','b','.','c','o','m',0 };
     static const uint16_t kApiPath[]  = { '/','r','e','p','o','s','/','S','l','i','b','u','l','/','S','C','2','-','c','-','m','o','d','/','r','e','l','e','a','s','e','s','/','l','a','t','e','s','t',0 };

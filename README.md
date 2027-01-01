@@ -1,4 +1,4 @@
-# SC2 Custom Marathon & Multiplayer Expansion Mod v2.2.6
+# SC2 Custom Marathon & Multiplayer Expansion Mod v2.3.0
 
 그림자 복도 2 (**Shadow Corridor 2**, UE 5.8.3)용 UE4SS v4.0.0 기반 **커스텀 마라톤 · 스테이지 기믹 에디터 · 멀티플레이 확장 모드**입니다.
 
@@ -10,7 +10,7 @@
 
 ## 빠른 설치 (EXE 설치 프로그램 — 추천)
 
-1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.2.6_Setup.exe`** 를 다운로드합니다.
+1. **[Releases](https://github.com/Slibul/SC2-c-mod/releases)** 페이지에서 **`SC2_CustomMarathonMod_v2.3.0_Setup.exe`** 를 다운로드합니다.
 2. EXE를 실행합니다.
    - Steam `ShadowCorridor2` 설치 경로를 자동으로 찾습니다(직접 찾아보기 가능).
    - **UE4SS v4.0.0**이 미설치된 경우 공식 `RE-UE4SS v4.0.0`을 자동 다운로드 및 설치합니다.
@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 ---
 
-## 주요 기능 (v2.2.6)
+## 주요 기능 (v2.3.0)
 
 ### 0. 호스트·게스트 익스플로잇 방어 실드 (`security_shield.lua`) · 최신 버전 필수 체크 · V키 PTT 소리 표시 (`SC2_LobbyNative v121`)
 - **최신 버전 필수 확인 (구버전 자동 비활성화)**:
@@ -78,7 +78,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 - **전체 멀티 방·동시접속 인원 실시간 집계** (공개 대기·플레이중·비공개 방 통합 카운트, 공개 방 리스트 유출 방지 가드 포함)
 - 실시간 방제 인원수 표시 및 방제 자동 번역(내 방 영어·일본어 병기 + 방 목록 번역), 외국어 채팅 자동 번역
 - **호스트·게스트 버전 불일치 입장 허용 토글 + 경고** (`FNetworkVersion` 네이티브 훅)
-- 게임 중 중도 난입 지원 (로비 자동 재개방, 맵/시드/문/곡옥/활성 기믹 분산 동기화, **게스트 개별 맵 리프레시 대상 선택**)
+- 게임 중 중도 난입 제어 (**게임 중 난입 불가 기본 ON — 스테이지 진행 중 자동 차단 · 거점 복귀 시 자동 재개방**, `F1`/커스텀 탭에서 ON/OFF 전환 가능; 난입 허용 시 맵/시드/문/곡옥/활성 기믹 분산 동기화 및 **게스트 개별 맵 리프레시 대상 선택**)
 - 실시간 현황 HUD(`F2`): 플레이어별 생존 상태·거리·장착 카루타(누락 보정)·**인벤토리 표시** (바닐라 게스트 패시브·나침반·광원 확정 표시 + 획득 간접 추적, 모드 설치 게스트 3종 실시간 동기화)
 - 물뱀(`BP_Enemy_Mizuchi`) 심박수·포스트프로세스·멀티 동기화 수정, 호스트 심음 무한 콜백·다회차 멀티 크래시(`HidePointCache`) 수정, 게스트 렉/통신 최적화, 결과창 잠수 자동 스킵(`F6`)
 

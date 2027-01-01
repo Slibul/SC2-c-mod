@@ -600,6 +600,9 @@ local function GetButtonLabel(key)
         local m = (Ctx.MultiExpand and Ctx.MultiExpand.GetLowSpecPerfMode and Ctx.MultiExpand.GetLowSpecPerfMode()) or 0
         local lbl = (m == 0 and T("OFF (원본)")) or (m == 1 and T("중간 (광원그림자/GI 끔)")) or T("최대 (초저사양·75%)")
         return T("[최적화] 로컬 저사양 경량 모드: ") .. lbl
+    elseif key == "mBlockInStageJoin" then
+        local on = (Ctx.MultiExpand and Ctx.MultiExpand.IsBlockInStageJoinEnabled and Ctx.MultiExpand.IsBlockInStageJoinEnabled()) == true
+        return T("[방관리] 게임 중 난입 불가: ") .. (on and T("ON (거점만 허용)") or T("OFF (게임중 허용)"))
     elseif key == "mLockJoin" then
         local locked = Ctx.MultiExpand and Ctx.MultiExpand.IsLateJoinLocked and Ctx.MultiExpand.IsLateJoinLocked() or false
         return T("[방관리] 난입 일시잠금: ") .. (locked and T("ON (잠금됨)") or T("OFF (개방)"))
@@ -703,6 +706,7 @@ local function RefreshPanelUI()
                 or (item.key == "chatAutoTr" and ((Ctx.Config == nil) or (Ctx.Config.autoTranslateChat ~= 0)))
                 or (item.key == "roomTitleTr" and ((Ctx.Config == nil) or (Ctx.Config.autoTranslateRoomTitle ~= 0)))
                 or (item.key == "mLateJoinMode" and Ctx.MultiExpand and Ctx.MultiExpand.GetLateJoinSpawnMode and Ctx.MultiExpand.GetLateJoinSpawnMode() > 0)
+                or (item.key == "mBlockInStageJoin" and Ctx.MultiExpand and Ctx.MultiExpand.IsBlockInStageJoinEnabled and Ctx.MultiExpand.IsBlockInStageJoinEnabled())
                 or (item.key == "mLockJoin" and Ctx.MultiExpand and Ctx.MultiExpand.IsLateJoinLocked and Ctx.MultiExpand.IsLateJoinLocked())
                 or (item.key == "mGuestPerf" and Ctx.MultiExpand and Ctx.MultiExpand.GetGuestPerfMode and Ctx.MultiExpand.GetGuestPerfMode() > 0)
                 or (item.key == "mLowSpec" and Ctx.MultiExpand and Ctx.MultiExpand.GetLowSpecPerfMode and Ctx.MultiExpand.GetLowSpecPerfMode() > 0)
@@ -848,6 +852,10 @@ local function ExecuteAdminAction(key)
             end
             local lbl = (nextM == 0 and T("OFF (원본 화질 복원)")) or (nextM == 1 and T("중간 절약 (타인 광원그림자/GI 끔)")) or T("최대 절약 (초저사양·75% 스케일)")
             Ctx.Notify(T("로컬 저사양 경량 모드: ") .. lbl, 0)
+        end
+    elseif key == "mBlockInStageJoin" then
+        if Ctx.MultiExpand and Ctx.MultiExpand.ToggleBlockInStageJoin then
+            Ctx.MultiExpand.ToggleBlockInStageJoin()
         end
     elseif key == "mLockJoin" then
         if Ctx.MultiExpand and Ctx.MultiExpand.ToggleLateJoinLock then
@@ -1080,7 +1088,7 @@ local function BuildAdminOverlay(pc)
         "mGuestPerf", "mLowSpec",
     }
     if isMulti then
-        local multiKeys = { "mResultAuto", "mLockJoin", "mKickSel", "mKickDo", "mBanDo", "mBanClear", "mReopen", "mResyncSel", "mResync", "mGiveLighter", "mGather", "mTitle", "mUnlock" }
+        local multiKeys = { "mResultAuto", "mBlockInStageJoin", "mLockJoin", "mKickSel", "mKickDo", "mBanDo", "mBanClear", "mReopen", "mResyncSel", "mResync", "mGiveLighter", "mGather", "mTitle", "mUnlock" }
         for _, mk in ipairs(multiKeys) do buttonKeys[#buttonKeys + 1] = mk end
     else
         buttonKeys[#buttonKeys + 1] = "mGiveLighter"

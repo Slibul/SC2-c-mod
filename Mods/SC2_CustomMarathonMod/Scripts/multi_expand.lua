@@ -3370,6 +3370,40 @@ local function TickHostLobbyReopen(gi, now)
 
     if not HostMatchConfirmed then return end
 
+    local inActiveStage = (curLvl ~= Ctx.LEVEL_TITLE) and (curLvl ~= Ctx.LEVEL_BASE1) and (curLvl ~= Ctx.LEVEL_BASE2)
+    local blockInStage = M.IsBlockInStageJoinEnabled()
+    if blockInStage and inActiveStage then
+        local alreadyWaitingStage = subInLobby and subIsHost and st.bWaiting and ((not st.native) or (st.sessionState >= 2 and st.sessionState < 7))
+        if alreadyWaitingStage or LobbyReopenState ~= "idle" then
+            if M.HasNativeHelper() and type(SC2Native_SetLobbyStarted) == "function" then
+                local stTitle = BuildDynamicRoomTitle(sub)
+                pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 1, stTitle)
+                LastPublishedRoomTitle = stTitle
+                LastRoomTitleUpdateTime = now
+            end
+            LobbyReopenState = "idle"
+            MemberDetectedTime = nil
+            ManualReopenRequested = false
+            if not VerCompat.inStageJoinBlocked then
+                VerCompat.inStageJoinBlocked = true
+                if Ctx and Ctx.LogAlways then
+                    Ctx.LogAlways("MultiExpand: In-stage join block ON (lvl=%d) -> hid EOS lobby (SC2_STARTED=1)", curLvl)
+                end
+            end
+        else
+            VerCompat.inStageJoinBlocked = true
+            ManualReopenRequested = false
+        end
+        return
+    elseif VerCompat.inStageJoinBlocked then
+        VerCompat.inStageJoinBlocked = false
+        LastReopenAttemptTime = 0
+        if Ctx and Ctx.LogAlways then
+            Ctx.LogAlways("MultiExpand: In-stage join block released (lvl=%d, cfg=%d) -> Base/allowed lobby reopen ready",
+                curLvl, tonumber(Ctx.Config and Ctx.Config.blockInStageJoin) or 1)
+        end
+    end
+
     if LobbyReopenState == "idle" then
         local maxPIdle = M.GetConfiguredMaxLobbyPlayers()
         local _, liveRemIdle = GetAllControllers(true)
@@ -3828,6 +3862,10 @@ function M.HostManualReopenOrPulseLobby()
         Ctx.Notify(Ctx.T("난입이 일시잠금 상태입니다. F1 관리자 [방관리]에서 잠금을 해제한 뒤 F3을 누르세요."), 0)
         return
     end
+    if M.IsBlockInStageJoinEnabled() and (curLvl ~= Ctx.LEVEL_BASE1) and (curLvl ~= Ctx.LEVEL_BASE2) then
+        Ctx.Notify(Ctx.T("게임 중 난입 불가가 ON 상태입니다. F1 관리자 [방관리]에서 OFF로 변경한 뒤 F3을 누르세요."), 0)
+        return
+    end
 
     -- Check live waiting state first
     local isWaitingNow = false
@@ -3955,6 +3993,8 @@ function M.OnHostLoadLevelStream(gi, lvl, diff, gm, reviveToBase, isMarason, loa
         -- CRITICAL: While transitioning Stage -> Base, old Stage's BP_Goal trigger volume stays loaded for ~1.5-2.0s AFTER SC2_RunReset!
         -- Hold off Case A Base player-spacing/anti-void until old Stage unloads so guests NEVER get teleported back into BP_Goal!
         if lvl == Ctx.LEVEL_BASE1 or lvl == Ctx.LEVEL_BASE2 then
+            VerCompat.inStageJoinBlocked = false
+            LastReopenAttemptTime = 0
             BaseTransitionUntil = os.clock() + (wasInStage and 4.5 or 2.5)
             CleanupStrayCountdownAndGoalState(true, true)
             ResetAfterAreaAndStageState(gi, false)
@@ -6999,6 +7039,46 @@ IsPlayerBlacklisted = function(name, uidKey)
         return true
     end
     return false
+end
+
+function M.IsBlockInStageJoinEnabled()
+    return not (Ctx and Ctx.Config and tonumber(Ctx.Config.blockInStageJoin) == 0)
+end
+
+function M.ApplyBlockInStageJoin(notifyUser)
+    local enabled = M.IsBlockInStageJoinEnabled()
+    local gi = Ctx and Ctx.GetGameInstance and Ctx.GetGameInstance() or nil
+    local curLvl = (Ctx and Ctx.SafeIsValid(gi)) and (tonumber(gi.CurrentLevel) or 0) or 0
+    local inActiveStage = (curLvl ~= Ctx.LEVEL_TITLE) and (curLvl ~= Ctx.LEVEL_BASE1) and (curLvl ~= Ctx.LEVEL_BASE2)
+    if enabled then
+        if inActiveStage and Ctx.IsMultiplayer(gi) and Ctx.IsRoomHost() then
+            local sub = GetSessionSub()
+            if Ctx.SafeIsValid(sub) and M.HasNativeHelper() and type(SC2Native_SetLobbyStarted) == "function" then
+                pcall(SC2Native_SetLobbyStarted, sub:GetAddress(), 1, BuildDynamicRoomTitle(sub))
+            end
+            LobbyReopenState = "idle"
+            MemberDetectedTime = nil
+            ManualReopenRequested = false
+            VerCompat.inStageJoinBlocked = true
+        end
+        if notifyUser then
+            Ctx.Notify(Ctx.T("게임 중 난입 불가: ON (스테이지 진행 중 난입 차단 · 거점 복귀 시 재개방)"), 0)
+        end
+    else
+        VerCompat.inStageJoinBlocked = false
+        LastReopenAttemptTime = 0
+        if notifyUser then
+            Ctx.Notify(Ctx.T("게임 중 난입 불가: OFF (스테이지 진행 중에도 난입 허용)"), 0)
+        end
+    end
+    return enabled
+end
+
+function M.ToggleBlockInStageJoin()
+    if not Ctx or not Ctx.Config then return true end
+    Ctx.Config.blockInStageJoin = M.IsBlockInStageJoinEnabled() and 0 or 1
+    if Ctx.SaveConfig then pcall(Ctx.SaveConfig) end
+    return M.ApplyBlockInStageJoin(true)
 end
 
 function M.IsLateJoinLocked()
